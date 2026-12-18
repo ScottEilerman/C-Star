@@ -8126,9 +8126,11 @@ def _write_forcing(
     variable: str = "data",
     time_variable: str = "time",
     cyclic: bool = False,
+    reference: str | None = "2025-01-01 00:00:00",
 ) -> str:
     """Write a tiny forcing file with daily records from day `first` to `last`
-    (days since 2025-01-01) and return its location.
+    (days since `reference`, 2025-01-01 by default) and return its location.
+    A `reference` of None records no reference date.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     t = np.arange(first, last + 1.0)
@@ -8141,7 +8143,7 @@ def _write_forcing(
             ),
             variable: ((time_variable, "b"), np.zeros((t.size, 2))),
         },
-        attrs={"model_reference_date": "2025-01-01 00:00:00"},
+        attrs={} if reference is None else {"model_reference_date": reference},
     ).to_netcdf(path)
     return str(path)
 
@@ -8334,6 +8336,107 @@ class TestForcingCoverage:
         sim = self._sim(stub_romssimulation, tmp_path, [(45, 60)])
         sim.end_date = None
         self._check(sim, self._nml())
+
+    def _with_cdr(
+        self,
+        sim: ROMSSimulation,
+        tmp_path: Path,
+        first: float,
+        last: float,
+        reference: str | None = "2025-01-01 00:00:00",
+    ) -> ROMSSimulation:
+        """Stage a CDR file over days `first` to `last` beside forcing that covers
+        the whole run (days 40 to 50).
+        """
+        sim = self._sim(sim, tmp_path, [(30, 60)])
+        loc = _write_forcing(
+            tmp_path / "src" / "cdr.nc",
+            first,
+            last,
+            variable="cdr_lon",
+            time_variable="cdr_time",
+            reference=reference,
+        )
+        sim.cdr_forcing = ROMSCdrForcing(location=loc)
+        sim.cdr_forcing.get(tmp_path / "staged")
+        return sim
+
+    @staticmethod
+    def _cdr_nml(cdr_source: bool = True) -> RomsNamelistV0_9_0:
+        nml = TestForcingCoverage._nml()
+        nml.cdr_frc_settings.cdr_source = cdr_source
+        return nml
+
+    def test_cdr_file_ending_before_the_run_is_refused(
+        self, stub_romssimulation, tmp_path
+    ):
+        """A CDR file that stops before the run ends is refused, naming the file."""
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 30, 45)
+        with pytest.raises(ValueError) as exc_info:
+            self._check(sim, self._cdr_nml())
+        msg = str(exc_info.value)
+        assert "cdr.nc" in msg
+        assert "cdr_lon" in msg
+        assert "from 2025-01-31 00:00 to 2025-02-15 00:00" in msg
+        assert "Ran out of time records" in msg
+        assert "f0.nc" not in msg
+
+    def test_cdr_file_starting_after_the_run_start_is_refused(
+        self, stub_romssimulation, tmp_path
+    ):
+        """A CDR file whose first record is after the run starts is refused."""
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 45, 60)
+        with pytest.raises(ValueError, match=r"cdr\.nc") as exc_info:
+            self._check(sim, self._cdr_nml())
+        assert "First available forcing record is past current time" in str(
+            exc_info.value
+        )
+
+    def test_cdr_file_exactly_spanning_the_run_passes(
+        self, stub_romssimulation, tmp_path
+    ):
+        """A CDR file with records at the run start and end, as the upscaler
+        writes, passes; so does a wider one.
+        """
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 40, 50)
+        self._check(sim, self._cdr_nml())
+        sim = self._with_cdr(stub_romssimulation, tmp_path / "wide", 35, 55)
+        self._check(sim, self._cdr_nml())
+
+    def test_cdr_file_not_checked_when_cdr_source_is_off(
+        self, stub_romssimulation, tmp_path
+    ):
+        """ROMS never reads the CDR file with `cdr_source` off, so a short one
+        is not an error.
+        """
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 30, 45)
+        self._check(sim, self._cdr_nml(cdr_source=False))
+
+    def test_cdr_file_without_a_reference_date_is_skipped(
+        self, stub_romssimulation, tmp_path
+    ):
+        """A CDR file whose records cannot be placed in time is not checked."""
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 30, 45, reference=None)
+        self._check(sim, self._cdr_nml())
+
+    def test_cdr_file_is_not_a_frcfile(self, stub_romssimulation, tmp_path):
+        """The CDR file is checked without joining the files ROMS lists as forcing."""
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 40, 50)
+        assert sim.cdr_forcing not in sim._forcing_datasets
+
+    def test_unwritten_cdr_file_is_skipped_then_checked_once_written(
+        self, stub_romssimulation, tmp_path
+    ):
+        """A CDR file an earlier step has yet to write is not checked; once
+        written, the step's own check refuses it.
+        """
+        sim = self._with_cdr(stub_romssimulation, tmp_path, 30, 45)
+        source = Path(sim.cdr_forcing.source.location)
+        source.unlink()
+        self._check(sim, self._cdr_nml())
+        _write_forcing(source, 30, 45, "cdr_lon", "cdr_time")
+        with pytest.raises(ValueError, match=r"cdr\.nc"):
+            self._check(sim, self._cdr_nml())
 
     @mock.patch.object(ROMSInputDataset, "partition")
     @mock.patch.object(ROMSSimulation, "_validate_pio_inputs")

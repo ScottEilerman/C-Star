@@ -39,6 +39,12 @@ silently upscaled. By default the file is written for a ROMS build with
 ParallelIO, which needs CDF-5 netCDF; set ``pio: false`` for a build
 without it.
 
+When the ``_uscl`` files record the child's reference date, the output
+records it as ``model_reference_date`` and states ``cdr_time`` in days since
+that date. The files must all record the same date. Files that record none,
+as older ucla-roms output does, give a warning, because the time coverage of
+the CDR file cannot then be checked before a run.
+
 The blueprint
 -------------
 
@@ -46,7 +52,14 @@ The blueprint
    The directory holding the child's ``_uscl`` files: the child step's
    ``output`` directory. When that step's record lists the files, the record
    is used and a file it lists that is missing stops the step; otherwise the
-   directory is searched.
+   directory is searched. Give this or ``uscl_file_locations``, not both.
+``uscl_file_locations``
+   A list of such directories, for a child run split into time chunks that
+   each wrote their own ``output`` directory. The upscaler reads every
+   directory the way it reads one and joins the files by time, so the
+   directories may be listed in any order. A directory with no ``_uscl``
+   files stops the step, and so does a gap or overlap between the chunks.
+   Give this or ``uscl_file_location``, not both.
 ``pio`` (optional, default ``true``)
    Whether the parent's ROMS build reads its inputs through ParallelIO.
 

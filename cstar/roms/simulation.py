@@ -4877,8 +4877,10 @@ class ROMSSimulation(Simulation):
         where R is its clock (`_roms_start`). A variable needs a record at or
         before R, else startup fails ("First available forcing record is past
         current time"), and one at or after `R + ntimes*dt`, else ROMS fails at
-        its last step, after the whole run ("Ran out of time records"). Reads
-        only what `_dataset_file_times` already memoized.
+        its last step, after the whole run ("Ran out of time records"). The CDR
+        forcing file is held to the same rule when the namelist's `cdr_source` is
+        true, since ROMS then reads it. Reads only what `_dataset_file_times`
+        already memoized.
 
         Raises
         ------
@@ -4887,7 +4889,13 @@ class ROMSSimulation(Simulation):
         """
         if self.start_date is None or self.end_date is None:
             return
-        staged = [inp for inp in self._forcing_datasets if inp.exists_locally]
+        # The CDR file is read by ROMS but never listed in `frcfiles`, so it is
+        # added here and not to `_forcing_datasets`.
+        staged = [
+            inp
+            for inp in [*self._forcing_datasets, self.cdr_forcing]
+            if inp is not None and inp.exists_locally
+        ]
         if not staged:
             return
 
@@ -4911,7 +4919,8 @@ class ROMSSimulation(Simulation):
         entries = [
             inp
             for inp in staged
-            if inp is not self.river_forcing or self._reads_rivers(nml)
+            if (inp is not self.river_forcing or self._reads_rivers(nml))
+            and (inp is not self.cdr_forcing or nml.cdr_frc_settings.cdr_source)
         ]
         ignore = (
             ()

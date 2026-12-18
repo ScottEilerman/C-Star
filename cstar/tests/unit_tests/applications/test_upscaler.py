@@ -10,6 +10,7 @@ import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
+from pydantic import ValidationError
 
 from cstar.applications.core import ArtifactKind, RunnerRequest
 from cstar.applications.upscaler import (
@@ -25,6 +26,7 @@ from cstar.base.utils import convert_to_cdf5
 from cstar.entrypoint.config import ServiceConfiguration
 from cstar.orchestration.manifest import Product, StepRecord, write_step_record
 from cstar.orchestration.models import BlueprintIdentity
+from cstar.roms.input_dataset import read_model_reference_date
 
 
 @pytest.fixture
@@ -428,6 +430,7 @@ def _write_hourly_uscl(
     hours: Sequence[float],
     offset_s: float = 0.0,
     windows: Sequence[tuple[float, float]] | None = None,
+    reference: str | None = None,
 ) -> Path:
     """Write a tiny `_uscl` file with one record per entry of *hours*.
 
@@ -436,7 +439,8 @@ def _write_hourly_uscl(
     as the seconds since the model reference date of a real run are large.
     *windows* are the (begin, end) hours of each record's averaging window, written
     as `avg_begin_time` and `avg_end_time` as newer ucla-roms does; without them
-    the file is a ucla-roms <= 0.12.0 one.
+    the file is a ucla-roms <= 0.12.0 one. *reference* (``YYYY/MM/DD``) is recorded
+    as ROMS output does, in the ``long_name`` of ``ocean_time``.
     """
     h = np.asarray(hours, dtype=float)
     ds = xr.Dataset(
@@ -448,6 +452,8 @@ def _write_hourly_uscl(
             "lon_east": (("eta_rho",), np.linspace(30.0, 31.0, _N_ETA)),
         }
     )
+    if reference is not None:
+        ds["ocean_time"].attrs["long_name"] = f"Time since {reference}"
     if windows is not None:
         begin, end = np.asarray(windows, dtype=float).T * _HOUR_S + offset_s
         ds["avg_begin_time"] = (("time",), begin)
@@ -894,3 +900,212 @@ class TestCDRUpscalerWindows:
 
         with pytest.raises(ValueError, match="not strictly increasing"):
             CDRUpscaler([first, second])
+
+
+def _chunk(
+    root: Path,
+    name: str,
+    first_hour: float,
+    n_windows: int,
+    reference: str | None = None,
+) -> Path:
+    """Write a directory holding one bounded `_uscl` file of `n_windows` hourly
+    windows from `first_hour`, as one time chunk of a split run writes.
+    """
+    directory = root / name
+    directory.mkdir()
+    windows = [(first_hour + i, first_hour + i + 1) for i in range(n_windows)]
+    hour = int(first_hour)
+    stamp = f"2024010{1 + hour // 24}{hour % 24:02d}0000"
+    _write_hourly_uscl(
+        directory / f"roms_uscl.{stamp}.nc",
+        [end for _, end in windows],
+        windows=windows,
+        reference=reference,
+    )
+    return directory
+
+
+async def _run_upscaler(blueprint: UpscalerBlueprint) -> xr.Dataset:
+    """Run the upscaler on `blueprint` and open the file it writes."""
+    await _make_runner(blueprint).run()
+    return xr.open_dataset(
+        blueprint.effective_working_dir / "output" / "upscaled_cdr.nc",
+        decode_times=False,
+    )
+
+
+def _blueprint(tmp_path: Path, **location: Any) -> UpscalerBlueprint:
+    return UpscalerBlueprint(
+        name="test-upscaler",
+        description="A test upscaler blueprint.",
+        working_dir=tmp_path / "work",
+        pio=False,
+        **location,
+    )
+
+
+class TestUpscalerBlueprintLocations:
+    """The two ways a blueprint names its `_uscl` directories."""
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            pytest.param({}, id="neither"),
+            pytest.param(
+                {"uscl_file_location": "a", "uscl_file_locations": ["b"]}, id="both"
+            ),
+        ],
+    )
+    def test_exactly_one_field_is_required(
+        self, tmp_path: Path, location: dict[str, Any]
+    ) -> None:
+        """Verify giving both fields or neither is refused, naming both."""
+        with pytest.raises(
+            ValidationError, match="uscl_file_location.*uscl_file_locations"
+        ):
+            _blueprint(tmp_path, **location)
+
+    def test_single_field_gives_one_directory(self, tmp_path: Path) -> None:
+        """Verify `uscl_file_location` still works and reads as one directory."""
+        bp = _blueprint(tmp_path, uscl_file_location="a")
+        assert bp.uscl_dirs == ["a"]
+
+    def test_list_field_keeps_the_order_given(self, tmp_path: Path) -> None:
+        """Verify `uscl_file_locations` reads as the directories in the order given."""
+        bp = _blueprint(tmp_path, uscl_file_locations=["b", "a"])
+        assert bp.uscl_dirs == ["b", "a"]
+
+    def test_a_1_1_1_blueprint_still_loads(self, tmp_path: Path) -> None:
+        """Verify a blueprint written at schema 1.1.1 validates unchanged."""
+        bp = UpscalerBlueprint.model_validate(
+            {
+                "name": "n",
+                "description": "d",
+                "working_dir": str(tmp_path),
+                "schema_version": "1.1.1",
+                "uscl_file_location": "a",
+            }
+        )
+        assert bp.uscl_dirs == ["a"]
+
+
+class TestUpscalerRunnerSeveralDirectories:
+    """`UpscalerRunner` upscales the `_uscl` files of several directories as one."""
+
+    async def test_directories_that_meet_give_one_contiguous_file(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify two and three chunk directories give one file covering all."""
+        dirs = [
+            _chunk(tmp_path, "c0", 0, 2),
+            _chunk(tmp_path, "c1", 2, 2),
+            _chunk(tmp_path, "c2", 4, 3),
+        ]
+        for chunks, n_hours in ((dirs[:2], 4), (dirs, 7)):
+            bp = _blueprint(
+                tmp_path / f"n{len(chunks)}",
+                uscl_file_locations=[str(d) for d in chunks],
+            )
+            with await _run_upscaler(bp) as out:
+                np.testing.assert_allclose(
+                    out["cdr_time"].values, np.arange(n_hours + 1) / 24.0
+                )
+                flux = out["cdr_trcflx_profile"].values[:, 0, 0, 0]
+                np.testing.assert_array_equal(
+                    flux, np.append(np.arange(1, n_hours + 1), 0.0)
+                )
+
+    async def test_reverse_order_gives_the_sorted_output(self, tmp_path: Path) -> None:
+        """Verify directories given latest first still upscale in time order."""
+        first = _chunk(tmp_path, "c0", 0, 2)
+        second = _chunk(tmp_path, "c1", 2, 2)
+        bp = _blueprint(tmp_path, uscl_file_locations=[str(second), str(first)])
+
+        with await _run_upscaler(bp) as out:
+            np.testing.assert_allclose(out["cdr_time"].values, np.arange(5) / 24.0)
+
+    @pytest.mark.parametrize(
+        ("start", "kind"), [(3.0, "gap"), (1.5, "overlap")], ids=["gap", "overlap"]
+    )
+    async def test_a_gap_or_overlap_between_directories_is_refused(
+        self, tmp_path: Path, start: float, kind: str
+    ) -> None:
+        """Verify the contiguity check judges the join between directories."""
+        first = _chunk(tmp_path, "c0", 0, 2)
+        second = _chunk(tmp_path, "c1", start, 2)
+        bp = _blueprint(tmp_path, uscl_file_locations=[str(first), str(second)])
+
+        with pytest.raises(ValueError, match=rf"not contiguous.*a {kind} between"):
+            await _run_upscaler(bp)
+
+    async def test_an_empty_directory_is_refused_by_name(self, tmp_path: Path) -> None:
+        """Verify a chunk directory with no `_uscl` file stops the run, named."""
+        first = _chunk(tmp_path, "c0", 0, 2)
+        empty = tmp_path / "chunk_without_output"
+        empty.mkdir()
+        bp = _blueprint(tmp_path, uscl_file_locations=[str(first), str(empty)])
+
+        with pytest.raises(FileNotFoundError, match="chunk_without_output"):
+            await _run_upscaler(bp)
+
+    async def test_single_location_field_still_upscales(self, tmp_path: Path) -> None:
+        """Verify `uscl_file_location` upscales as before."""
+        only = _chunk(tmp_path, "c0", 0, 2)
+        bp = _blueprint(tmp_path, uscl_file_location=str(only))
+
+        with await _run_upscaler(bp) as out:
+            assert out["cdr_time"].size == 3
+
+
+class TestCDRUpscalerReferenceDate:
+    """`cdr_time` is placed in the child's calendar when the files record it."""
+
+    async def test_reference_date_is_written_and_read_back(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify the output names the date the files record, in a form
+        `read_model_reference_date` reads back to the same date.
+        """
+        dirs = [
+            _chunk(tmp_path, "c0", 0, 2, reference="2012/01/01"),
+            _chunk(tmp_path, "c1", 2, 2, reference="2012/01/01"),
+        ]
+        bp = _blueprint(tmp_path, uscl_file_locations=[str(d) for d in dirs])
+
+        with await _run_upscaler(bp) as out:
+            assert out["cdr_time"].attrs["units"] == "days since 2012-01-01 00:00:00"
+            assert out.attrs["model_reference_date"] == "2012-01-01T00:00:00"
+        recorded = read_model_reference_date(
+            bp.effective_working_dir / "output" / "upscaled_cdr.nc"
+        )
+        assert recorded is not None
+        assert recorded.date == datetime(2012, 1, 1)
+
+    def test_files_that_disagree_are_refused_naming_both(self, tmp_path: Path) -> None:
+        """Verify differing reference dates are refused with both files and dates."""
+        a = _chunk(tmp_path, "c0", 0, 2, reference="2012/01/01")
+        b = _chunk(tmp_path, "c1", 2, 2, reference="2013/01/01")
+
+        files: list[Path | str] = [*a.glob("*.nc"), *b.glob("*.nc")]
+        with pytest.raises(ValueError, match="different model reference dates") as exc:
+            CDRUpscaler(files)
+
+        message = str(exc.value)
+        assert "2012-01-01" in message
+        assert "2013-01-01" in message
+        assert "roms_uscl.2024010100" in message
+        assert "roms_uscl.2024010102" in message
+
+    def test_files_without_a_date_warn_and_keep_the_old_units(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Verify files that record no date give a warning and the fixed units."""
+        chunk = _chunk(tmp_path, "c0", 0, 2)
+
+        with caplog.at_level(logging.WARNING, logger="cstar.applications.upscaler"):
+            ds = _upscaled(list(chunk.glob("*.nc")))
+
+        assert "time coverage cannot be checked" in caplog.text
+        assert ds["cdr_time"].attrs["units"] == "days since 2000/01/01"
+        assert "model_reference_date" not in ds.attrs

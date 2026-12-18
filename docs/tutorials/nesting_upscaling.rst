@@ -241,6 +241,83 @@ domains the two views agree, which is what ``closure_residual`` checks.
    from the DIC difference (dashed): the per-domain series in
    ``cdr_metrics.nc``.
 
+Upscaling a run split into time chunks
+--------------------------------------
+
+The workplan above runs each domain as one step. A long run is usually split
+into time chunks, one step per month or so, with ``chunk_steps``. Upscaling such
+a run works the same way: pass each level's chunks to ``upscale_chain`` as a
+list, innermost level first.
+
+.. code-block:: python
+
+   from datetime import datetime
+
+   from cstar.orchestration.models import Step, Workplan
+   from cstar.orchestration.patterns import (
+       StepSource,
+       chunk_steps,
+       month_windows,
+       upscale_chain,
+   )
+
+   windows = month_windows(datetime(2012, 1, 1), datetime(2012, 4, 1))
+
+
+   def ucla_roms(name: str, blueprint: str) -> Step:
+       return Step(name=name, application="ucla_roms", blueprint=blueprint)
+
+
+   child = chunk_steps(ucla_roms("child", "child.yaml"), windows, prefix="child").steps
+   parent = chunk_steps(ucla_roms("parent", "parent.yaml"), windows, prefix="parent").steps
+
+   upscaled = upscale_chain(
+       [child, parent],
+       use_pio_of=lambda step: True,
+       up_blueprints={"parent": "parent_up.yaml"},
+   )
+
+   # the parent alone for two more months, from where parent_up ended
+   tail = chunk_steps(
+       ucla_roms("parent", "parent.yaml"),
+       month_windows(datetime(2012, 4, 1), datetime(2012, 6, 1)),
+       prefix="parent_tail",
+       first_source=StepSource(step="parent_up-03"),
+   ).steps
+
+   workplan = Workplan(
+       name="chunked-upscale",
+       description="Upscaling a run split into months",
+       steps=[*child, *parent, *upscaled.steps, *tail],
+   )
+   print([step.name for step in upscaled.steps])
+
+This prints ``['upscale_child_parent', 'parent_up-01', 'parent_up-02',
+'parent_up-03']``. ``upscale_chain`` generates:
+
+- one ``upscaler`` step, ``upscale_child_parent``, that waits for every child
+  chunk and joins their output into one ``upscaled_cdr.nc``;
+- a chain ``parent_up-01`` to ``parent_up-03`` with one chunk for each child
+  chunk and the same end dates. Each chunk continues from the one before and
+  reads ``upscaled_cdr.nc`` as its CDR forcing. The first starts as the parent
+  step does.
+
+Give ``up_blueprints`` the blueprint that ``parent_up`` runs, keyed by the
+parent level's name. It must come from Forge with the CDR mode ``upscaled``, as
+``forge_parent_up.yaml`` above does, so that ROMS reads the CDR forcing from a
+file. Without it, ``parent_up`` runs the parent's own blueprint.
+
+If the parent spins up before the child starts, give ``up_starts`` too, for
+example ``up_starts={"parent": StepSource(step="parent_spinup")}``. The first
+``parent_up`` chunk then continues from that step instead of from where the
+parent started.
+
+To keep ``parent_up`` running after the child has ended, with no upscaled
+input, add a plain chunk chain of the parent that continues from the last
+``parent_up`` chunk. That is ``parent_tail`` above. Its blueprint must not
+read a CDR file: ``upscaled_cdr.nc`` ends where the child ends, and C-Star
+refuses a run that its CDR forcing does not cover.
+
 Where to go next
 ----------------
 

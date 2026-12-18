@@ -188,6 +188,9 @@ The `upscaler` blueprint upscales a nested child grid's output to its parent gri
 - :download:`Upscaler Blueprint Schema v1.1.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/upscaler/upscaler_schema.1.1.0.json>`
 - :download:`Upscaler Blueprint Schema v1.1.1 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/upscaler/upscaler_schema.1.1.1.json>`:
   declares the optional ``$schema`` key that names the schema a blueprint follows.
+- :download:`Upscaler Blueprint Schema v1.2.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/upscaler/upscaler_schema.1.2.0.json>`:
+  adds the optional ``uscl_file_locations`` list for a child run split into time chunks;
+  ``uscl_file_location`` becomes optional, and exactly one of the two is required.
 
 
 Compress Blueprint
