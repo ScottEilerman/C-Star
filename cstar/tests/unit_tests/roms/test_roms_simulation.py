@@ -8371,7 +8371,7 @@ class TestForcingCoverage:
         with pytest.raises(ValueError) as exc_info:
             self._check(sim, self._cdr_nml())
         msg = str(exc_info.value)
-        assert "cdr.nc" in msg
+        assert "- CDR forcing cdr.nc, variables" in msg
         assert "cdr_lon" in msg
         assert "from 2025-01-31 00:00 to 2025-02-15 00:00" in msg
         assert "Ran out of time records" in msg
