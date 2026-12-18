@@ -65,6 +65,10 @@ INLINE_APPLICATIONS: t.Final[frozenset[str]] = frozenset(
 _UPSCALER: t.Final[str] = "upscaler"
 """The application name of the upscaler."""
 
+_KEY_RUNTIME_PARAMS: t.Final[str] = "runtime_params"
+_KEY_END_DATE: t.Final[str] = "end_date"
+_KEY_CDR_FORCING: t.Final[str] = "cdr_forcing"
+
 
 class Generated(t.NamedTuple):
     """The result of a workplan-shape generator."""
@@ -323,7 +327,7 @@ def _chain(
     for i, ((start, end), extra) in enumerate(zip(windows, extras, strict=True)):
         overrides = deep_merge(
             base.blueprint_overrides,
-            {"runtime_params": {"end_date": end}},
+            {_KEY_RUNTIME_PARAMS: {_KEY_END_DATE: end}},
         )
         if restart_cadence:
             overrides = deep_merge(
@@ -527,10 +531,6 @@ def forge_then_run(
 BlueprintSource: t.TypeAlias = Path | str | DeferredBlueprintRef | InlineBlueprintRef
 """What a `Step` accepts as its blueprint."""
 
-_KEY_RUNTIME_PARAMS: t.Final[str] = "runtime_params"
-_KEY_END_DATE: t.Final[str] = "end_date"
-_KEY_CDR_FORCING: t.Final[str] = "cdr_forcing"
-
 
 @dataclass(frozen=True)
 class _Level:
@@ -618,17 +618,6 @@ def _check_unchunked(levels: Sequence[Step]) -> None:
             raise ValueError(msg)
 
 
-def _without_end_date(overrides: Mapping[str, t.Any]) -> dict[str, t.Any]:
-    """Copy blueprint overrides without `runtime_params.end_date`."""
-    result = copy.deepcopy(dict(overrides))
-    params = result.get(_KEY_RUNTIME_PARAMS)
-    if isinstance(params, dict):
-        params.pop(_KEY_END_DATE, None)
-        if not params:
-            del result[_KEY_RUNTIME_PARAMS]
-    return result
-
-
 def upscale_chain(
     levels: Sequence[Step | Sequence[Step]],
     *,
@@ -644,18 +633,22 @@ def upscale_chain(
     parent rather than the original.
 
     A level is a `Step` (one run) or the sequence of steps `chunk_steps`
-    returned (a run split in time). When the child is chunked, the upscaler
-    reads every chunk's output and joins them into one file, and `<parent>_up`
-    is a chain of chunks of its own, one per child chunk with the same end
-    dates and each continuing from the previous. When the child is a single
-    step, `<parent>_up` is a single step ending where the parent's last step
-    does.
+    returned (a run split in time). When the innermost level is chunked, each
+    upscaler reads every chunk's output and joins them into one file, and each
+    `<parent>_up` is a chain of chunks of its own, one per innermost chunk with
+    the same end dates, each continuing from the previous. A chunked parent
+    must end its chunks where the innermost level does, and a parent can be
+    chunked only when the innermost level is. Joining chunk output needs the
+    averaging bounds that ucla-roms writes after release 0.12.0; the upscaler
+    refuses older output from more than one run.
 
-    The `<parent>_up` steps are the parent's first step re-run: its
-    dependencies, compute and workflow overrides, directives and blueprint
-    overrides (except each end date), plus the upscaled `cdr_forcing`. Unless
-    `up_blueprints` names another, they use the parent's blueprint, which then
-    must be one whose namelist reads the CDR file: a Forge blueprint made with
+    Each `<parent>_up` step re-runs the parent step with the same end date (a
+    parent of one step for every chunk): its dependencies, compute and
+    workflow overrides, directives and blueprint overrides, plus the upscaled
+    `cdr_forcing`. The first chunk keeps the parent's restart source; later
+    chunks continue from the previous `<parent>_up` chunk. Without
+    `up_blueprints` they use the parent's blueprint, which then must be one
+    whose namelist reads the CDR file: a Forge blueprint made with
     `cdr.mode: upscaled`, with no `cdr_forcing` of its own. The upscaled file
     becomes the only `cdr_forcing` entry.
 
@@ -667,8 +660,9 @@ def upscale_chain(
         Whether a level's build uses ParallelIO, which the upscaler must match;
         called with the first step of the parent level.
     up_blueprints : Mapping[str, BlueprintSource] | None
-        The blueprint of every `<parent>_up` step of a parent level, keyed by
-        the level's name (its chain prefix when chunked).
+        The blueprint of the `<parent>_up` steps of each parent level, keyed by
+        the level's name (its chain prefix when chunked). When given, it names
+        every parent level.
     up_starts : Mapping[str, StepSource] | None
         Where the first `<parent>_up` step of a parent level continues from,
         keyed by the level's name. By default it starts as the parent does,
@@ -685,9 +679,11 @@ def upscale_chain(
         If fewer than two levels are given, a level is not `ucla_roms`, a chunk
         chain is not one `chunk_steps` chain (names, continue-from directives,
         `runtime_params.end_date`), chunks are passed as separate levels, a
-        parent carries its own `cdr_forcing` (a CDR release on the parent cannot
-        be upscaled onto yet), a key of `up_blueprints` or `up_starts` names no
-        parent level, or generated step names collide with existing ones.
+        parent is chunked when the innermost level is not or ends its chunks
+        elsewhere, a parent carries its own `cdr_forcing` (a CDR release on the
+        parent cannot be upscaled onto yet), a key of `up_blueprints` or
+        `up_starts` names no parent level, `up_blueprints` leaves a parent level
+        out, or generated step names collide with existing ones.
     """
     if len(levels) < 2:
         msg = "upscaling needs at least two levels"
@@ -718,11 +714,42 @@ def upscale_chain(
                 f"`{option}` names {stray}, which are not parent levels; valid: {valid}"
             )
             raise ValueError(msg)
+    if up_blueprints is not None and (
+        missing := [name for name in valid if name not in up_blueprints]
+    ):
+        msg = (
+            f"`up_blueprints` names no blueprint for parent level(s) {missing}; "
+            "give one for every parent level (a parent's own blueprint, if it "
+            "reads the CDR file), or leave `up_blueprints` out"
+        )
+        raise ValueError(msg)
+    innermost = normalized[0]
+    ends = [_end_date(s) for s in innermost.steps] if innermost.chunked else []
+    for parent in parents:
+        if not parent.chunked:
+            continue
+        if not innermost.chunked:
+            msg = (
+                f"Parent level {parent.name!r} is split into chunks but level "
+                f"{innermost.name!r} is not: pass {innermost.name!r} as chunks "
+                f"that end where {parent.name!r}'s chunks end"
+            )
+            raise ValueError(msg)
+        if (parent_ends := [_end_date(s) for s in parent.steps]) != ends:
+            msg = (
+                f"Parent level {parent.name!r} ends its chunks at "
+                f"{[str(e) for e in parent_ends]}, but level {innermost.name!r} at "
+                f"{[str(e) for e in ends]}: a chunked parent must end its chunks "
+                f"where {innermost.name!r} does. Chunk {parent.name!r} at the same "
+                "end dates, with any spin-up or tail as steps of their own, or pass "
+                "it as one step"
+            )
+            raise ValueError(msg)
 
     steps: list[Step] = []
     runs: dict[str, RunRef] = {}
     cont_key = ContinuanceDirective.key()
-    child = normalized[0]
+    child = innermost
     source = child.steps
     for parent in parents:
         first = parent.steps[0]
@@ -735,41 +762,43 @@ def upscale_chain(
                 blueprint=InlineBlueprintRef(),
                 depends_on=[s.name for s in source],
                 blueprint_overrides={
-                    (
-                        "uscl_file_locations" if child.chunked else "uscl_file_location"
-                    ): locations if child.chunked else locations[0],
+                    **(
+                        {"uscl_file_locations": locations}
+                        if child.chunked
+                        else {"uscl_file_location": locations[0]}
+                    ),
                     "pio": use_pio_of(first),
                 },
             )
         )
 
-        blueprint = (up_blueprints or {}).get(parent.name, first.blueprint_path)
-        depends_on = [*first.depends_on, upscale_name]
-        if isinstance(blueprint, DeferredBlueprintRef):
-            # `Workplan` refuses a deferred blueprint whose producer is not a dependency
-            producer = str(StepRef.parse(blueprint.from_step))
-            if producer not in depends_on:
-                depends_on.append(producer)
-        overrides = deep_merge(
-            _without_end_date(first.blueprint_overrides),
-            {
-                _KEY_CDR_FORCING: {
-                    "data": [
-                        {
-                            "location": "{{output_dir: "
-                            + upscale_name
-                            + "}}/upscaled_cdr.nc"
-                        }
-                    ]
-                }
-            },
+        blueprint = (
+            up_blueprints[parent.name]
+            if up_blueprints is not None
+            else first.blueprint_path
         )
+        # `Workplan` refuses a deferred blueprint whose producer is not a dependency
+        producer = (
+            str(StepRef.parse(blueprint.from_step))
+            if isinstance(blueprint, DeferredBlueprintRef)
+            else None
+        )
+        depends_on = [*first.depends_on, upscale_name]
+        if producer is not None and producer not in depends_on:
+            depends_on.append(producer)
+        cdr = {
+            _KEY_CDR_FORCING: {
+                "data": [
+                    {"location": "{{output_dir: " + upscale_name + "}}/upscaled_cdr.nc"}
+                ]
+            }
+        }
         base = Step(
             name=f"{parent.name}_up",
             application=first.application,
             blueprint=blueprint,
             depends_on=depends_on,
-            blueprint_overrides=overrides,
+            blueprint_overrides=deep_merge(first.blueprint_overrides, cdr),
             compute_overrides=copy.deepcopy(first.compute_overrides),
             workflow_overrides=copy.deepcopy(first.workflow_overrides),
             directives=copy.deepcopy(first.directives),
@@ -778,7 +807,6 @@ def upscale_chain(
 
         if child.chunked:
             # only each window's end is written, so the start is a placeholder
-            ends = [_end_date(s) for s in source]
             generated = _chain(
                 base,
                 [(end, end) for end in ends],
@@ -789,17 +817,35 @@ def upscale_chain(
                 restart_cadence=None,
                 chain_directive=True,
             )
-            parent_up = generated.steps
             runs.update(generated.runs)
+            parent_up = [generated.steps[0]]
+            for i, up in enumerate(generated.steps[1:], start=1):
+                deps = list(up.depends_on)
+                update: dict[str, t.Any] = {}
+                if parent.chunked:
+                    # re-run parent chunk i, which ends where this chunk does
+                    chunk, previous = parent.steps[i], parent.steps[i - 1].name
+                    deps += [d for d in chunk.depends_on if d not in (previous, *deps)]
+                    update = {
+                        "blueprint_overrides": deep_merge(
+                            chunk.blueprint_overrides, cdr
+                        ),
+                        "compute_overrides": copy.deepcopy(chunk.compute_overrides),
+                        "workflow_overrides": copy.deepcopy(chunk.workflow_overrides),
+                        "directives": {
+                            **{
+                                key: copy.deepcopy(config)
+                                for key, config in chunk.directives.items()
+                                if key != cont_key
+                            },
+                            cont_key: up.directives[cont_key],
+                        },
+                    }
+                if producer is not None and producer not in deps:
+                    deps.append(producer)
+                parent_up.append(up.model_copy(update={**update, "depends_on": deps}))
         else:
-            update: dict[str, t.Any] = {}
-            last_params = parent.steps[-1].blueprint_overrides.get(_KEY_RUNTIME_PARAMS)
-            if isinstance(last_params, Mapping) and _KEY_END_DATE in last_params:
-                # a chunked parent runs to the end of its last chunk in one step
-                update["blueprint_overrides"] = deep_merge(
-                    overrides,
-                    {_KEY_RUNTIME_PARAMS: {_KEY_END_DATE: last_params[_KEY_END_DATE]}},
-                )
+            update = {}
             if start is not None:
                 update["depends_on"], start_runs = _adopt_source(start, depends_on)
                 update["directives"] = {

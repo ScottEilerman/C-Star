@@ -149,13 +149,21 @@ class UpscalerBlueprint(Blueprint):
 
     @model_validator(mode="after")
     def _one_location_field(self) -> t.Self:
-        """Require exactly one of `uscl_file_location` and `uscl_file_locations`."""
+        """Require exactly one of `uscl_file_location` and `uscl_file_locations`,
+        and no directory listed twice.
+        """
         if (self.uscl_file_location is None) == (not self.uscl_file_locations):
             msg = (
                 "Give exactly one of `uscl_file_location` (one directory) and "
                 "`uscl_file_locations` (a list of directories)."
             )
             raise ValueError(msg)
+        seen: set[Path] = set()
+        for location in self.uscl_file_locations:
+            if Path(location) in seen:
+                msg = f"`uscl_file_locations` lists {location!r} more than once."
+                raise ValueError(msg)
+            seen.add(Path(location))
         return self
 
     @property
@@ -490,7 +498,9 @@ class CDRUpscaler:
             If the dimensions of the files do not match, only some files have
             averaging bounds, the concatenated `ocean_time` is not strictly
             increasing, or the averaging windows are not contiguous (or, without
-            bounds, not of equal length).
+            bounds, not of equal length). Files without bounds (ucla-roms 0.12.0
+            and earlier) from runs that continue one another repeat a record:
+            each run's output starts with one at its start time.
         """
         self.files = sorted(files, key=_uscl_sort_key)
         self.validate()
@@ -506,6 +516,7 @@ class CDRUpscaler:
         ocean_time = self.uscl_dataset.ocean_time.values
         not_increasing = np.flatnonzero(~(np.diff(ocean_time) > 0))
         if not_increasing.size:
+            from_bounds = _AVG_BEGIN in self.uscl_dataset.variables
             self.uscl_dataset.close()
             record = int(not_increasing[0]) + 1
             previous_file = Path(_file_of_record(self.files, record - 1)).name
@@ -517,6 +528,14 @@ class CDRUpscaler:
                 f"({ocean_time[record - 1]:.0f} s, in {previous_file}). The files "
                 "contain repeated or out-of-order records."
             )
+            if not from_bounds:
+                msg += (
+                    f" Without `{_AVG_BEGIN}` (ucla-roms 0.12.0 and earlier) each "
+                    "run's output starts with a record at its start time, so the "
+                    "output of runs that continue one another cannot be joined: "
+                    "upscale one run, or use a ucla-roms release that writes "
+                    "averaging bounds."
+                )
             raise ValueError(msg)
         try:
             self.windows = _averaging_windows(self.uscl_dataset, self.files)

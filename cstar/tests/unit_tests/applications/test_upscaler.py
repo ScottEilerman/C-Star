@@ -585,8 +585,34 @@ class TestCDRUpscalerTimeOrder:
             "`ocean_time` of the concatenated `_uscl` files is not strictly "
             "increasing: record 3 (7200 s, in roms_uscl.20240101020000.nc) does "
             "not follow record 2 (7200 s, in roms_uscl.20240101000000.nc). The "
-            "files contain repeated or out-of-order records."
+            "files contain repeated or out-of-order records. Without "
+            "`avg_begin_time` (ucla-roms 0.12.0 and earlier) each run's output "
+            "starts with a record at its start time, so the output of runs that "
+            "continue one another cannot be joined: upscale one run, or use a "
+            "ucla-roms release that writes averaging bounds."
         )
+
+    def test_overlapping_bounded_records_error_has_no_legacy_hint(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify files with averaging bounds are not told about ucla-roms 0.12.0."""
+        first = _write_hourly_uscl(
+            tmp_path / "roms_uscl.20240101000000.nc",
+            [1, 2],
+            windows=[(0, 1), (1, 2)],
+        )
+        second = _write_hourly_uscl(
+            tmp_path / "roms_uscl.20240101010000.nc",
+            [2, 3],
+            windows=[(1, 2), (2, 3)],
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            CDRUpscaler([first, second])
+
+        message = str(excinfo.value)
+        assert message.endswith("The files contain repeated or out-of-order records.")
+        assert "0.12.0" not in message
 
     def test_overlapping_records_error_shows_large_times_to_the_second(
         self, tmp_path: Path
@@ -612,7 +638,11 @@ class TestCDRUpscalerTimeOrder:
             "`ocean_time` of the concatenated `_uscl` files is not strictly "
             "increasing: record 3 (380007140 s, in roms_uscl.20240101020000.nc) does "
             "not follow record 2 (380007200 s, in roms_uscl.20240101000000.nc). The "
-            "files contain repeated or out-of-order records."
+            "files contain repeated or out-of-order records. Without "
+            "`avg_begin_time` (ucla-roms 0.12.0 and earlier) each run's output "
+            "starts with a record at its start time, so the output of runs that "
+            "continue one another cannot be joined: upscale one run, or use a "
+            "ucla-roms release that writes averaging bounds."
         )
 
     def test_overlapping_records_close_the_dataset(self, tmp_path: Path) -> None:
@@ -970,6 +1000,11 @@ class TestUpscalerBlueprintLocations:
         """Verify `uscl_file_location` still works and reads as one directory."""
         bp = _blueprint(tmp_path, uscl_file_location="a")
         assert bp.uscl_dirs == ["a"]
+
+    def test_a_directory_listed_twice_is_refused(self, tmp_path: Path) -> None:
+        """Verify a directory named twice, however spelled, is refused by name."""
+        with pytest.raises(ValidationError, match="lists 'a/' more than once"):
+            _blueprint(tmp_path, uscl_file_locations=["a", "b", "a/"])
 
     def test_list_field_keeps_the_order_given(self, tmp_path: Path) -> None:
         """Verify `uscl_file_locations` reads as the directories in the order given."""

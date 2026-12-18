@@ -298,14 +298,19 @@ This prints ``['upscale_child_parent', 'parent_up-01', 'parent_up-02',
 - one ``upscaler`` step, ``upscale_child_parent``, that waits for every child
   chunk and joins their output into one ``upscaled_cdr.nc``;
 - a chain ``parent_up-01`` to ``parent_up-03`` with one chunk for each child
-  chunk and the same end dates. Each chunk continues from the one before and
-  reads ``upscaled_cdr.nc`` as its CDR forcing. The first starts as the parent
-  step does.
+  chunk and the same end dates. Each chunk re-runs the parent chunk that ends
+  on the same date, with its dependencies, compute settings and directives,
+  continues from the ``parent_up`` chunk before it, and reads
+  ``upscaled_cdr.nc`` as its CDR forcing. The first starts as the parent's
+  first chunk does.
+
+Split the parent into the same chunks as the child, or leave it as one step.
 
 Give ``up_blueprints`` the blueprint that ``parent_up`` runs, keyed by the
-parent level's name. It must come from Forge with the CDR mode ``upscaled``, as
-``forge_parent_up.yaml`` above does, so that ROMS reads the CDR forcing from a
-file. Without it, ``parent_up`` runs the parent's own blueprint.
+parent level's name, with one entry for every parent level. It must be one that
+Forge made with the CDR mode ``upscaled``, as the ``forge_parent_up`` step above
+does, so that ROMS reads the CDR forcing from a file. Without
+``up_blueprints``, ``parent_up`` runs the parent's own blueprint.
 
 If the parent spins up before the child starts, give ``up_starts`` too, for
 example ``up_starts={"parent": StepSource(step="parent_spinup")}``. The first
@@ -315,8 +320,8 @@ parent started.
 To keep ``parent_up`` running after the child has ended, with no upscaled
 input, add a plain chunk chain of the parent that continues from the last
 ``parent_up`` chunk. That is ``parent_tail`` above. Its blueprint must not
-read a CDR file: ``upscaled_cdr.nc`` ends where the child ends, and C-Star
-refuses a run that its CDR forcing does not cover.
+read a CDR file: ``upscaled_cdr.nc`` ends where the child ends, and a step
+whose CDR forcing does not cover its run stops before ROMS starts.
 
 Where to go next
 ----------------
