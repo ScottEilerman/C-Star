@@ -1,3 +1,4 @@
+import datetime as dt
 import re
 import typing as t
 from collections.abc import Sequence
@@ -5,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import xarray as xr
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from cstar.applications.core import (
     ApplicationDefinition,
@@ -21,6 +22,7 @@ from cstar.execution.file_system import JobFileSystemManager
 from cstar.execution.handler import ExecutionStatus
 from cstar.orchestration.manifest import recorded_files_in, require_recorded_files
 from cstar.orchestration.models import Blueprint
+from cstar.roms.input_dataset import recorded_reference_date
 from cstar.roms.outputs import UPSCALING_SUFFIX
 
 APP_NAME: t.Final[str] = "upscaler"
@@ -129,16 +131,47 @@ class UpscalerBlueprint(Blueprint):
 
     application: str = APP_NAME
     """The application identifier."""
-    schema_version: str = "1.1.1"
+    schema_version: str = "1.2.0"
     """The current schema version for this blueprint."""
-    uscl_file_location: str
-    """Path to the .uscl file."""
+    uscl_file_location: str | None = None
+    """Path to the directory holding the ``_uscl`` files. Give this or
+    ``uscl_file_locations``, not both."""
+    uscl_file_locations: list[str] = Field(default_factory=list)
+    """Paths to the directories holding the ``_uscl`` files of a run split into
+    time chunks, one directory per chunk. Give this or ``uscl_file_location``, not
+    both."""
     pio: bool = Field(default=True)
     """Whether the target ROMS build reads its inputs via ParallelIO, which requires
     CDF-5 (``NETCDF3_64BIT_DATA``) files. When True (the default), the CDR forcing
     file is written in xarray's default NETCDF4 format (fast) under an
     ``_nc4``-suffixed name, then converted to CDF-5 at the intended filename via an
     ``nccopy -k cdf5`` subprocess. When False, the NETCDF4 file is written directly."""
+
+    @model_validator(mode="after")
+    def _one_location_field(self) -> t.Self:
+        """Require exactly one of `uscl_file_location` and `uscl_file_locations`,
+        and no directory listed twice.
+        """
+        if (self.uscl_file_location is None) == (not self.uscl_file_locations):
+            msg = (
+                "Give exactly one of `uscl_file_location` (one directory) and "
+                "`uscl_file_locations` (a list of directories)."
+            )
+            raise ValueError(msg)
+        seen: set[Path] = set()
+        for location in self.uscl_file_locations:
+            if Path(location) in seen:
+                msg = f"`uscl_file_locations` lists {location!r} more than once."
+                raise ValueError(msg)
+            seen.add(Path(location))
+        return self
+
+    @property
+    def uscl_dirs(self) -> list[str]:
+        """The directories to read, whichever field named them, in the order given."""
+        if self.uscl_file_location is not None:
+            return [self.uscl_file_location]
+        return list(self.uscl_file_locations)
 
 
 def _uscl_file(path: Path) -> Path:
@@ -222,15 +255,18 @@ class UpscalerRunner(BlueprintRunner[UpscalerBlueprint]):
         self.log.trace("Executing handler function on blueprint runner")
         self.log.info(f"Running upscaler application for {self.blueprint}")
 
-        uscl_dir = Path(self.blueprint.uscl_file_location)
-        if not Path(uscl_dir).exists() or not uscl_dir.is_dir():
-            msg = f"Specified path of upscale files doesn't exist or isn't a directory: {uscl_dir}"
-            raise FileNotFoundError(msg)
-
-        files: list[Path | str] = list(_find_uscl_files(uscl_dir))
-        if len(files) == 0:
-            msg = f"No uscl files found in {uscl_dir}"
-            raise FileNotFoundError(msg)
+        files: list[Path | str] = []
+        for location in self.blueprint.uscl_dirs:
+            uscl_dir = Path(location)
+            if not uscl_dir.is_dir():
+                msg = f"Specified path of upscale files doesn't exist or isn't a directory: {uscl_dir}"
+                raise FileNotFoundError(msg)
+            found = _find_uscl_files(uscl_dir)
+            if not found:
+                # in a run split into chunks, a chunk that wrote nothing is a gap
+                msg = f"No uscl files found in {uscl_dir}"
+                raise FileNotFoundError(msg)
+            files.extend(found)
 
         out_path = JobFileSystemManager(self.blueprint.effective_working_dir).output_dir
         out_path.mkdir(parents=True, exist_ok=True)
@@ -446,6 +482,8 @@ class CDRUpscaler:
 
     files: list[Path | str]
     """Paths to data files used by the upscaler."""
+    reference_date: dt.datetime | None
+    """The model reference date the files record, None if they record none."""
 
     def __init__(self, files: list[Path | str]) -> None:
         """
@@ -460,7 +498,9 @@ class CDRUpscaler:
             If the dimensions of the files do not match, only some files have
             averaging bounds, the concatenated `ocean_time` is not strictly
             increasing, or the averaging windows are not contiguous (or, without
-            bounds, not of equal length).
+            bounds, not of equal length). Files without bounds (ucla-roms 0.12.0
+            and earlier) from runs that continue one another repeat a record:
+            each run's output starts with one at its start time.
         """
         self.files = sorted(files, key=_uscl_sort_key)
         self.validate()
@@ -476,6 +516,7 @@ class CDRUpscaler:
         ocean_time = self.uscl_dataset.ocean_time.values
         not_increasing = np.flatnonzero(~(np.diff(ocean_time) > 0))
         if not_increasing.size:
+            from_bounds = _AVG_BEGIN in self.uscl_dataset.variables
             self.uscl_dataset.close()
             record = int(not_increasing[0]) + 1
             previous_file = Path(_file_of_record(self.files, record - 1)).name
@@ -487,6 +528,14 @@ class CDRUpscaler:
                 f"({ocean_time[record - 1]:.0f} s, in {previous_file}). The files "
                 "contain repeated or out-of-order records."
             )
+            if not from_bounds:
+                msg += (
+                    f" Without `{_AVG_BEGIN}` (ucla-roms 0.12.0 and earlier) each "
+                    "run's output starts with a record at its start time, so the "
+                    "output of runs that continue one another cannot be joined: "
+                    "upscale one run, or use a ucla-roms release that writes "
+                    "averaging bounds."
+                )
             raise ValueError(msg)
         try:
             self.windows = _averaging_windows(self.uscl_dataset, self.files)
@@ -523,13 +572,30 @@ class CDRUpscaler:
         self.cdr_dataset: xr.Dataset | None = None
 
     def validate(self) -> None:
-        """Run validation checks on input files."""
+        """Run validation checks on input files.
+
+        Also sets `reference_date` from the files, which must all record the same
+        date or none.
+        """
         reference_sizes: dict[str, int] = {}
         has_bounds, partial = [], []
+        first_dated: tuple[Path | str, dt.datetime] | None = None
         for i, f in enumerate(self.files):
             with xr.open_dataset(f) as ds:
                 ds_sizes = {k: v for k, v in ds.sizes.items() if k != "time"}
                 present = [v for v in (_AVG_BEGIN, _AVG_END) if v in ds.variables]
+                recorded = recorded_reference_date(ds)
+            if recorded is not None:
+                if first_dated is None:
+                    first_dated = (f, recorded.date)
+                elif recorded.date != first_dated[1]:
+                    msg = (
+                        "The `_uscl` files record different model reference dates: "
+                        f"{Path(first_dated[0]).name} {first_dated[1].isoformat()}, "
+                        f"{Path(f).name} {recorded.date.isoformat()}. Their times "
+                        "cannot be joined."
+                    )
+                    raise ValueError(msg)
             if i == 0:
                 reference_sizes = ds_sizes
             elif ds_sizes != reference_sizes:
@@ -540,6 +606,13 @@ class CDRUpscaler:
             if len(present) == 1:
                 partial.append(f"{Path(f).name} (only {present[0]})")
             has_bounds.append(len(present) == 2)
+        self.reference_date = None if first_dated is None else first_dated[1]
+        if self.reference_date is None:
+            log.warning(
+                "The `_uscl` files record no model reference date, so the CDR "
+                "file's `cdr_time` cannot be placed in the run's calendar and its "
+                "time coverage cannot be checked before a run."
+            )
         if partial:
             msg = f"Averaging bounds are incomplete in {', '.join(partial)}."
             raise ValueError(msg)
@@ -596,6 +669,11 @@ class CDRUpscaler:
         - cdr_layer_thickness: Series of time-evolving layer heights used to remap the profiles onto the parent grid
         """
         ds = xr.Dataset(attrs={"uscl_windows": self.windows.attribute})
+        time_units = "days since 2000/01/01"
+        if self.reference_date is not None:
+            # the window seconds are relative to the child's reference date
+            ds.attrs["model_reference_date"] = self.reference_date.isoformat()
+            time_units = f"days since {self.reference_date:%Y-%m-%d %H:%M:%S}"
         n_rec = self.windows.begin.size + 1
         n_trc = len(self.tracer_names)
         named = n_trc > len(BASE_TRACER_NAMES)
@@ -621,7 +699,7 @@ class CDRUpscaler:
             dims=("cdr_time",),
             attrs={
                 "long_name": "CDR forcing time",
-                "units": "days since 2000/01/01",
+                "units": time_units,
                 "convention": CDR_TIME_CONVENTION,
             },
         )

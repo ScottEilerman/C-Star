@@ -1084,6 +1084,7 @@ class ROMSForcingCorrections(ROMSInputDataset):
 class ROMSCdrForcing(ROMSInputDataset):
     """An implementation of the ROMSInputDataset class for CDR forcing files."""
 
+    label: ClassVar[str] = "CDR forcing"
     partitionable = False
 
 
