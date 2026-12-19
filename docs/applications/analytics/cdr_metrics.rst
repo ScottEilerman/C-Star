@@ -175,10 +175,11 @@ files, next to ``sources``:
 
 The run needs these settings:
 
-- ``cdr_output`` on, as for the metrics, and the extra ``_cdr`` variables
-  ``hALK``, ``hALK_ALT_CO2``, ``hDIC``, ``hDIC_ALT_CO2``, ``ALK_ALT_source``
-  and ``DIC_ALT_source``. The application reports any that are missing, with
-  the ROMS setting that writes them, before it computes anything.
+- ``cdr_output`` on with averaged output (``cdr_output.do_avg``), as for the
+  metrics, and the extra ``_cdr`` variables ``hALK``, ``hALK_ALT_CO2``,
+  ``ALK_ALT_source`` and ``DIC_ALT_source``. The application checks the files
+  and variables of every domain before it computes any, and reports any
+  variable that is missing with the ROMS setting that writes it.
 - ``upscale_settings.do_upscale`` on a MARBL build with CDR forcing, which
   writes the ``_uscl`` files with the alkalinity and DIC that crossed each
   open boundary.
@@ -187,6 +188,10 @@ The run needs these settings:
   record that follows the first ``_cdr`` record must begin where that record
   ends.
 
+Each variable of the ``region_mask`` file is one region: a mask on the rho
+points (``eta_rho``, ``xi_rho``) that holds only 0 and 1, as booleans, integers
+or floats.
+
 The budget needs a roms-tools whose ``compute_cdr_metrics`` accepts ``boundary``
 and ``region_masks``; the application stops before loading anything if the
 installed roms-tools does not, and names the domains that asked for it.
@@ -194,11 +199,13 @@ installed roms-tools does not, and names the domains that asked for it.
 ``cdr_metrics.nc`` then also holds, per domain, the alkalinity and DIC exported
 through each open side (``cdr_ALK_export``, ``cdr_DIC_export``, with the total
 and cumulative forms, over ``time`` and ``boundary``), the budget residual and
-its fraction of the release, and the inventory, release and uptake series. With
-``region_mask`` they are also given per region, over ``time`` and ``region``,
-with the mask names as ``region``. With several domains the names of a
-parent's variables start with the domain name, for example
-``parent_ALK_export`` over ``parent_boundary``.
+its fraction of the release, and the inventory, release and uptake series. The
+residual fraction is relative to the release in the files given, so for a later
+segment alone it is relative to that segment's release. With ``region_mask``
+they are also given per region, over ``time`` and ``region``, with the mask
+names as ``region``. With several domains the names of a parent's variables
+start with the domain name, for example ``parent_ALK_export`` over
+``parent_boundary``.
 
 .. _blueprints-cdr-metrics-nested:
 

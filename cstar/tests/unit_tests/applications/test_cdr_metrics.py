@@ -1,6 +1,6 @@
 import logging
 import textwrap
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -127,6 +127,40 @@ def _window_ds(begin: Sequence[float], end: Sequence[float]) -> xr.Dataset:
     )
 
 
+_OPEN_SIDES = ("south", "east", "north", "west")
+"""The open sides of the synthetic budget fixtures, in roms-tools' order."""
+_SIDE_SHARE = {"south": 1.0, "east": 0.25, "north": 0.5, "west": 0.25}
+"""Each side's share of the export of the south side."""
+_USCL_PER_CDR = 2
+"""`_uscl` windows per `_cdr` window."""
+_USCL_WINDOW = WINDOW / _USCL_PER_CDR
+"""The `_uscl` window length (seconds)."""
+_EXPORT_RATE = {"ALK": 1e-4, "DIC": 2e-4}
+"""Outward transport (mol/s) of each tracer through the south side in the first
+`_uscl` window; it grows by that much with each window."""
+_CELL_AREA = 1e6
+"""The area (m^2) of a grid cell of `_grid_ds`."""
+_FLUX_ANOMALY = 1e-7
+"""The air-sea flux anomaly (mmol/m^2/s) of the first record of a budget fixture."""
+
+
+def _uscl_transport(tracer: str, side: str, windows: Sequence[int]) -> np.ndarray:
+    """Return the outward transport (mol/s) through `side` in `_uscl` windows `windows`."""
+    return _EXPORT_RATE[tracer] * _SIDE_SHARE[side] * (np.asarray(windows) + 1.0)
+
+
+def _cdr_export(tracer: str, n: int, sides: Sequence[str] = _OPEN_SIDES) -> np.ndarray:
+    """Return the cumulative export (mol) through `sides` at each of `n` `_cdr` records.
+
+    The budget starts at the first record, so the first value is 0.
+    """
+    windows = np.arange(_USCL_PER_CDR * (n - 1))
+    per_window = (
+        sum(_uscl_transport(tracer, side, windows) for side in sides) * _USCL_WINDOW
+    )
+    return np.r_[0.0, np.cumsum(per_window)[_USCL_PER_CDR - 1 :: _USCL_PER_CDR]]
+
+
 def _cdr_output_ds(
     n: int = 4,
     *,
@@ -159,6 +193,7 @@ def _cdr_output_ds(
     lat, lon = np.meshgrid(
         np.linspace(*lat_range, ny), np.linspace(*lon_range, nx), indexing="ij"
     )
+    flux_scale = _FLUX_ANOMALY if budget else 1e-3
     flux = np.broadcast_to(growth[:, None, None], (n, ny, nx))
     inventory = np.broadcast_to(growth[:, None, None, None], (n, nz, ny, nx))
 
@@ -170,8 +205,8 @@ def _cdr_output_ds(
             "avg_end_time": ("time", begin + WINDOW),
             "ALK_source": (dims4, alk),
             "DIC_source": (dims4, dic),
-            "FG_CO2": (dims3, 2e-3 * flux, {"units": "mmol/m^2/s"}),
-            "FG_ALT_CO2": (dims3, 1e-3 * flux, {"units": "mmol/m^2/s"}),
+            "FG_CO2": (dims3, 2 * flux_scale * flux, {"units": "mmol/m^2/s"}),
+            "FG_ALT_CO2": (dims3, flux_scale * flux, {"units": "mmol/m^2/s"}),
             "hDIC": (dims4, 10.0 + inventory, {"units": "mmol/m^2"}),
             "hDIC_ALT_CO2": (dims4, np.full((n, nz, ny, nx), 10.0)),
         },
@@ -182,37 +217,66 @@ def _cdr_output_ds(
         },
     )
     if budget:
-        control = np.full((n, nz, ny, nx), 10.0)
+        # The anomaly is all in the release cell, sized so the budget closes: its
+        # change is the release (plus uptake, for DIC) less the export that
+        # `_write_uscl_file` writes.
         zero = np.zeros((n, nz, ny, nx))
-        ds["hDIC_ALT_CO2"].attrs["units"] = "mmol/m^2"
-        ds["ALK_source"].attrs["units"] = "mmol/s"
-        ds["DIC_source"].attrs["units"] = "mmol/s"
-        ds["hALK"] = (dims4, 10.0 + inventory, {"units": "meq/m^2"})
-        ds["hALK_ALT_CO2"] = (dims4, control, {"units": "meq/m^2"})
-        ds["ALK_ALT_source"] = (dims4, zero, {"units": "mmol/s"})
-        ds["DIC_ALT_source"] = (dims4, zero, {"units": "mmol/s"})
+        released = sign * 1e-3 * WINDOW * np.arange(n)
+        uptake_per_window = (
+            _FLUX_ANOMALY * 1e-3 * growth * (ny - 2) * (nx - 2) * _CELL_AREA * WINDOW
+        )
+        uptaken = np.r_[0.0, np.cumsum(uptake_per_window[1:])]
+        amount = {
+            "ALK": 0.5 + released - _cdr_export("ALK", n),
+            "DIC": -released + uptaken - _cdr_export("DIC", n),
+        }
+        for tracer, unit in (("ALK", "meq/m^2"), ("DIC", "mmol/m^2")):
+            h = zero.copy()
+            h[:, 0, cell[0], cell[1]] = amount[tracer] * 1e3 / _CELL_AREA
+            ds[f"h{tracer}"] = (dims4, h, {"units": unit})
+            ds[f"h{tracer}_ALT_CO2"] = (dims4, zero, {"units": unit})
+            ds[f"{tracer}_ALT_source"] = (dims4, zero, {"units": "mmol/s"})
+            ds[f"{tracer}_source"].attrs["units"] = "mmol/s"
     return ds.chunk({"time": 1})
 
 
 def _write_uscl_file(
-    path: Path, windows: Sequence[int], factors: Mapping[str, float]
+    path: Path,
+    windows: Sequence[int],
+    *,
+    sides: Sequence[str] = _OPEN_SIDES,
+    ny: int = 3,
 ) -> Path:
-    """Write a `_uscl` file with one record per window `k` (hours `k` to `k + 1`).
+    """Write a `_uscl` file as ucla-roms does, with one record per window in `windows`.
 
-    Each open side `s` carries `ALK_add_<s>` = `factors[s] * k` and `DIC_add_<s>` =
-    twice that, at each of five points, in mol/s.
+    Window `i` begins at the end of the first `_cdr` window plus `i` `_uscl` periods.
+    Each open side has `ALK_add_<side>` and `DIC_add_<side>`, transport through the
+    side per layer and point (north and south over `s_rho` and `xi_rho`, east and
+    west over `s_rho` and `eta_rho`), positive out of the domain, as the product of
+    a concentration and a flow.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    k = np.asarray(windows, dtype=float)
+    nz, nx = 2, 4
+    i = np.asarray(windows)
+    begin = WINDOW + i * _USCL_WINDOW
     data: dict[str, Any] = {
-        "avg_begin_time": ("time", k * WINDOW),
-        "avg_end_time": ("time", (k + 1) * WINDOW),
+        "avg_begin_time": ("time", begin),
+        "avg_end_time": ("time", begin + _USCL_WINDOW),
     }
-    for side, factor in factors.items():
-        strip = np.repeat(k[:, None], 5, axis=1) * factor
-        data[f"ALK_add_{side}"] = (("time", "xi"), strip, {"units": "mol/s"})
-        data[f"DIC_add_{side}"] = (("time", "xi"), 2 * strip, {"units": "mol/s"})
-    xr.Dataset(data, coords={"time": (k + 0.5) * WINDOW}).to_netcdf(path)
+    units = {"ALK": "meq/m^3 * m3/s", "DIC": "mmol/m^3 * m3/s"}
+    for side in sides:
+        along = ("xi_rho", nx) if side in ("north", "south") else ("eta_rho", ny)
+        dims = ("time", "s_rho", along[0])
+        for tracer in ("ALK", "DIC"):
+            # mol/s to meq/s (or mmol/s), shared by the layers and points
+            per_cell = _uscl_transport(tracer, side, i) * 1e3 / (nz * along[1])
+            strip = np.broadcast_to(per_cell[:, None, None], (i.size, nz, along[1]))
+            data[f"{tracer}_add_{side}"] = (
+                dims,
+                strip.copy(),
+                {"units": units[tracer]},
+            )
+    xr.Dataset(data, coords={"time": begin + _USCL_WINDOW / 2}).to_netcdf(path)
     return path
 
 
@@ -1023,7 +1087,7 @@ class TestComputeDomainMetrics:
         assert metrics.call_args.kwargs["source_role"] == "release"
 
     @pytest.mark.usefixtures("wrong_sign_ds")
-    def test_transfer_failure_propagates_unchanged(
+    def test_transfer_failure_is_not_explained(
         self,
         tmp_path: Path,
         cdr_dirs: dict[str, Path],
@@ -1040,18 +1104,19 @@ class TestComputeDomainMetrics:
         with pytest.raises(ValueError, match="violates release constraints") as exc:
             compute_domain_metrics("wio", domain)
 
-        assert str(exc.value) == self._SIGN_ERROR
+        assert str(exc.value) == f"Domain 'wio': {self._SIGN_ERROR}"
+        assert isinstance(exc.value.__cause__, ValueError)
         report.assert_not_called()
         assert metrics.call_args.kwargs["source_role"] == "transfer"
 
     @pytest.mark.usefixtures("wrong_sign_ds")
-    def test_unrelated_error_propagates_unchanged(
+    def test_unrelated_error_is_only_prefixed(
         self,
         tmp_path: Path,
         cdr_dirs: dict[str, Path],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Verify other errors of roms-tools for a release domain are not rewritten."""
+        """Verify other errors of roms-tools get the domain prefix and nothing else."""
         self._raising_metrics(monkeypatch, ValueError("something else"))
         report = mock.Mock()
         monkeypatch.setattr(cdr_metrics, "source_sign_report", report)
@@ -1060,7 +1125,8 @@ class TestComputeDomainMetrics:
         with pytest.raises(ValueError, match="something else") as exc:
             compute_domain_metrics("wio", domain)
 
-        assert str(exc.value) == "something else"
+        assert str(exc.value) == "Domain 'wio': something else"
+        assert isinstance(exc.value.__cause__, ValueError)
         report.assert_not_called()
 
     @pytest.mark.usefixtures("wrong_sign_ds")
@@ -1685,8 +1751,8 @@ def uscl_dir(tmp_path: Path) -> Path:
     """A step directory whose `output` holds `_uscl` files, `_cdr` files and others."""
     step = tmp_path / "bry-step"
     out = step / "output"
-    _write_uscl_file(out / "x_uscl.20120101010000.nc", [1, 2], {"south": 1.0})
-    _write_uscl_file(out / "x_uscl.20120101030000.nc", [3], {"south": 1.0})
+    _write_uscl_file(out / "x_uscl.20120101010000.nc", [0, 1, 2])
+    _write_uscl_file(out / "x_uscl.20120101030000.nc", [3, 4, 5])
     _write_cdr_file(out / "x_cdr.20120101000000.nc")
     _touch(out / "x_his.20120101000000.nc")
     return step
@@ -1810,18 +1876,33 @@ class TestLoadUpscalingOutput:
 
         joined = load_upscaling_output(files[::-1])
 
-        assert joined["avg_begin_time"].values.tolist() == [
-            WINDOW,
-            2 * WINDOW,
-            3 * WINDOW,
-        ]
-        assert joined["avg_end_time"].values.tolist() == [
-            2 * WINDOW,
-            3 * WINDOW,
-            4 * WINDOW,
-        ]
-        assert joined["ALK_add_south"].values[:, 0].tolist() == [1.0, 2.0, 3.0]
+        begin = WINDOW + _USCL_WINDOW * np.arange(6)
+        assert joined["avg_begin_time"].values.tolist() == begin.tolist()
+        assert joined["avg_end_time"].values.tolist() == (begin + _USCL_WINDOW).tolist()
         assert joined["avg_begin_time"].dtype.kind == "f"
+        # ucla-roms' layout: north and south over s_rho and xi_rho, east and west
+        # over s_rho and eta_rho
+        assert joined["ALK_add_south"].dims == ("time", "s_rho", "xi_rho")
+        assert joined["DIC_add_west"].dims == ("time", "s_rho", "eta_rho")
+        assert joined["ALK_add_north"].attrs["units"] == "meq/m^3 * m3/s"
+        assert joined["DIC_add_north"].attrs["units"] == "mmol/m^3 * m3/s"
+        np.testing.assert_allclose(
+            joined["ALK_add_south"].sum(["s_rho", "xi_rho"]) * 1e-3,
+            _uscl_transport("ALK", "south", range(6)),
+        )
+
+    def test_a_file_that_cannot_be_read_is_named(self, tmp_path: Path) -> None:
+        """Verify a truncated file is refused with its path, not a bare HDF error."""
+        good = _write_uscl_file(tmp_path / "x_uscl.20120101010000.nc", [0])
+        bad = tmp_path / "x_uscl.20120101030000.nc"
+        bad.write_bytes(good.read_bytes()[:60])
+        files = find_upscaling_output(_locations(good, bad))
+
+        with pytest.raises(CstarError, match="Cannot read") as exc:
+            load_upscaling_output(files)
+
+        assert str(bad.resolve()) in str(exc.value)
+        assert isinstance(exc.value.__cause__, OSError)
 
 
 class TestBudgetCapability:
@@ -1993,11 +2074,10 @@ class TestBudgetInputs:
 
         (kwargs,) = calls
         assert set(kwargs) == {"source_role", "boundary", "region_masks"}
-        assert kwargs["boundary"]["avg_begin_time"].values.tolist() == [
-            WINDOW,
-            2 * WINDOW,
-            3 * WINDOW,
-        ]
+        assert (
+            kwargs["boundary"]["avg_begin_time"].values.tolist()
+            == (WINDOW + _USCL_WINDOW * np.arange(6)).tolist()
+        )
         assert list(kwargs["region_masks"].data_vars) == ["shelf", "offshore"]
 
     @pytest.mark.usefixtures("fake_roms_tools")
@@ -2092,6 +2172,144 @@ class TestBudgetInputs:
         ):
             compute_domain_metrics("wio", domain)
 
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_the_required_variable_report_still_lists_the_dic_inventory(
+        self, tmp_path: Path, uscl_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify `hDIC` and `hDIC_ALT_CO2`, required of every domain, are reported
+        once for a budget domain that lacks them.
+        """
+        self._spy(monkeypatch)
+        cdr = tmp_path / "cdr"
+        _write_cdr_file(
+            cdr / "x_cdr.20120101000000.nc",
+            omit=["hDIC", "hDIC_ALT_CO2"],
+            budget=True,
+        )
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", cdr, boundary_sources=[uscl_dir / "output"])
+        )
+
+        with pytest.raises(ValueError, match="CDR output lacks variables") as exc:
+            compute_domain_metrics("wio", domain)
+
+        message = str(exc.value)
+        assert message.count("`hDIC` (1 of 1 files)") == 1
+        assert message.count("`hDIC_ALT_CO2` (1 of 1 files)") == 1
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_every_error_of_roms_tools_names_the_domain(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a budget error of roms-tools is prefixed with the domain, and the
+        original is kept as the cause.
+        """
+
+        def refuse(ds: Any, grid_ds: Any, **kwargs: Any) -> xr.Dataset:
+            raise ValueError("the _cdr period must be a whole multiple")
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", refuse
+        )
+        domain = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc",
+                budget_cdr,
+                region_mask=_write_region_mask(tmp_path / "regions.nc"),
+            )
+        )
+
+        with pytest.raises(ValueError) as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert (
+            str(exc.value) == "Domain 'wio': the _cdr period must be a whole multiple"
+        )
+        assert isinstance(exc.value.__cause__, ValueError)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_an_unreadable_mask_file_is_named(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a truncated mask file is reported with the domain and the file."""
+        calls = self._spy(monkeypatch)
+        good = _write_region_mask(tmp_path / "good.nc")
+        bad = tmp_path / "regions.nc"
+        bad.write_bytes(good.read_bytes()[:60])
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", budget_cdr, region_mask=bad)
+        )
+
+        with pytest.raises(CstarError, match=r"Domain 'wio': Cannot read") as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert str(bad) in str(exc.value)
+        assert calls == []
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_an_unreadable_upscaling_file_is_named(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a truncated `_uscl` file is reported with the domain and the file."""
+        self._spy(monkeypatch)
+        good = _write_uscl_file(tmp_path / "good" / "x_uscl.20120101010000.nc", [0])
+        bad = tmp_path / "x_uscl.20120101030000.nc"
+        bad.write_bytes(good.read_bytes()[:60])
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", budget_cdr, boundary_sources=[bad])
+        )
+
+        with pytest.raises(CstarError, match=r"Domain 'wio': Cannot read") as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert str(bad) in str(exc.value)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    async def test_every_domain_is_checked_before_any_is_computed(
+        self,
+        tmp_path: Path,
+        cdr_dirs: dict[str, Path],
+        budget_cdr: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a problem in the second domain stops the run before the first
+        domain's metrics are computed.
+        """
+        calls: list[str] = []
+
+        def stub(
+            ds: Any,
+            grid_ds: Any,
+            source_role: str = "release",
+            boundary: Any = None,
+            region_masks: Any = None,
+        ) -> xr.Dataset:
+            calls.append(source_role)
+            return xr.Dataset()
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", stub
+        )
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        bp = CdrMetricsBlueprint(
+            name="two",
+            description="A test blueprint whose second domain lacks `_uscl` files.",
+            working_dir=tmp_path / "work",
+            domains={
+                "first": _domain(tmp_path / "g1.nc", cdr_dirs["seg-01"]),
+                "second": _domain(
+                    tmp_path / "g2.nc", budget_cdr, boundary_sources=[empty]
+                ),
+            },
+        )
+        runner = _make_runner(bp)
+
+        with pytest.raises(FileNotFoundError, match="Domain 'second': "):
+            await runner.run()
+
+        assert calls == []
+
 
 @needs_budget
 class TestBudgetRunner:
@@ -2112,13 +2330,7 @@ class TestBudgetRunner:
         for i in range(2):
             _write_cdr_file(cdr / f"x_cdr.2012010100{i}000.nc", budget=True)
         late = uscl_dir / "output" / "x_uscl.20120101030000.nc"
-        # a second file with the other side, over the same windows
-        _write_uscl_file(late, [3], {"south": 1.0, "north": 3.0})
-        early = _write_uscl_file(
-            uscl_dir / "output" / "x_uscl.20120101010000.nc",
-            [1, 2],
-            {"south": 1.0, "north": 3.0},
-        )
+        early = uscl_dir / "output" / "x_uscl.20120101010000.nc"
         return CdrMetricsBlueprint(
             name="budget",
             description="A test budget blueprint.",
@@ -2149,33 +2361,56 @@ class TestBudgetRunner:
         with xr.open_dataset(path) as series:
             export = series["cdr_ALK_export"]
             assert export.dims == ("time", "boundary")
-            assert series["boundary"].values.tolist() == ["south", "north"]
-            # five points of k (south) or 3k (north) for 3600 s in window k
-            windows = 5 * WINDOW * np.array([1.0, 2.0, 3.0])
-            np.testing.assert_allclose(export.values[1:, 0], windows)
-            np.testing.assert_allclose(export.values[1:, 1], 3 * windows)
+            assert series["boundary"].values.tolist() == list(_OPEN_SIDES)
             assert np.isnan(export.values[0]).all()
             cumulative = series["cdr_cumulative_ALK_export"]
-            np.testing.assert_allclose(
-                cumulative.values[:, 0], np.r_[0.0, np.cumsum(windows)]
-            )
+            for i, side in enumerate(_OPEN_SIDES):
+                expected = _cdr_export("ALK", 4, [side])
+                np.testing.assert_allclose(cumulative.values[:, i], expected)
+                np.testing.assert_allclose(export.values[1:, i], np.diff(expected))
             total = series["cdr_cumulative_DIC_export_total"]
-            np.testing.assert_allclose(
-                total.values, 2 * 4 * np.r_[0.0, np.cumsum(windows)]
+            np.testing.assert_allclose(total.values, _cdr_export("DIC", 4))
+            assert total.values[-1] > 0
+            assert {"cdr_ALK_budget_residual", "cdr_DIC_budget_residual"} <= set(
+                series.data_vars
             )
-            # the residual closes the inventory change against release and export
-            inventory = series["cdr_ALK_inventory"]
-            residual = (
-                inventory
-                - inventory.isel(time=0)
-                - (
-                    series["cdr_cumulative_ALK_release"]
-                    - series["cdr_cumulative_ALK_export_total"]
-                )
-            )
-            np.testing.assert_allclose(series["cdr_ALK_budget_residual"], residual)
-            assert "cdr_DIC_budget_residual_fraction" in series.data_vars
             assert {"hALK", "hDIC", "area", "lat_rho"}.isdisjoint(series.variables)
+
+    async def test_the_budget_closes(self, budget_bp: CdrMetricsBlueprint) -> None:
+        """Verify the inventory change equals the release (and uptake) less the
+        export, to 0.1% of the release, for alkalinity and DIC.
+        """
+        await _make_runner(budget_bp).run()
+
+        path = budget_bp.effective_working_dir / "output" / METRICS_FILENAME
+        with xr.open_dataset(path) as series:
+            for tracer in ("ALK", "DIC"):
+                fraction = series[f"cdr_{tracer}_budget_residual_fraction"]
+                assert fraction.dims == ("time",)
+                assert np.abs(fraction.values[1:]).max() < 1e-3, tracer
+            # a budget that closes only trivially would not show the export
+            assert np.abs(series["cdr_cumulative_ALK_export_total"].values[-1]) > 1.0
+            assert series["cdr_ALK_inventory"].values[-1] != 0.0
+
+    async def test_a_misaligned_upscaling_period_is_refused_with_the_domain(
+        self, budget_bp: CdrMetricsBlueprint, tmp_path: Path
+    ) -> None:
+        """Verify roms-tools' complaint that no `_uscl` window starts where the
+        first `_cdr` window ends is prefixed with the domain.
+        """
+        # windows beginning half a period late
+        late = _write_uscl_file(
+            tmp_path / "late" / "x_uscl.20120101010000.nc", [1, 2, 3]
+        )
+        domain = budget_bp.domains["wio"].model_copy(
+            update={"boundary_sources": _locations(late)}
+        )
+        bp = budget_bp.model_copy(update={"domains": {"wio": domain}})
+
+        runner = _make_runner(bp)
+
+        with pytest.raises(ValueError, match=r"Domain 'wio': .*whole multiple"):
+            await runner.run()
 
     async def test_region_budgets_are_written_with_their_labels(
         self, budget_bp: CdrMetricsBlueprint
@@ -2296,11 +2531,13 @@ class TestNestedBudgetRunner:
         with xr.open_dataset(path) as series:
             export = series["parent_ALK_export"]
             assert export.dims == ("time", "parent_boundary")
-            assert series["parent_boundary"].values.tolist() == ["south"]
+            assert series["parent_boundary"].values.tolist() == list(_OPEN_SIDES)
             np.testing.assert_allclose(
-                export.values[1:, 0], 5 * WINDOW * np.array([1.0, 2.0, 3.0])
+                export.values[1:, 0], np.diff(_cdr_export("ALK", 4, ["south"]))
             )
-            assert "parent_ALK_budget_residual" in series.data_vars
+            for tracer in ("ALK", "DIC"):
+                fraction = series[f"parent_{tracer}_budget_residual_fraction"]
+                assert np.abs(fraction.values[1:]).max() < 1e-3, tracer
             assert not [
                 name for name in series.variables if name.startswith("child_ALK")
             ]

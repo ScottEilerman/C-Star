@@ -194,8 +194,6 @@ _BUDGET_VARIABLES: t.Final[dict[str, str]] = {
     "hALK_ALT_CO2": _MARBL_SETTING,
     "ALK_ALT_source": _SOURCE_SETTING,
     "DIC_ALT_source": _SOURCE_SETTING,
-    "hDIC": _MARBL_SETTING,
-    "hDIC_ALT_CO2": _MARBL_SETTING,
 }
 """The variables roms-tools' budget reads from `_cdr` output on top of
 `_REQUIRED_VARIABLES`, each with the ROMS setting that writes it; checked only
@@ -659,15 +657,23 @@ def load_upscaling_output(files: Sequence[UpscalingFile]) -> "xr.Dataset":
     -------
     xr.Dataset
         The records of every file, sorted by `avg_begin_time`.
+
+    Raises
+    ------
+    CstarError
+        If a file cannot be read.
     """
     import xarray as xr
 
     pieces = []
     for file in files:
-        with xr.open_dataset(
-            file.path, decode_times=False, decode_timedelta=False
-        ) as ds:
-            pieces.append(ds.load())
+        try:
+            with xr.open_dataset(
+                file.path, decode_times=False, decode_timedelta=False
+            ) as ds:
+                pieces.append(ds.load())
+        except OSError as err:
+            raise CstarError(f"Cannot read {file.path}: {err}") from err
     return xr.concat(pieces, dim=_TIME_DIM).sortby("avg_begin_time")
 
 
@@ -683,11 +689,20 @@ def load_region_masks(path: Path) -> "xr.Dataset":
     -------
     xr.Dataset
         The masks.
+
+    Raises
+    ------
+    CstarError
+        If the file cannot be read.
     """
     import xarray as xr
 
-    with xr.open_dataset(path.expanduser()) as ds:
-        return ds.load()
+    path = path.expanduser()
+    try:
+        with xr.open_dataset(path) as ds:
+            return ds.load()
+    except OSError as err:
+        raise CstarError(f"Cannot read {path}: {err}") from err
 
 
 def metric_series(ds_cdr: "xr.Dataset") -> "xr.Dataset":
@@ -855,8 +870,22 @@ def _save_upscaled_figures(
         upscaled.plot_domains(save_path=str(domains_path))
 
 
-def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", int]:
-    """Compute the CDR metrics of one domain from its `_cdr` output.
+class PreparedDomain(t.NamedTuple):
+    """A domain whose inputs were found, checked and opened, ready to compute."""
+
+    name: str
+    domain: CdrDomain
+    ds: "xr.Dataset"
+    grid_ds: "xr.Dataset"
+    n_files: int
+    budget: dict[str, "xr.Dataset"]
+    """The `boundary` and `region_masks` arguments of `compute_cdr_metrics`."""
+
+
+def prepare_domain(name: str, domain: CdrDomain) -> PreparedDomain:
+    """Find, check and open the inputs of one domain, computing nothing.
+
+    The `_cdr` output stays lazy; the small `_uscl` strips and masks are read.
 
     Parameters
     ----------
@@ -867,19 +896,18 @@ def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", 
 
     Returns
     -------
-    tuple[xr.Dataset, int]
-        The result of roms-tools' `compute_cdr_metrics` (still lazy) and the
-        number of `_cdr` files it was computed from.
+    PreparedDomain
+        The opened inputs.
 
     Raises
     ------
     CstarError
-        If a step record cannot be read, or a `_cdr` file it lists is missing.
+        If a step record cannot be read, a `_cdr` file it lists is missing, or a
+        `_uscl` or mask file cannot be read.
     FileNotFoundError
-        If a source holds no `_cdr` output.
+        If a source holds no `_cdr` or `_uscl` output.
     ValueError
-        If the output is incomplete or not contiguous, or if a release domain's
-        source has the wrong sign (the message reports where).
+        If the output is incomplete or not contiguous.
     """
     prefix = f"Domain {name!r}: "
     budget: dict[str, xr.Dataset] = {}
@@ -906,16 +934,39 @@ def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", 
         raise ValueError(f"{prefix}{err}") from err
     except CstarError as err:
         raise CstarError(f"{prefix}{err}") from err
+    return PreparedDomain(name, domain, ds, grid_ds, len(files), budget)
 
+
+def compute_prepared_metrics(prepared: PreparedDomain) -> "xr.Dataset":
+    """Compute the CDR metrics of a prepared domain.
+
+    Parameters
+    ----------
+    prepared : PreparedDomain
+        The result of `prepare_domain`.
+
+    Returns
+    -------
+    xr.Dataset
+        The result of roms-tools' `compute_cdr_metrics` (still lazy).
+
+    Raises
+    ------
+    ValueError
+        If roms-tools refuses the inputs, with the domain's name in the message;
+        for a release domain with wrong-sign sources the message reports where.
+    """
+    name, domain, ds = prepared.name, prepared.domain, prepared.ds
+    prefix = f"Domain {name!r}: "
     try:
-        ds_cdr = roms_tools.analysis.cdr_analysis.compute_cdr_metrics(
-            ds, grid_ds, source_role=domain.source_role, **budget
+        return roms_tools.analysis.cdr_analysis.compute_cdr_metrics(
+            ds, prepared.grid_ds, source_role=domain.source_role, **prepared.budget
         )
     except ValueError as err:
         if domain.source_role != "release" or _RELEASE_CONSTRAINT_MARKER not in str(
             err
         ):
-            raise
+            raise ValueError(f"{prefix}{err}") from err
         msg = (
             f"{prefix}{err}\n{source_sign_report(ds)}\n"
             "A parent receiving an upscaled perturbation is a 'transfer' domain "
@@ -923,7 +974,35 @@ def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", 
             "a forcing error."
         )
         raise ValueError(msg) from err
-    return ds_cdr, len(files)
+
+
+def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", int]:
+    """Compute the CDR metrics of one domain from its `_cdr` output.
+
+    Parameters
+    ----------
+    name : str
+        The domain's name, for messages.
+    domain : CdrDomain
+        The domain's grid, sources, source role and budget inputs.
+
+    Returns
+    -------
+    tuple[xr.Dataset, int]
+        The result of roms-tools' `compute_cdr_metrics` (still lazy) and the
+        number of `_cdr` files it was computed from.
+
+    Raises
+    ------
+    CstarError
+        If an input cannot be read (see `prepare_domain`).
+    FileNotFoundError
+        If a source holds no output.
+    ValueError
+        If the output is incomplete or not contiguous, or roms-tools refuses it.
+    """
+    prepared = prepare_domain(name, domain)
+    return compute_prepared_metrics(prepared), prepared.n_files
 
 
 class CdrMetricsRunner(BlueprintRunner[CdrMetricsBlueprint]):
@@ -940,11 +1019,9 @@ class CdrMetricsRunner(BlueprintRunner[CdrMetricsBlueprint]):
         """
         domains = self.blueprint.domains
         check_budget_support(domains)
-        results = {
-            name: compute_domain_metrics(name, domain)
-            for name, domain in domains.items()
-        }
-        ds_cdrs = {name: ds_cdr for name, (ds_cdr, _) in results.items()}
+        # every domain's inputs are checked before any metrics are computed
+        prepared = [prepare_domain(name, domain) for name, domain in domains.items()]
+        ds_cdrs = {p.name: compute_prepared_metrics(p) for p in prepared}
 
         out_dir = JobFileSystemManager(self.blueprint.effective_working_dir).output_dir
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -972,7 +1049,7 @@ class CdrMetricsRunner(BlueprintRunner[CdrMetricsBlueprint]):
         series.attrs["cdr_grid_files"] = ", ".join(
             domain.grid.location.as_posix() for domain in domains.values()
         )
-        series.attrs["cdr_source_files"] = int(sum(n for _, n in results.values()))
+        series.attrs["cdr_source_files"] = sum(p.n_files for p in prepared)
         series.attrs["roms_tools_version"] = roms_tools.__version__
 
         series.to_netcdf(metrics_path)
