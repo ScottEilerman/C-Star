@@ -6,9 +6,10 @@ one or more UCLA-ROMS runs with MARBL, computes the CDR metrics with roms-tools'
 ``compute_cdr_metrics``, and writes the resulting time series and figures to
 ``<working_dir>/output``:
 
-- ``cdr_metrics.nc``: the 1-D time series (uptake efficiencies, cumulative
+- ``cdr_metrics.nc``: the time series (uptake efficiencies, cumulative
   uptake in tonnes CO2, averaging window length). For nested domains, the
-  combined series and each domain's uptake.
+  combined series and each domain's uptake. For a domain with a budget, also
+  its carbon budget in mol (see below).
 - ``cdr_metrics.png``: roms-tools' "CO2 uptake and CDR efficiency" figure.
 - ``cdr_domains.png``: for nested domains, a map of the domain outlines.
 
@@ -67,10 +68,38 @@ The domains are combined with roms-tools' ``UpscaledCDR`` (uptake summed over
 the domains, efficiency normalised by the release domains' cumulative source),
 which also writes ``cdr_domains.png``. Every domain must be a MARBL run writing
 `_cdr` output: a CDR-lite parent (which writes `_cdrtrc`) cannot be analysed.
+
+A domain can also ask for its alkalinity and DIC budget: the change in the
+anomaly inventory against the release, the air-sea uptake and the export through
+the open boundaries. ``boundary_sources`` gives the sources of the domain's
+`_uscl` output (``<root>_uscl.<YYYYMMDDHHMMSS>.nc``, written with
+``upscale_settings.do_upscale``), read like ``sources``; ``region_mask`` is an
+optional netCDF file of 0/1 masks on the domain's grid, one data variable per
+region, which adds the budget per region::
+
+    domains:
+      child:
+        grid:
+          location: input/child_grid.nc
+        sources:
+          - location: runs/child/output
+        boundary_sources:
+          - location: runs/child/output
+        region_mask:
+          location: input/regions.nc
+
+The run must also write ``hALK``, ``hALK_ALT_CO2``, ``ALK_ALT_source`` and
+``DIC_ALT_source`` to `_cdr` output, and the `_cdr` output period must be a whole
+multiple of the `_uscl` period. The budget variables (``cdr_ALK_export`` over
+``boundary``, ``cdr_ALK_budget_residual``, ...) are those of roms-tools'
+``compute_cdr_metrics``; with several domains each is named
+``<domain>_<name>`` over ``<domain>_boundary`` or ``<domain>_region``. This needs
+a roms-tools that computes the budget, which is checked before anything is read.
 """
 
 import contextlib
 import functools
+import inspect
 import typing as t
 import warnings
 from collections import defaultdict
@@ -100,7 +129,7 @@ from cstar.orchestration.models import (
     PathLocation,
     RequiredString,
 )
-from cstar.roms.outputs import CdrOutputFile
+from cstar.roms.outputs import CdrOutputFile, TimestampedOutputFile, UpscalingFile
 
 if t.TYPE_CHECKING:
     from types import ModuleType
@@ -126,6 +155,11 @@ _CDR_OUTPUT_HINT: t.Final[str] = (
     "`cdr_output.do_cdr_output` set (forge turns it on for an active MARBL CDR forcing)."
 )
 """Appended to not-found errors so users know what a run needs to write `_cdr` output."""
+_UPSCALING_OUTPUT_HINT: t.Final[str] = (
+    "The producing run must set `upscale_settings.do_upscale` on a MARBL build "
+    "with CDR forcing."
+)
+"""Appended to not-found errors so users know what a run needs to write `_uscl` output."""
 
 _AVG_SETTING: t.Final[str] = (
     "`cdr_output.do_cdr_output` and `cdr_output.do_avg` "
@@ -155,11 +189,33 @@ _REQUIRED_VARIABLES: t.Final[dict[str, str]] = {
 """The variables roms-tools' `compute_cdr_metrics` reads from `_cdr` output, each
 with the ROMS setting that writes it."""
 
+_BUDGET_VARIABLES: t.Final[dict[str, str]] = {
+    "hALK": _MARBL_SETTING,
+    "hALK_ALT_CO2": _MARBL_SETTING,
+    "ALK_ALT_source": _SOURCE_SETTING,
+    "DIC_ALT_source": _SOURCE_SETTING,
+    "hDIC": _MARBL_SETTING,
+    "hDIC_ALT_CO2": _MARBL_SETTING,
+}
+"""The variables roms-tools' budget reads from `_cdr` output on top of
+`_REQUIRED_VARIABLES`, each with the ROMS setting that writes it; checked only
+for a domain that asks for a budget."""
+
 CDR_METRICS_VARIABLES: t.Final[tuple[str, ...]] = tuple(_REQUIRED_VARIABLES)
 """The variables CDR metrics are computed from; compression keeps them exact
 (`UclaRomsApplication.protected_variables`)."""
 
+_BOUNDARY_KEYWORD: t.Final[str] = "boundary"
+"""The parameter of roms-tools' `compute_cdr_metrics` taking the `_uscl` output;
+its presence marks a version computing the budget."""
+_REGION_MASKS_KEYWORD: t.Final[str] = "region_masks"
+"""The parameter of roms-tools' `compute_cdr_metrics` taking the region masks."""
+_TIME_DIM: t.Final[str] = "time"
+"""The record dimension of the output and of the metrics."""
+
 log = get_logger(__name__)
+
+_File = t.TypeVar("_File", bound=TimestampedOutputFile)
 
 
 class CdrDomain(ConfiguredBaseModel):
@@ -173,11 +229,28 @@ class CdrDomain(ConfiguredBaseModel):
     searched recursively), or a single `_cdr` file. The first must hold the
     segment containing the release, because cumulative sums start at the first
     record."""
+    boundary_sources: list[PathLocation] = Field(default_factory=list)
+    """The ordered sources of the domain's `_uscl` (upscaling) output, which
+    give the budget its export through the open boundaries: each a directory (a
+    step's `output` directory reads the files the step recorded; any other is
+    searched recursively), or a single `_uscl` file. The `_cdr` output period
+    must be a whole multiple of the `_uscl` period."""
+    region_mask: PathLocation | None = None
+    """A netCDF file whose data variables are 0/1 masks on the domain's rho grid
+    (`eta_rho`, `xi_rho`), one per region; the budget is also given per region.
+    Optional."""
     source_role: t.Literal["release", "transfer"] = Field(default="release")
     """``"release"`` for the domain holding the CDR release; ``"transfer"`` for a
     parent that receives the child's upscaled boundary perturbation as its
     source (roms-tools skips the release sign checks and leaves that domain's
     efficiencies undefined; its uptake counts in the total)."""
+
+    @property
+    def is_budget(self) -> bool:
+        """Whether the domain asks for the carbon budget (`boundary_sources` or
+        `region_mask` is set).
+        """
+        return bool(self.boundary_sources) or self.region_mask is not None
 
 
 class CdrMetricsBlueprint(Blueprint):
@@ -185,7 +258,7 @@ class CdrMetricsBlueprint(Blueprint):
 
     application: str = APP_NAME
     """The application identifier."""
-    schema_version: str = "1.1.1"
+    schema_version: str = "1.2.0"
     """The current schema version for this blueprint."""
     domains: dict[RequiredString, CdrDomain] = Field(min_length=1)
     """The domains to compute metrics for, by domain name, ordered child to parent:
@@ -212,51 +285,108 @@ class CdrMetricsBlueprint(Blueprint):
         return value
 
 
-def _source_files(source: Path) -> Sequence[CdrOutputFile]:
-    """Locate the `_cdr` output of one source.
+def _source_files(
+    source: Path, file_type: type[_File], kind: ArtifactKind, hint: str
+) -> Sequence[_File]:
+    """Locate the output of one kind in one source.
 
-    The files the record beside a directory lists as `cdr_output` products are
-    used when any of them is a `_cdr` file in the directory itself; a directory
+    The files the record beside a directory lists under `kind` are used when
+    any of them is a `file_type` file in the directory itself; a directory
     without such a record (an unrelated step's, one written by C-Star 0.17.0,
     or none) is searched recursively, and a file is taken as it is.
 
     Parameters
     ----------
     source : Path
-        A directory, such as a step's `output` directory, or a `_cdr` file.
+        A directory, such as a step's `output` directory, or a file.
+    file_type : type[TimestampedOutputFile]
+        The kind of output file to locate.
+    kind : ArtifactKind
+        The kind a step record lists those files under.
+    hint : str
+        What a run needs to write this output, appended to a not-found error.
 
     Returns
     -------
-    Sequence[CdrOutputFile]
+    Sequence[TimestampedOutputFile]
         The source's files, under the resolved source.
 
     Raises
     ------
     CstarError
-        If the record cannot be read, or a `_cdr` file it lists is missing.
+        If the record cannot be read, or a file it lists is missing.
     CstarSchemaTooNewError
         If the record's schema is newer than this build reads (see `VersionedDocument`).
     FileNotFoundError
-        If a searched source holds no `_cdr` output.
+        If a searched source holds no such output.
     ValueError
-        If the source does not exist, or names a file that is not `_cdr` output.
+        If the source does not exist, or names a file that is not such output.
     """
     source = source.expanduser().resolve()
     if source.is_dir():
         # listed under the resolved step root, as the search names its files
-        recorded = recorded_files_in(
-            source, ArtifactKind.cdr_output, lambda path: CdrOutputFile(path=path)
-        )
+        recorded = recorded_files_in(source, kind, lambda path: file_type(path=path))
         if recorded:
             # the search would skip a missing file and leave a gap in the series
             require_recorded_files(source.parent, [file.path for file in recorded])
             return recorded
-        log.debug(f"No recorded CDR output in {source}; searching the directory")
+        log.debug(f"No recorded {file_type.LABEL} in {source}; searching the directory")
 
     try:
-        return CdrOutputFile.find(source, notfound_ok=False) or ()
+        return file_type.find(source, notfound_ok=False) or ()
     except FileNotFoundError as err:
-        raise FileNotFoundError(f"{err}. {_CDR_OUTPUT_HINT}") from err
+        raise FileNotFoundError(f"{err}. {hint}") from err
+
+
+def _find_output_files(
+    sources: Sequence[PathLocation],
+    file_type: type[_File],
+    kind: ArtifactKind,
+    hint: str,
+) -> list[_File]:
+    """Locate the whole files of one kind of output in each source.
+
+    Parameters
+    ----------
+    sources : Sequence[PathLocation]
+        The directories or files to read, in order (see `_source_files`).
+    file_type : type[TimestampedOutputFile]
+        The kind of output file to locate.
+    kind : ArtifactKind
+        The kind a step record lists those files under.
+    hint : str
+        What a run needs to write this output, appended to a not-found error.
+
+    Returns
+    -------
+    list[TimestampedOutputFile]
+        The files of every source in the order given, without duplicates.
+
+    Raises
+    ------
+    CstarError
+        If a step record cannot be read, or a file it lists is missing.
+    FileNotFoundError
+        If a source holds no such output.
+    ValueError
+        If a source does not exist, names a file that is not such output, or
+        holds a partitioned piece of it.
+    """
+    found: dict[Path, _File] = {}
+    for source in sources:
+        for file in _source_files(source.location, file_type, kind, hint):
+            if file.is_partitioned:
+                msg = (
+                    f"{file.path} is a partitioned piece of {file_type.LABEL}, not a "
+                    "whole file. Join the pieces first (C-Star steps leave whole "
+                    "files in `<step>/output/`), or point the source at the step's "
+                    "`output/`."
+                )
+                raise ValueError(msg)
+            found.setdefault(file.path, file)
+
+    log.debug(f"Found {len(found)} {file_type.LABEL} files in {len(sources)} sources")
+    return list(found.values())
 
 
 def find_cdr_output(sources: Sequence[PathLocation]) -> list[CdrOutputFile]:
@@ -284,23 +414,43 @@ def find_cdr_output(sources: Sequence[PathLocation]) -> list[CdrOutputFile]:
         If a source does not exist, names a file that is not `_cdr` output, or
         holds a partitioned piece of `_cdr` output.
     """
-    found: dict[Path, CdrOutputFile] = {}
-    for source in sources:
-        for file in _source_files(source.location):
-            if file.is_partitioned:
-                msg = (
-                    f"{file.path} is a partitioned piece of CDR output, not a whole "
-                    "file. Join the pieces first (C-Star steps leave whole files in "
-                    "`<step>/output/`), or point the source at the step's `output/`."
-                )
-                raise ValueError(msg)
-            found.setdefault(file.path, file)
-
-    log.debug(f"Found {len(found)} CDR output files in {len(sources)} sources")
-    return list(found.values())
+    return _find_output_files(
+        sources, CdrOutputFile, ArtifactKind.cdr_output, _CDR_OUTPUT_HINT
+    )
 
 
-def check_required_variables(files: Sequence[CdrOutputFile]) -> None:
+def find_upscaling_output(sources: Sequence[PathLocation]) -> list[UpscalingFile]:
+    """Locate the `_uscl` output files in each source.
+
+    Parameters
+    ----------
+    sources : Sequence[PathLocation]
+        The directories or files to read, in order (see `find_cdr_output`).
+
+    Returns
+    -------
+    list[UpscalingFile]
+        The files of every source in the order given, without duplicates.
+
+    Raises
+    ------
+    CstarError
+        If a step record cannot be read, or a `_uscl` file it lists is missing.
+    FileNotFoundError
+        If a source holds no `_uscl` output.
+    ValueError
+        If a source does not exist, names a file that is not `_uscl` output, or
+        holds a partitioned piece of `_uscl` output.
+    """
+    return _find_output_files(
+        sources, UpscalingFile, ArtifactKind.upscaling, _UPSCALING_OUTPUT_HINT
+    )
+
+
+def check_required_variables(
+    files: Sequence[CdrOutputFile],
+    required: Mapping[str, str] = _REQUIRED_VARIABLES,
+) -> None:
     """Verify that `_cdr` output holds the variables the CDR metrics need.
 
     Only the variable names are read, so the check is cheap for large output.
@@ -309,6 +459,8 @@ def check_required_variables(files: Sequence[CdrOutputFile]) -> None:
     ----------
     files : Sequence[CdrOutputFile]
         The output files of one domain.
+    required : Mapping[str, str]
+        The variables to look for, each with the ROMS setting that writes it.
 
     Raises
     ------
@@ -322,7 +474,7 @@ def check_required_variables(files: Sequence[CdrOutputFile]) -> None:
     lacking: dict[str, list[Path]] = defaultdict(list)
     for file in files:
         with xr.open_dataset(file.path, decode_times=False) as ds:
-            for name in _REQUIRED_VARIABLES:
+            for name in required:
                 if name not in ds.variables:
                     lacking[name].append(file.path)
 
@@ -331,7 +483,7 @@ def check_required_variables(files: Sequence[CdrOutputFile]) -> None:
 
     by_setting: dict[str, list[str]] = defaultdict(list)
     for name, paths in lacking.items():
-        by_setting[_REQUIRED_VARIABLES[name]].append(
+        by_setting[required[name]].append(
             f"`{name}` ({len(paths)} of {len(files)} files)"
         )
     problems = [
@@ -454,12 +606,98 @@ def load_cdr_output(
     return ds, grid.ds
 
 
-def metric_series(ds_cdr: "xr.Dataset") -> "xr.Dataset":
-    """Select the 1-D time series from the metrics computed by roms-tools.
+def supports_budget() -> bool:
+    """Whether the installed roms-tools computes the carbon budget.
 
-    Keeping every variable over `time` alone, rather than naming them, follows
-    whichever series the installed roms-tools computes. The 2-D area and 3-D
-    `hDIC` fields, with their lateral coordinates, are left out.
+    Returns
+    -------
+    bool
+        Whether its `compute_cdr_metrics` accepts `boundary` (and so
+        `region_masks`).
+    """
+    compute = roms_tools.analysis.cdr_analysis.compute_cdr_metrics
+    return _BOUNDARY_KEYWORD in inspect.signature(compute).parameters
+
+
+def check_budget_support(domains: Mapping[str, CdrDomain]) -> None:
+    """Verify the installed roms-tools can compute the budgets the domains ask for.
+
+    Parameters
+    ----------
+    domains : Mapping[str, CdrDomain]
+        The domains of the blueprint, by name.
+
+    Raises
+    ------
+    CstarError
+        If a domain asks for a budget and the installed roms-tools lacks it.
+    """
+    asking = [name for name, domain in domains.items() if domain.is_budget]
+    if asking and not supports_budget():
+        names = ", ".join(repr(name) for name in asking)
+        msg = (
+            f"Domains {names} ask for a carbon budget (`boundary_sources` or "
+            f"`region_mask`), but the installed roms-tools {roms_tools.__version__} "
+            "cannot compute one. Install a roms-tools whose `compute_cdr_metrics` "
+            "accepts `boundary` and `region_masks`."
+        )
+        raise CstarError(msg)
+
+
+def load_upscaling_output(files: Sequence[UpscalingFile]) -> "xr.Dataset":
+    """Open `_uscl` output as one time-sorted dataset in memory.
+
+    The boundary strips are small, so they are read whole. The times are left as
+    the seconds ROMS wrote, as roms-tools' budget expects.
+
+    Parameters
+    ----------
+    files : Sequence[UpscalingFile]
+        The output files to concatenate along time.
+
+    Returns
+    -------
+    xr.Dataset
+        The records of every file, sorted by `avg_begin_time`.
+    """
+    import xarray as xr
+
+    pieces = []
+    for file in files:
+        with xr.open_dataset(
+            file.path, decode_times=False, decode_timedelta=False
+        ) as ds:
+            pieces.append(ds.load())
+    return xr.concat(pieces, dim=_TIME_DIM).sortby("avg_begin_time")
+
+
+def load_region_masks(path: Path) -> "xr.Dataset":
+    """Open a region-mask file in memory.
+
+    Parameters
+    ----------
+    path : Path
+        A netCDF file whose data variables are the region masks.
+
+    Returns
+    -------
+    xr.Dataset
+        The masks.
+    """
+    import xarray as xr
+
+    with xr.open_dataset(path.expanduser()) as ds:
+        return ds.load()
+
+
+def metric_series(ds_cdr: "xr.Dataset") -> "xr.Dataset":
+    """Select the time series from the metrics computed by roms-tools.
+
+    Keeping every variable over `time` alone, or over `time` and one labelled
+    dimension (a string coordinate, such as the budget's `boundary` and
+    `region`), rather than naming them, follows whichever series the installed
+    roms-tools computes. The 2-D area and 3-D `hDIC` fields, with their lateral
+    coordinates, are left out.
 
     Parameters
     ----------
@@ -471,10 +709,20 @@ def metric_series(ds_cdr: "xr.Dataset") -> "xr.Dataset":
     xr.Dataset
         The time series, loaded into memory.
     """
-    names = [name for name, var in ds_cdr.data_vars.items() if var.dims == ("time",)]
+    labels = {
+        str(name)
+        for name, coord in ds_cdr.coords.items()
+        if coord.dims == (name,) and coord.dtype.kind in "OSU"
+    }
+    series_dims = [(_TIME_DIM,), *((_TIME_DIM, label) for label in labels)]
+    names = [name for name, var in ds_cdr.data_vars.items() if var.dims in series_dims]
     series = ds_cdr[names]
     series = series.drop_vars(
-        [name for name, coord in series.coords.items() if coord.dims != ("time",)]
+        [
+            name
+            for name, coord in series.coords.items()
+            if coord.dims not in [(_TIME_DIM,), *((label,) for label in labels)]
+        ]
     )
     return series.load()
 
@@ -615,7 +863,7 @@ def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", 
     name : str
         The domain's name, for messages.
     domain : CdrDomain
-        The domain's grid, sources and source role.
+        The domain's grid, sources, source role and budget inputs.
 
     Returns
     -------
@@ -634,9 +882,23 @@ def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", 
         source has the wrong sign (the message reports where).
     """
     prefix = f"Domain {name!r}: "
+    budget: dict[str, xr.Dataset] = {}
     try:
         files = find_cdr_output(domain.sources)
-        check_required_variables(files)
+        check_required_variables(
+            files,
+            {**_REQUIRED_VARIABLES, **_BUDGET_VARIABLES}
+            if domain.is_budget
+            else _REQUIRED_VARIABLES,
+        )
+        if domain.boundary_sources:
+            budget[_BOUNDARY_KEYWORD] = load_upscaling_output(
+                find_upscaling_output(domain.boundary_sources)
+            )
+        if domain.region_mask is not None:
+            budget[_REGION_MASKS_KEYWORD] = load_region_masks(
+                domain.region_mask.location
+            )
         ds, grid_ds = load_cdr_output(domain.grid.location, files)
     except FileNotFoundError as err:
         raise FileNotFoundError(f"{prefix}{err}") from err
@@ -647,7 +909,7 @@ def compute_domain_metrics(name: str, domain: CdrDomain) -> tuple["xr.Dataset", 
 
     try:
         ds_cdr = roms_tools.analysis.cdr_analysis.compute_cdr_metrics(
-            ds, grid_ds, source_role=domain.source_role
+            ds, grid_ds, source_role=domain.source_role, **budget
         )
     except ValueError as err:
         if domain.source_role != "release" or _RELEASE_CONSTRAINT_MARKER not in str(
@@ -677,6 +939,7 @@ class CdrMetricsRunner(BlueprintRunner[CdrMetricsBlueprint]):
             The result of the blueprint processing.
         """
         domains = self.blueprint.domains
+        check_budget_support(domains)
         results = {
             name: compute_domain_metrics(name, domain)
             for name, domain in domains.items()

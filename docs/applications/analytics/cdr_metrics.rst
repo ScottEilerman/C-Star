@@ -36,6 +36,15 @@ blueprint has one field, ``domains``. It maps a domain name to:
    ``release`` (the default) for the domain holding the CDR release, or
    ``transfer`` for a parent domain that receives the release from a nested
    child (see :ref:`blueprints-cdr-metrics-nested`).
+``boundary_sources``
+   Optional. The sources of the domain's ``_uscl`` (upscaling) output, listed
+   like ``sources``. With these the metrics include a carbon budget that
+   counts the export through the open boundaries (see
+   :ref:`blueprints-cdr-metrics-budget`).
+``region_mask``
+   Optional. The ``location`` of a netCDF file whose variables are 0/1 masks
+   on the ROMS grid (``eta_rho``, ``xi_rho``), one per region, for a budget per
+   region.
 
 One domain gives the metrics of a single run. Several domains, listed child
 first, are combined into one set of metrics. In a workplan the whole blueprint
@@ -136,6 +145,60 @@ cumulative sums.
    those of the same run without a restart, although the model state is identical. The
    flux-based metrics of a segmented run can therefore differ from the unsegmented
    run's; the metrics from DIC differences match it exactly.
+
+.. _blueprints-cdr-metrics-budget:
+
+Carbon budget and boundary export
+---------------------------------
+
+A domain that also gives ``boundary_sources``, ``region_mask`` or both gets a
+carbon budget: how much of the released alkalinity and DIC stays in the
+domain, and how much has left through its open boundaries. Point
+``boundary_sources`` at the output of the run that wrote the ``_uscl``
+files, next to ``sources``:
+
+.. code-block:: yaml
+
+    name: wio-cdr-budget
+    description: CDR metrics and budget for the western Indian Ocean release
+    application: cdr_metrics
+    domains:
+      wio:
+        grid:
+          location: input/wio_grid.nc
+        sources:
+          - location: runs/segment-01/output
+        boundary_sources:
+          - location: runs/segment-01/output
+        region_mask:
+          location: input/wio_regions.nc
+
+The run needs these settings:
+
+- ``cdr_output`` on, as for the metrics, and the extra ``_cdr`` variables
+  ``hALK``, ``hALK_ALT_CO2``, ``hDIC``, ``hDIC_ALT_CO2``, ``ALK_ALT_source``
+  and ``DIC_ALT_source``. The application reports any that are missing, with
+  the ROMS setting that writes them, before it computes anything.
+- ``upscale_settings.do_upscale`` on a MARBL build with CDR forcing, which
+  writes the ``_uscl`` files with the alkalinity and DIC that crossed each
+  open boundary.
+- A ``_cdr`` output period that is a whole multiple of the ``_uscl`` output
+  period, so every ``_cdr`` record ends on a ``_uscl`` window. The ``_uscl``
+  record that follows the first ``_cdr`` record must begin where that record
+  ends.
+
+The budget needs a roms-tools whose ``compute_cdr_metrics`` accepts ``boundary``
+and ``region_masks``; the application stops before loading anything if the
+installed roms-tools does not, and names the domains that asked for it.
+
+``cdr_metrics.nc`` then also holds, per domain, the alkalinity and DIC exported
+through each open side (``cdr_ALK_export``, ``cdr_DIC_export``, with the total
+and cumulative forms, over ``time`` and ``boundary``), the budget residual and
+its fraction of the release, and the inventory, release and uptake series. With
+``region_mask`` they are also given per region, over ``time`` and ``region``,
+with the mask names as ``region``. With several domains the names of a
+parent's variables start with the domain name, for example
+``parent_ALK_export`` over ``parent_boundary``.
 
 .. _blueprints-cdr-metrics-nested:
 

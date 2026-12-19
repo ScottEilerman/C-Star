@@ -105,10 +105,12 @@ from cstar.orchestration.transforms import (
 from cstar.roms.file_system import RomsFileSystemManager
 from cstar.roms.outputs import (
     EXTRACT_ROLE,
+    UPSCALING_SUFFIX,
     BoundaryFile,
     CarbonateSensitivityFile,
     CdrOutputFile,
     RestartFile,
+    UpscalingFile,
     restart_timestamp,
     warn_on_restart_start_date_mismatch,
 )
@@ -3082,6 +3084,58 @@ def test_cdr_output_file_find_skips_sibling_kinds(tmp_path: Path) -> None:
     (tmp_path / "x_cdr.20120101000000_old.nc").write_text("mock")
     with pytest.raises(ValueError, match="naming convention"):
         CdrOutputFile.find(tmp_path)
+
+
+def test_upscaling_file_find_requires_the_timestamp_after_the_suffix(
+    tmp_path: Path,
+) -> None:
+    """Verify the `_uscl` search finds only upscaling output, parses its names and
+    flags a partitioned piece, while a name with the timestamp that breaks the
+    naming convention still raises.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary directory to search.
+    """
+    for name in (
+        "x_uscl.20120101020000.nc",
+        "x_uscl.20120101000000.nc",
+        "x_uscl.20120101040000.003.nc",
+        "x_cdr.20120101000000.nc",
+        "x_his.20120101000000.nc",
+        "x_uscl.nc",
+        "x_usclfoo.nc",
+    ):
+        (tmp_path / name).write_text("mock")
+
+    found = UpscalingFile.find(tmp_path)
+
+    assert found is not None
+    assert [f.path.name for f in found] == [
+        "x_uscl.20120101000000.nc",
+        "x_uscl.20120101020000.nc",
+        "x_uscl.20120101040000.003.nc",
+    ]
+    assert all(type(f) is UpscalingFile for f in found)
+    assert [f.timestamp.hour for f in found] == [0, 2, 4]
+    assert [f.is_partitioned for f in found] == [False, False, True]
+    assert found[2].partition == 3
+    assert UpscalingFile.SUFFIX == UPSCALING_SUFFIX
+
+    (tmp_path / "x_uscl.20120101000000_old.nc").write_text("mock")
+    with pytest.raises(ValueError, match="naming convention"):
+        UpscalingFile.find(tmp_path)
+
+
+def test_upscaling_file_find_names_its_kind_when_nothing_is_found(
+    tmp_path: Path,
+) -> None:
+    """Verify an empty search says it located no upscaling output."""
+    (tmp_path / "x_cdr.20120101000000.nc").write_text("mock")
+
+    with pytest.raises(FileNotFoundError, match="No upscaling output files located"):
+        UpscalingFile.find(tmp_path, notfound_ok=False)
 
 
 def test_timestamped_output_file_base_search_rejects_misnamed_files(
