@@ -1774,6 +1774,43 @@ class TestAttach:
         assert sim.exe_path is not None
         assert sim._namelist_schema is RomsGpuNamelistV0_2_0
 
+    def test_adopts_the_executable_in_a_clone_it_attaches_just_now(
+        self, built: Path, make_simulation: SimulationFactory, gpu_system: mock.Mock
+    ) -> None:
+        """A run resumed in a new process (a `--pre-run` step submitted later)
+        holds no clone until `attach` adopts it, and the executable is in it.
+        """
+        sim = make_simulation(namelist_overrides={"rho0_settings": {"rho0": 1025.3}})
+        assert sim.codebase.working_copy is None
+
+        def adopt_clone(target_dir: Path) -> None:
+            assert target_dir == stage_codebase(sim)
+
+        with (
+            mock.patch.object(
+                ROMSGpuExternalCodeBase, "attach", side_effect=adopt_clone
+            ),
+            mock.patch("cstar.roms.simulation.verify_roms_linkage") as mock_linkage,
+        ):
+            sim.attach()
+
+        mock_linkage.assert_called_once_with(built / GPU_EXECUTABLE_NAME)
+        assert sim.exe_path == built / GPU_EXECUTABLE_NAME
+        assert sim._exe_hash is not None
+
+    def test_reports_the_executable_when_the_clone_is_missing(
+        self, make_simulation: SimulationFactory, gpu_system: mock.Mock
+    ) -> None:
+        sim = make_simulation()
+
+        with pytest.raises(CstarExpectationFailed) as raised:
+            sim.attach()
+
+        message = str(raised.value)
+        assert "no git checkout" in message
+        assert "compiled ROMS executable: no build directory" in message
+        assert sim.exe_path is None
+
     @staticmethod
     def _refused(make_simulation: SimulationFactory) -> str:
         sim = make_simulation(namelist_overrides={"rho0_settings": {"rho0": 1025.3}})

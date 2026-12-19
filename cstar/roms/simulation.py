@@ -2846,7 +2846,8 @@ class ROMSSimulation(Simulation):
             except self._ATTACH_COMPONENT_ERRORS as e:
                 problems.append(str(e))
 
-        # read once the compile-time code is attached: it locates the build directory
+        # read once the compile-time code is attached: it locates the build
+        # directory of a step that adopted its build, which holds no checkouts
         record = (
             read_build_record(build_dir / BUILD_RECORD_NAME)
             if (build_dir := self._build_dir) is not None
@@ -2873,6 +2874,9 @@ class ROMSSimulation(Simulation):
                     )
                 except self._ATTACH_COMPONENT_ERRORS as e:
                     problems.append(str(e))
+            # again, now the codebases are attached: a subclass may build inside
+            # one (roms-marbl-gpu builds in its clone, and never adopts a build)
+            build_dir = self._build_dir
 
         # Mirrors pre_run's own check -- recorded once, rather than once per
         # dataset, so it appears in `problems` a single time.
@@ -2925,7 +2929,12 @@ class ROMSSimulation(Simulation):
             except self._ATTACH_COMPONENT_ERRORS as e:
                 problems.append(str(e))
 
-        if build_dir is not None:
+        if build_dir is None:
+            problems.append(
+                "compiled ROMS executable: no build directory, as the code it is "
+                "built from is not staged"
+            )
+        else:
             exe_path = build_dir / self._executable_name
             if not exe_path.exists():
                 problems.append(f"compiled ROMS executable {exe_path}")
@@ -2990,7 +2999,9 @@ class ROMSSimulation(Simulation):
         """The directory holding the compiled executable and its build record.
 
         An override point: a subclass that builds elsewhere returns its own
-        directory.
+        directory. `attach` reads it before and again after it attaches the
+        codebases: a build of the step's own may depend on their working copies,
+        but an adopted build's directory must be found without them.
 
         Returns
         -------
