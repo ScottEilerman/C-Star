@@ -765,6 +765,30 @@ class CdrOutputFile(TimestampedOutputFile):
         return f"*{cls.SUFFIX}.{TIMESTAMP_GLOB}*.{cls.EXT}"
 
 
+class UpscalingFile(TimestampedOutputFile):
+    """Reference to a path that contains the boundary tracer fluxes of upscaling
+    (`<base>_uscl.<timestamp>.nc`), as written by a UCLA-ROMS run that sets
+    `upscale_settings.do_upscale`.
+    """
+
+    SUFFIX: t.ClassVar[str] = UPSCALING_SUFFIX
+    """A unique suffix found in the name of upscaling output files."""
+    LABEL: t.ClassVar[str] = "upscaling output"
+
+    @classmethod
+    def _search_glob(cls) -> str:
+        """Return a glob requiring the timestamp right after the suffix.
+
+        Like `CdrOutputFile`, so a name that only starts with the suffix is not a
+        candidate.
+
+        Returns
+        -------
+        str
+        """
+        return f"*{cls.SUFFIX}.{TIMESTAMP_GLOB}*.{cls.EXT}"
+
+
 OUTPUT_STREAMS: t.Final[tuple[tuple[str, ArtifactKind, dict[str, str]], ...]] = (
     (f"{OUTPUT_ROOT_NAME}{RestartFile.SUFFIX}", ArtifactKind.restart, {}),
     (f"{OUTPUT_ROOT_NAME}_his", ArtifactKind.history, {}),

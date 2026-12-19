@@ -144,6 +144,9 @@ UCLA-ROMS runs with MARBL.
 - :download:`CDR Metrics Blueprint Schema v1.1.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/cdr_metrics/cdr_metrics_schema.1.1.0.json>`
 - :download:`CDR Metrics Blueprint Schema v1.1.1 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/cdr_metrics/cdr_metrics_schema.1.1.1.json>`:
   declares the optional ``$schema`` key that names the schema a blueprint follows.
+- :download:`CDR Metrics Blueprint Schema v1.2.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/cdr_metrics/cdr_metrics_schema.1.2.0.json>`:
+  adds the optional per-domain ``boundary_sources`` and ``region_mask`` for the
+  carbon budget.
 
 
 carbonate-process-model Blueprint (experimental)

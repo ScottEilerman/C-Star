@@ -10,10 +10,12 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import yaml
 from pydantic import ValidationError
 
 from cstar.applications import cdr_metrics
 from cstar.applications.cdr_metrics import (
+    _BUDGET_VARIABLES,
     _REQUIRED_VARIABLES,
     APP_NAME,
     DOMAINS_FIGURE_FILENAME,
@@ -23,13 +25,17 @@ from cstar.applications.cdr_metrics import (
     CdrMetricsApplication,
     CdrMetricsBlueprint,
     CdrMetricsRunner,
+    check_budget_support,
     check_contiguous,
     check_required_variables,
     compute_domain_metrics,
     find_cdr_output,
+    find_upscaling_output,
     load_cdr_output,
+    load_upscaling_output,
     metric_series,
     source_sign_report,
+    supports_budget,
 )
 from cstar.applications.core import ArtifactKind, RunnerRequest, get_application
 from cstar.base.exceptions import CstarError
@@ -39,15 +45,26 @@ from cstar.orchestration.manifest import (
     STEP_RECORD_NAME,
     Product,
     StepRecord,
+    describe_steps,
     expand_artifacts,
     write_step_record,
 )
-from cstar.orchestration.models import BlueprintIdentity, PathLocation
-from cstar.orchestration.serialization import load_blueprint
-from cstar.roms.outputs import CdrOutputFile
+from cstar.orchestration.models import BlueprintIdentity, PathLocation, Workplan
+from cstar.orchestration.serialization import (
+    deserialize,
+    load_blueprint,
+    serialize,
+)
+from cstar.roms.outputs import CdrOutputFile, UpscalingFile
 
 WINDOW = 3600.0
 """The averaging window length (seconds) of the synthetic CDR output."""
+
+needs_budget = pytest.mark.skipif(
+    not supports_budget(),
+    reason="the installed roms-tools has no carbon budget (no `check_cdr_metrics_inputs`)",
+)
+"""Marks a test that computes the budget with roms-tools."""
 
 
 def _touch(path: Path) -> Path:
@@ -57,21 +74,28 @@ def _touch(path: Path) -> Path:
     return path
 
 
-def _write_cdr_file(path: Path, *, omit: Sequence[str] = ()) -> Path:
+def _write_cdr_file(
+    path: Path, *, omit: Sequence[str] = (), budget: bool = False
+) -> Path:
     """Write a minimal NetCDF `_cdr` file, holding the variables the metrics need.
 
     Only the variable names matter: the application reads the names from disk,
     and the data comes from the patched `ROMSOutput`. Variables in *omit* are
-    left out.
+    left out. With `budget`, the variables of the budget are written too.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    names = [name for name in _REQUIRED_VARIABLES if name not in omit]
+    wanted = {**_REQUIRED_VARIABLES, **(_BUDGET_VARIABLES if budget else {})}
+    names = [name for name in wanted if name not in omit]
     xr.Dataset({name: ("time", np.zeros(2)) for name in names}).to_netcdf(path)
     return path
 
 
 def _domain(
-    grid: Path, *sources: Path, source_role: str | None = None
+    grid: Path,
+    *sources: Path,
+    source_role: str | None = None,
+    boundary_sources: Sequence[Path] = (),
+    region_mask: Path | None = None,
 ) -> dict[str, Any]:
     """Build the raw mapping of one domain."""
     domain: dict[str, Any] = {
@@ -80,6 +104,10 @@ def _domain(
     }
     if source_role is not None:
         domain["source_role"] = source_role
+    if boundary_sources:
+        domain["boundary_sources"] = [{"location": str(p)} for p in boundary_sources]
+    if region_mask is not None:
+        domain["region_mask"] = {"location": str(region_mask)}
     return domain
 
 
@@ -99,6 +127,40 @@ def _window_ds(begin: Sequence[float], end: Sequence[float]) -> xr.Dataset:
     )
 
 
+_OPEN_SIDES = ("south", "east", "north", "west")
+"""The open sides of the synthetic budget fixtures, in roms-tools' order."""
+_SIDE_SHARE = {"south": 1.0, "east": 0.25, "north": 0.5, "west": 0.25}
+"""Each side's share of the export of the south side."""
+_USCL_PER_CDR = 2
+"""`_uscl` windows per `_cdr` window."""
+_USCL_WINDOW = WINDOW / _USCL_PER_CDR
+"""The `_uscl` window length (seconds)."""
+_EXPORT_RATE = {"ALK": 1e-4, "DIC": 2e-4}
+"""Outward transport (mol/s) of each tracer through the south side in the first
+`_uscl` window; it grows by that much with each window."""
+_CELL_AREA = 1e6
+"""The area (m^2) of a grid cell of `_grid_ds`."""
+_FLUX_ANOMALY = 1e-7
+"""The air-sea flux anomaly (mmol/m^2/s) of the first record of a budget fixture."""
+
+
+def _uscl_transport(tracer: str, side: str, windows: Sequence[int]) -> np.ndarray:
+    """Return the outward transport (mol/s) through `side` in `_uscl` windows `windows`."""
+    return _EXPORT_RATE[tracer] * _SIDE_SHARE[side] * (np.asarray(windows) + 1.0)
+
+
+def _cdr_export(tracer: str, n: int, sides: Sequence[str] = _OPEN_SIDES) -> np.ndarray:
+    """Return the cumulative export (mol) through `sides` at each of `n` `_cdr` records.
+
+    The budget starts at the first record, so the first value is 0.
+    """
+    windows = np.arange(_USCL_PER_CDR * (n - 1))
+    per_window = (
+        sum(_uscl_transport(tracer, side, windows) for side in sides) * _USCL_WINDOW
+    )
+    return np.r_[0.0, np.cumsum(per_window)[_USCL_PER_CDR - 1 :: _USCL_PER_CDR]]
+
+
 def _cdr_output_ds(
     n: int = 4,
     *,
@@ -106,6 +168,7 @@ def _cdr_output_ds(
     lat_range: tuple[float, float] = (0.0, 0.0),
     transfer: bool = False,
     ny: int = 3,
+    budget: bool = False,
 ) -> xr.Dataset:
     """Build a dask-backed CDR output with `n` contiguous records, as `ROMSOutput` yields.
 
@@ -113,20 +176,24 @@ def _cdr_output_ds(
     inventory differ from the control (`*_ALT_CO2`) by an amount growing in time.
     With `transfer`, that cell's sources have the opposite signs, as a parent's
     signed perturbation can. The `ny` x 4 cells span the given longitude and
-    latitude ranges.
+    latitude ranges. With `budget`, the release is in an interior cell (the budget
+    refuses one on the outer ring) and the variables of the budget are added,
+    with the units it reads.
     """
     nz, nx = 2, 4
     begin = WINDOW * np.arange(n)
     growth = np.arange(1, n + 1, dtype=float)
 
     sign = -1.0 if transfer else 1.0
+    cell = (1, 1) if budget else (0, 0)
     alk = np.zeros((n, nz, ny, nx))
-    alk[:, 0, 0, 0] = sign
+    alk[:, 0, cell[0], cell[1]] = sign
     dic = np.zeros((n, nz, ny, nx))
-    dic[:, 0, 0, 0] = -sign
+    dic[:, 0, cell[0], cell[1]] = -sign
     lat, lon = np.meshgrid(
         np.linspace(*lat_range, ny), np.linspace(*lon_range, nx), indexing="ij"
     )
+    flux_scale = _FLUX_ANOMALY if budget else 1e-3
     flux = np.broadcast_to(growth[:, None, None], (n, ny, nx))
     inventory = np.broadcast_to(growth[:, None, None, None], (n, nz, ny, nx))
 
@@ -138,8 +205,8 @@ def _cdr_output_ds(
             "avg_end_time": ("time", begin + WINDOW),
             "ALK_source": (dims4, alk),
             "DIC_source": (dims4, dic),
-            "FG_CO2": (dims3, 2e-3 * flux, {"units": "mmol/m^2/s"}),
-            "FG_ALT_CO2": (dims3, 1e-3 * flux, {"units": "mmol/m^2/s"}),
+            "FG_CO2": (dims3, 2 * flux_scale * flux, {"units": "mmol/m^2/s"}),
+            "FG_ALT_CO2": (dims3, flux_scale * flux, {"units": "mmol/m^2/s"}),
             "hDIC": (dims4, 10.0 + inventory, {"units": "mmol/m^2"}),
             "hDIC_ALT_CO2": (dims4, np.full((n, nz, ny, nx), 10.0)),
         },
@@ -149,7 +216,79 @@ def _cdr_output_ds(
             "lon_rho": (("eta_rho", "xi_rho"), lon),
         },
     )
+    if budget:
+        # The anomaly is all in the release cell, sized so the budget closes: its
+        # change is the release (plus uptake, for DIC) less the export that
+        # `_write_uscl_file` writes.
+        zero = np.zeros((n, nz, ny, nx))
+        released = sign * 1e-3 * WINDOW * np.arange(n)
+        uptake_per_window = (
+            _FLUX_ANOMALY * 1e-3 * growth * (ny - 2) * (nx - 2) * _CELL_AREA * WINDOW
+        )
+        uptaken = np.r_[0.0, np.cumsum(uptake_per_window[1:])]
+        amount = {
+            "ALK": 0.5 + released - _cdr_export("ALK", n),
+            "DIC": -released + uptaken - _cdr_export("DIC", n),
+        }
+        for tracer, unit in (("ALK", "meq/m^2"), ("DIC", "mmol/m^2")):
+            h = zero.copy()
+            h[:, 0, cell[0], cell[1]] = amount[tracer] * 1e3 / _CELL_AREA
+            ds[f"h{tracer}"] = (dims4, h, {"units": unit})
+            ds[f"h{tracer}_ALT_CO2"] = (dims4, zero, {"units": unit})
+            ds[f"{tracer}_ALT_source"] = (dims4, zero, {"units": "mmol/s"})
+            ds[f"{tracer}_source"].attrs["units"] = "mmol/s"
     return ds.chunk({"time": 1})
+
+
+def _write_uscl_file(
+    path: Path,
+    windows: Sequence[int],
+    *,
+    sides: Sequence[str] = _OPEN_SIDES,
+    ny: int = 3,
+) -> Path:
+    """Write a `_uscl` file as ucla-roms does, with one record per window in `windows`.
+
+    Window `i` begins at the end of the first `_cdr` window plus `i` `_uscl` periods.
+    Each open side has `ALK_add_<side>` and `DIC_add_<side>`, transport through the
+    side per layer and point (north and south over `s_rho` and `xi_rho`, east and
+    west over `s_rho` and `eta_rho`), positive out of the domain, as the product of
+    a concentration and a flow.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nz, nx = 2, 4
+    i = np.asarray(windows)
+    begin = WINDOW + i * _USCL_WINDOW
+    data: dict[str, Any] = {
+        "avg_begin_time": ("time", begin),
+        "avg_end_time": ("time", begin + _USCL_WINDOW),
+    }
+    units = {"ALK": "meq/m^3 * m3/s", "DIC": "mmol/m^3 * m3/s"}
+    for side in sides:
+        along = ("xi_rho", nx) if side in ("north", "south") else ("eta_rho", ny)
+        dims = ("time", "s_rho", along[0])
+        for tracer in ("ALK", "DIC"):
+            # mol/s to meq/s (or mmol/s), shared by the layers and points
+            per_cell = _uscl_transport(tracer, side, i) * 1e3 / (nz * along[1])
+            strip = np.broadcast_to(per_cell[:, None, None], (i.size, nz, along[1]))
+            data[f"{tracer}_add_{side}"] = (
+                dims,
+                strip.copy(),
+                {"units": units[tracer]},
+            )
+    xr.Dataset(data, coords={"time": begin + _USCL_WINDOW / 2}).to_netcdf(path)
+    return path
+
+
+def _write_region_mask(path: Path, ny: int = 3) -> Path:
+    """Write two region masks: the interior row, and everything else."""
+    inside = np.zeros((ny, 4), dtype=np.int8)
+    inside[1, 1:3] = 1
+    dims = ("eta_rho", "xi_rho")
+    xr.Dataset({"shelf": (dims, inside), "offshore": (dims, 1 - inside)}).to_netcdf(
+        path
+    )
+    return path
 
 
 def _grid_ds(ny: int = 3) -> xr.Dataset:
@@ -948,7 +1087,7 @@ class TestComputeDomainMetrics:
         assert metrics.call_args.kwargs["source_role"] == "release"
 
     @pytest.mark.usefixtures("wrong_sign_ds")
-    def test_transfer_failure_propagates_unchanged(
+    def test_transfer_failure_is_not_explained(
         self,
         tmp_path: Path,
         cdr_dirs: dict[str, Path],
@@ -965,18 +1104,19 @@ class TestComputeDomainMetrics:
         with pytest.raises(ValueError, match="violates release constraints") as exc:
             compute_domain_metrics("wio", domain)
 
-        assert str(exc.value) == self._SIGN_ERROR
+        assert str(exc.value) == f"Domain 'wio': {self._SIGN_ERROR}"
+        assert isinstance(exc.value.__cause__, ValueError)
         report.assert_not_called()
         assert metrics.call_args.kwargs["source_role"] == "transfer"
 
     @pytest.mark.usefixtures("wrong_sign_ds")
-    def test_unrelated_error_propagates_unchanged(
+    def test_unrelated_error_is_only_prefixed(
         self,
         tmp_path: Path,
         cdr_dirs: dict[str, Path],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Verify other errors of roms-tools for a release domain are not rewritten."""
+        """Verify other errors of roms-tools get the domain prefix and nothing else."""
         self._raising_metrics(monkeypatch, ValueError("something else"))
         report = mock.Mock()
         monkeypatch.setattr(cdr_metrics, "source_sign_report", report)
@@ -985,7 +1125,8 @@ class TestComputeDomainMetrics:
         with pytest.raises(ValueError, match="something else") as exc:
             compute_domain_metrics("wio", domain)
 
-        assert str(exc.value) == "something else"
+        assert str(exc.value) == "Domain 'wio': something else"
+        assert isinstance(exc.value.__cause__, ValueError)
         report.assert_not_called()
 
     @pytest.mark.usefixtures("wrong_sign_ds")
@@ -1463,3 +1604,1090 @@ class TestNestedCdrMetricsRunner:
 
         assert runner.state.status != ExecutionStatus.COMPLETED
         assert not (nested_bp.effective_working_dir / "output").exists()
+
+
+_CDR_1_1_1_BLUEPRINT = """\
+application: cdr_metrics
+schema_version: 1.1.1
+name: hash-cdr
+description: A cdr_metrics blueprint written at 1.1.1.
+domains:
+  child:
+    source_role: release
+    grid:
+      location: /data/child_grid.nc
+    sources:
+      - location: /data/runs/child/output
+  parent:
+    source_role: transfer
+    grid:
+      location: /data/parent_grid.nc
+    sources:
+      - location: /data/runs/parent/output
+"""
+"""A blueprint as 1.1.1 wrote it, before `boundary_sources` and `region_mask`."""
+
+_CDR_1_1_1_WORKPLAN = """\
+name: hash-cdr-wp
+description: One cdr_metrics step.
+steps:
+  - name: metrics
+    application: cdr_metrics
+    blueprint: cdr.yaml
+"""
+
+_CDR_1_1_1_CONTENT_HASH = (
+    "bp-v2:b98d6cd8f4f456f8b177df24cfe457949bab4b65d65f9feec9150c2d56d52139"
+)
+_CDR_1_1_1_DEFINITION_HASH = (
+    "def-v2:47ca919e78e910fafcde5d0780fd810ac324c2f9dc92dc8fef8bbcc680eee848"
+)
+"""The hashes of the files above, taken with the code of schema 1.1.1. Locations
+are absolute: a relative one is anchored to the file, which moves the hash."""
+
+
+class TestBudgetBlueprint:
+    """Tests for the budget fields of the blueprint."""
+
+    def test_new_fields_default_to_no_budget(self, tmp_path: Path) -> None:
+        """Verify a domain without the fields has no budget inputs."""
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "grid.nc", tmp_path / "out")
+        )
+
+        assert domain.boundary_sources == []
+        assert domain.region_mask is None
+        assert domain.is_budget is False
+        assert CdrMetricsBlueprint.model_fields["schema_version"].default == "1.2.0"
+
+    @pytest.mark.parametrize(
+        ("boundary", "mask", "expected"),
+        [
+            pytest.param(True, False, True, id="boundary"),
+            pytest.param(False, True, True, id="mask"),
+            pytest.param(True, True, True, id="both"),
+            pytest.param(False, False, False, id="neither"),
+        ],
+    )
+    def test_either_field_makes_a_budget_domain(
+        self, tmp_path: Path, boundary: bool, mask: bool, expected: bool
+    ) -> None:
+        """Verify a domain asks for the budget when it sets either field."""
+        domain = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "grid.nc",
+                tmp_path / "out",
+                boundary_sources=[tmp_path / "bry"] if boundary else (),
+                region_mask=tmp_path / "mask.nc" if mask else None,
+            )
+        )
+
+        assert domain.is_budget is expected
+
+    def test_the_fields_round_trip(
+        self, blueprint_kwargs: dict[str, Any], tmp_path: Path
+    ) -> None:
+        """Verify a blueprint with the fields is written and read back with them."""
+        blueprint_kwargs["domains"]["wio"].update(
+            boundary_sources=[
+                {"location": str(tmp_path / "bry-1")},
+                {"location": str(tmp_path / "b2")},
+            ],
+            region_mask={"location": str(tmp_path / "mask.nc")},
+        )
+        bp = CdrMetricsBlueprint(**blueprint_kwargs)
+        path = tmp_path / "bp.yaml"
+        assert serialize(path, bp)
+
+        loaded = load_blueprint(path, CdrMetricsBlueprint)
+
+        domain = loaded.domains["wio"]
+        assert [p.location for p in domain.boundary_sources] == [
+            tmp_path / "bry-1",
+            tmp_path / "b2",
+        ]
+        assert domain.region_mask is not None
+        assert domain.region_mask.location == tmp_path / "mask.nc"
+        assert loaded.content_hash() == bp.content_hash()
+
+    def test_an_earlier_blueprint_hashes_as_it_did(self, tmp_path: Path) -> None:
+        """Verify a 1.1.1 file loads unchanged, keeps its version and hashes, with
+        the step that runs it, to the digests taken before the fields existed.
+        """
+        (tmp_path / "cdr.yaml").write_text(_CDR_1_1_1_BLUEPRINT)
+        (tmp_path / "wp.yaml").write_text(_CDR_1_1_1_WORKPLAN)
+
+        loaded = deserialize(tmp_path / "cdr.yaml", CdrMetricsBlueprint)
+
+        assert loaded.schema_version == "1.1.1"
+        assert all(not d.is_budget for d in loaded.domains.values())
+        assert loaded.content_hash() == _CDR_1_1_1_CONTENT_HASH
+        plan = deserialize(tmp_path / "wp.yaml", Workplan)
+        facts = describe_steps(plan, tmp_path)
+        assert facts["metrics"].definition_hash == _CDR_1_1_1_DEFINITION_HASH
+        assert yaml.safe_load(_CDR_1_1_1_BLUEPRINT)["schema_version"] == "1.1.1"
+
+
+def _write_step_record(step_root: Path, kind: ArtifactKind, *paths: Path) -> None:
+    """Write the record of a step that listed `paths` as products of `kind`."""
+    record = StepRecord(
+        step="producer",
+        application="roms_marbl",
+        blueprint=BlueprintIdentity(
+            kind="Blueprint", application="roms_marbl", name="bp"
+        ),
+        outcome="completed",
+        finished_at=datetime(2026, 10, 15, 12, tzinfo=UTC),
+        products=[
+            Product(kind=kind, path=path.relative_to(step_root).as_posix())
+            for path in paths
+        ],
+    )
+    write_step_record(step_root, record)
+
+
+@pytest.fixture
+def uscl_dir(tmp_path: Path) -> Path:
+    """A step directory whose `output` holds `_uscl` files, `_cdr` files and others."""
+    step = tmp_path / "bry-step"
+    out = step / "output"
+    _write_uscl_file(out / "x_uscl.20120101010000.nc", [0, 1, 2])
+    _write_uscl_file(out / "x_uscl.20120101030000.nc", [3, 4, 5])
+    _write_cdr_file(out / "x_cdr.20120101000000.nc")
+    _touch(out / "x_his.20120101000000.nc")
+    return step
+
+
+class TestFindUpscalingOutput:
+    """Tests for `find_upscaling_output`, and the messages it shares with `find_cdr_output`."""
+
+    def test_a_directory_is_searched_for_upscaling_files_only(
+        self, uscl_dir: Path
+    ) -> None:
+        """Verify the search finds the `_uscl` files and skips the other streams."""
+        found = find_upscaling_output(_locations(uscl_dir / "output"))
+
+        assert [f.path.name for f in found] == [
+            "x_uscl.20120101010000.nc",
+            "x_uscl.20120101030000.nc",
+        ]
+        assert all(type(f) is UpscalingFile for f in found)
+
+    def test_recorded_files_are_read_and_unrecorded_ones_are_not(
+        self, uscl_dir: Path
+    ) -> None:
+        """Verify the files a record lists as `upscaling` products are the ones read."""
+        recorded = uscl_dir / "output" / "x_uscl.20120101030000.nc"
+        _write_step_record(uscl_dir, ArtifactKind.upscaling, recorded)
+
+        found = find_upscaling_output(_locations(uscl_dir / "output"))
+
+        assert [f.path for f in found] == [recorded.resolve()]
+
+    def test_a_record_of_another_kind_leaves_the_directory_searched(
+        self, uscl_dir: Path
+    ) -> None:
+        """Verify `cdr_output` products in the record are not taken for `_uscl` output."""
+        _write_step_record(
+            uscl_dir,
+            ArtifactKind.cdr_output,
+            uscl_dir / "output" / "x_cdr.20120101000000.nc",
+        )
+
+        found = find_upscaling_output(_locations(uscl_dir / "output"))
+
+        assert len(found) == 2
+
+    def test_a_missing_recorded_file_is_refused(self, uscl_dir: Path) -> None:
+        """Verify a recorded `_uscl` file that is gone is refused, naming it."""
+        _write_step_record(
+            uscl_dir,
+            ArtifactKind.upscaling,
+            uscl_dir / "output" / "x_uscl.20120101050000.nc",
+        )
+
+        with pytest.raises(CstarError, match=r"x_uscl\.20120101050000\.nc") as exc:
+            find_upscaling_output(_locations(uscl_dir / "output"))
+
+        assert "cstar run check" in str(exc.value)
+
+    def test_a_single_file_is_taken_as_it_is(self, uscl_dir: Path) -> None:
+        """Verify a file source is read whatever its siblings are."""
+        file = uscl_dir / "output" / "x_uscl.20120101030000.nc"
+
+        found = find_upscaling_output(_locations(file))
+
+        assert [f.path for f in found] == [file.resolve()]
+
+    def test_a_partitioned_piece_is_refused_naming_its_kind(
+        self, uscl_dir: Path
+    ) -> None:
+        """Verify a partitioned `_uscl` piece is refused as `_cdr` ones are."""
+        piece = _touch(uscl_dir / "output" / "x_uscl.20120101050000.003.nc")
+        _write_step_record(uscl_dir, ArtifactKind.upscaling, piece)
+
+        with pytest.raises(ValueError, match="partitioned piece of upscaling output"):
+            find_upscaling_output(_locations(uscl_dir / "output"))
+
+    def test_a_partitioned_cdr_piece_keeps_its_message(
+        self, cdr_dirs: dict[str, Path]
+    ) -> None:
+        """Verify the refusal of a partitioned `_cdr` piece reads as before."""
+        piece = _touch(cdr_dirs["seg-01"] / "output" / "x_cdr.20120101090000.003.nc")
+        _write_step_record(cdr_dirs["seg-01"], ArtifactKind.cdr_output, piece)
+
+        with pytest.raises(ValueError) as exc:
+            find_cdr_output(_locations(cdr_dirs["seg-01"] / "output"))
+
+        assert str(exc.value) == (
+            f"{piece.resolve()} is a partitioned piece of CDR output, not a whole "
+            "file. Join the pieces first (C-Star steps leave whole files in "
+            "`<step>/output/`), or point the source at the step's `output/`."
+        )
+
+    def test_not_found_carries_the_hint_of_its_kind(self, tmp_path: Path) -> None:
+        """Verify each kind of output says what the producing run must set."""
+        empty = tmp_path / "empty"
+        empty.mkdir()
+
+        with pytest.raises(FileNotFoundError) as uscl:
+            find_upscaling_output(_locations(empty))
+        with pytest.raises(FileNotFoundError) as cdr:
+            find_cdr_output(_locations(empty))
+
+        assert "No upscaling output files located" in str(uscl.value)
+        assert "`upscale_settings.do_upscale`" in str(uscl.value)
+        assert "do_cdr_output" not in str(uscl.value)
+        assert "No CDR output files located" in str(cdr.value)
+        assert "`cdr_output.do_cdr_output`" in str(cdr.value)
+        assert "do_upscale" not in str(cdr.value)
+
+
+class TestLoadUpscalingOutput:
+    """Tests for `load_upscaling_output`."""
+
+    def test_files_are_joined_in_time_order_with_raw_times(
+        self, uscl_dir: Path
+    ) -> None:
+        """Verify files given latest first are concatenated along `time`, sorted by
+        window start, and the window times stay seconds.
+        """
+        files = find_upscaling_output(_locations(uscl_dir / "output"))
+
+        joined = load_upscaling_output(files[::-1])
+
+        # lazy: a long hourly run's strips are gigabytes per domain
+        assert joined["ALK_add_south"].chunks is not None
+        begin = WINDOW + _USCL_WINDOW * np.arange(6)
+        assert joined["avg_begin_time"].values.tolist() == begin.tolist()
+        assert joined["avg_end_time"].values.tolist() == (begin + _USCL_WINDOW).tolist()
+        assert joined["avg_begin_time"].dtype.kind == "f"
+        # ucla-roms' layout: north and south over s_rho and xi_rho, east and west
+        # over s_rho and eta_rho
+        assert joined["ALK_add_south"].dims == ("time", "s_rho", "xi_rho")
+        assert joined["DIC_add_west"].dims == ("time", "s_rho", "eta_rho")
+        assert joined["ALK_add_north"].attrs["units"] == "meq/m^3 * m3/s"
+        assert joined["DIC_add_north"].attrs["units"] == "mmol/m^3 * m3/s"
+        np.testing.assert_allclose(
+            joined["ALK_add_south"].sum(["s_rho", "xi_rho"]) * 1e-3,
+            _uscl_transport("ALK", "south", range(6)),
+        )
+
+    def test_a_file_that_cannot_be_read_is_named(self, tmp_path: Path) -> None:
+        """Verify a truncated file is refused with its path, not a bare HDF error."""
+        good = _write_uscl_file(tmp_path / "x_uscl.20120101010000.nc", [0])
+        bad = tmp_path / "x_uscl.20120101030000.nc"
+        bad.write_bytes(good.read_bytes()[:60])
+        files = find_upscaling_output(_locations(good, bad))
+
+        with pytest.raises(CstarError, match="Cannot read") as exc:
+            load_upscaling_output(files)
+
+        assert str(bad.resolve()) in str(exc.value)
+        assert isinstance(exc.value.__cause__, OSError)
+
+
+class TestBudgetCapability:
+    """Tests for the check that the installed roms-tools computes the budget."""
+
+    @staticmethod
+    def _legacy_metrics(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+        """Replace `compute_cdr_metrics` with one without `boundary`, and remove the
+        input check, as in roms-tools 5.6.0; return the keyword arguments of its
+        calls.
+        """
+        module = cdr_metrics.roms_tools.analysis.cdr_analysis
+        monkeypatch.delattr(module, "check_cdr_metrics_inputs", raising=False)
+        real = module.compute_cdr_metrics
+        calls: list[dict[str, Any]] = []
+
+        def legacy(
+            ds: xr.Dataset, grid_ds: xr.Dataset, source_role: str = "release"
+        ) -> xr.Dataset:
+            calls.append({"source_role": source_role})
+            return real(ds, grid_ds, source_role=source_role)
+
+        monkeypatch.setattr(module, "compute_cdr_metrics", legacy)
+        return calls
+
+    def test_supports_budget_follows_the_input_check(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify the budget is supported when roms-tools has its input check."""
+        module = cdr_metrics.roms_tools.analysis.cdr_analysis
+        monkeypatch.setattr(
+            module, "check_cdr_metrics_inputs", lambda *a, **k: None, raising=False
+        )
+        assert supports_budget() is True
+
+        self._legacy_metrics(monkeypatch)
+        assert supports_budget() is False
+
+    async def test_a_budget_blueprint_fails_before_anything_is_loaded(
+        self,
+        tmp_path: Path,
+        blueprint_kwargs: dict[str, Any],
+        fake_roms_tools: _FakeRomsTools,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a domain asking for a budget stops the run, naming the domain, the
+        installed roms-tools version and what is needed, before any file is read
+        (the `boundary_sources` here do not exist).
+        """
+        self._legacy_metrics(monkeypatch)
+        blueprint_kwargs["domains"]["wio"]["boundary_sources"] = [
+            {"location": str(tmp_path / "absent")}
+        ]
+        runner = _make_runner(CdrMetricsBlueprint(**blueprint_kwargs))
+
+        with pytest.raises(CstarError) as exc:
+            await runner.run()
+
+        message = str(exc.value)
+        assert "'wio'" in message
+        assert f"roms-tools {cdr_metrics.roms_tools.__version__}" in message
+        assert "`boundary` and `region_masks`" in message
+        assert fake_roms_tools.grid_paths == []
+        assert fake_roms_tools.output_paths == []
+
+    def test_only_budget_domains_are_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify the domains not asking for a budget are left out of the message."""
+        self._legacy_metrics(monkeypatch)
+        domains = {
+            "child": CdrDomain.model_validate(_domain(tmp_path / "g.nc", tmp_path)),
+            "parent": CdrDomain.model_validate(
+                _domain(tmp_path / "g.nc", tmp_path, region_mask=tmp_path / "m.nc")
+            ),
+        }
+
+        with pytest.raises(CstarError) as exc:
+            check_budget_support(domains)
+
+        assert "'parent'" in str(exc.value)
+        assert "'child'" not in str(exc.value)
+
+    async def test_a_domain_without_a_budget_runs_with_an_older_roms_tools(
+        self,
+        blueprint_kwargs: dict[str, Any],
+        fake_roms_tools: _FakeRomsTools,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify nothing is refused, and no new argument passed, when no domain
+        asks for a budget.
+        """
+        calls = self._legacy_metrics(monkeypatch)
+        runner = _make_runner(CdrMetricsBlueprint(**blueprint_kwargs))
+
+        await runner.run()
+
+        assert runner.state.status == ExecutionStatus.COMPLETED
+        assert calls == [{"source_role": "release"}]
+
+
+class TestBudgetInputs:
+    """Tests for what `compute_domain_metrics` passes to roms-tools for a budget."""
+
+    @staticmethod
+    def _spy(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+        """Replace `compute_cdr_metrics` with a stub recording its keyword arguments.
+
+        The input check of roms-tools is replaced by one that accepts anything, as
+        the fake `_cdr` output does not hold the budget variables.
+        """
+        calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            lambda *a, **k: None,
+            raising=False,
+        )
+
+        def stub(ds: Any, grid_ds: Any, **kwargs: Any) -> xr.Dataset:
+            calls.append(kwargs)
+            return xr.Dataset()
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", stub
+        )
+        return calls
+
+    @pytest.fixture
+    def budget_cdr(self, tmp_path: Path) -> Path:
+        """A `_cdr` directory whose files hold the budget variables."""
+        for i in range(2):
+            _write_cdr_file(
+                tmp_path / "cdr" / f"x_cdr.2012010100{i}000.nc", budget=True
+            )
+        return tmp_path / "cdr"
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_a_domain_without_a_budget_passes_no_new_arguments(
+        self,
+        tmp_path: Path,
+        cdr_dirs: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify `compute_cdr_metrics` is called as before for a plain domain."""
+        calls = self._spy(monkeypatch)
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", cdr_dirs["seg-01"])
+        )
+
+        compute_domain_metrics("wio", domain)
+
+        assert calls == [{"source_role": "release"}]
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_boundary_and_masks_are_loaded_and_passed(
+        self,
+        tmp_path: Path,
+        budget_cdr: Path,
+        uscl_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify the `_uscl` files (given latest first) arrive joined and sorted,
+        and the mask file arrives with its variables.
+        """
+        calls = self._spy(monkeypatch)
+        late = uscl_dir / "output" / "x_uscl.20120101030000.nc"
+        early = uscl_dir / "output" / "x_uscl.20120101010000.nc"
+        domain = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc",
+                budget_cdr,
+                boundary_sources=[late, early],
+                region_mask=_write_region_mask(tmp_path / "regions.nc"),
+            )
+        )
+
+        compute_domain_metrics("wio", domain)
+
+        (kwargs,) = calls
+        assert set(kwargs) == {"source_role", "boundary", "region_masks"}
+        assert (
+            kwargs["boundary"]["avg_begin_time"].values.tolist()
+            == (WINDOW + _USCL_WINDOW * np.arange(6)).tolist()
+        )
+        assert list(kwargs["region_masks"].data_vars) == ["shelf", "offshore"]
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_each_input_is_passed_alone(
+        self,
+        tmp_path: Path,
+        budget_cdr: Path,
+        uscl_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a domain with only one of the inputs passes only that one."""
+        calls = self._spy(monkeypatch)
+        only_boundary = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc", budget_cdr, boundary_sources=[uscl_dir / "output"]
+            )
+        )
+        only_masks = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc",
+                budget_cdr,
+                region_mask=_write_region_mask(tmp_path / "regions.nc"),
+            )
+        )
+
+        compute_domain_metrics("a", only_boundary)
+        compute_domain_metrics("b", only_masks)
+
+        assert [set(kwargs) for kwargs in calls] == [
+            {"source_role", "boundary"},
+            {"source_role", "region_masks"},
+        ]
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_budget_variables_are_checked_only_for_a_budget_domain(
+        self,
+        tmp_path: Path,
+        uscl_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify `_cdr` files lacking the budget variables are refused, with the
+        ROMS setting that writes them, when a budget is asked for, and accepted
+        when it is not.
+        """
+        calls = self._spy(monkeypatch)
+        plain = tmp_path / "cdr"
+        _write_cdr_file(
+            plain / "x_cdr.20120101000000.nc",
+            omit=["hALK", "DIC_ALT_source"],
+            budget=True,
+        )
+        budget = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", plain, boundary_sources=[uscl_dir / "output"])
+        )
+        without = CdrDomain.model_validate(_domain(tmp_path / "g.nc", plain))
+
+        with pytest.raises(ValueError, match="CDR output lacks variables") as exc:
+            compute_domain_metrics("wio", budget)
+
+        message = str(exc.value)
+        assert message.startswith("Domain 'wio': ")
+        assert "`hALK` (1 of 1 files)" in message
+        assert "`DIC_ALT_source` (1 of 1 files)" in message
+        assert "cdr_frc.cdr_source" in message
+        assert "hALK_ALT_CO2" not in message
+        assert calls == []
+
+        compute_domain_metrics("wio", without)
+
+        assert calls == [{"source_role": "release"}]
+
+    def test_the_budget_table_leaves_the_metric_variables_alone(self) -> None:
+        """Verify the budget needs are separate from the variables of the metrics."""
+        assert "ALK_ALT_source" in _BUDGET_VARIABLES
+        assert "ALK_ALT_source" not in _REQUIRED_VARIABLES
+        assert "hALK" not in _REQUIRED_VARIABLES
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_input_errors_name_the_domain(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a missing `_uscl` output is reported with the domain and its hint."""
+        self._spy(monkeypatch)
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", budget_cdr, boundary_sources=[empty])
+        )
+
+        with pytest.raises(
+            FileNotFoundError, match=r"Domain 'wio': .*upscale_settings\.do_upscale"
+        ):
+            compute_domain_metrics("wio", domain)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_the_required_variable_report_still_lists_the_dic_inventory(
+        self, tmp_path: Path, uscl_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify `hDIC` and `hDIC_ALT_CO2`, required of every domain, are reported
+        once for a budget domain that lacks them.
+        """
+        self._spy(monkeypatch)
+        cdr = tmp_path / "cdr"
+        _write_cdr_file(
+            cdr / "x_cdr.20120101000000.nc",
+            omit=["hDIC", "hDIC_ALT_CO2"],
+            budget=True,
+        )
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", cdr, boundary_sources=[uscl_dir / "output"])
+        )
+
+        with pytest.raises(ValueError, match="CDR output lacks variables") as exc:
+            compute_domain_metrics("wio", domain)
+
+        message = str(exc.value)
+        assert message.count("`hDIC` (1 of 1 files)") == 1
+        assert message.count("`hDIC_ALT_CO2` (1 of 1 files)") == 1
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_every_error_of_roms_tools_names_the_domain(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a budget error of roms-tools is prefixed with the domain, and the
+        original is kept as the cause.
+        """
+
+        def refuse(ds: Any, grid_ds: Any, **kwargs: Any) -> xr.Dataset:
+            raise ValueError("the _cdr period must be a whole multiple")
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            lambda *a, **k: None,
+            raising=False,
+        )
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", refuse
+        )
+        domain = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc",
+                budget_cdr,
+                region_mask=_write_region_mask(tmp_path / "regions.nc"),
+            )
+        )
+
+        with pytest.raises(ValueError) as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert (
+            str(exc.value) == "Domain 'wio': the _cdr period must be a whole multiple"
+        )
+        assert isinstance(exc.value.__cause__, ValueError)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_an_unreadable_mask_file_is_named(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a truncated mask file is reported with the domain and the file."""
+        calls = self._spy(monkeypatch)
+        good = _write_region_mask(tmp_path / "good.nc")
+        bad = tmp_path / "regions.nc"
+        bad.write_bytes(good.read_bytes()[:60])
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", budget_cdr, region_mask=bad)
+        )
+
+        with pytest.raises(CstarError, match=r"Domain 'wio': Cannot read") as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert str(bad) in str(exc.value)
+        assert calls == []
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    def test_an_unreadable_upscaling_file_is_named(
+        self, tmp_path: Path, budget_cdr: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a truncated `_uscl` file is reported with the domain and the file."""
+        self._spy(monkeypatch)
+        good = _write_uscl_file(tmp_path / "good" / "x_uscl.20120101010000.nc", [0])
+        bad = tmp_path / "x_uscl.20120101030000.nc"
+        bad.write_bytes(good.read_bytes()[:60])
+        domain = CdrDomain.model_validate(
+            _domain(tmp_path / "g.nc", budget_cdr, boundary_sources=[bad])
+        )
+
+        with pytest.raises(CstarError, match=r"Domain 'wio': Cannot read") as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert str(bad) in str(exc.value)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    @pytest.mark.parametrize("kind", ["mask", "upscaling"])
+    def test_an_empty_file_is_named(
+        self,
+        tmp_path: Path,
+        budget_cdr: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+    ) -> None:
+        """Verify a zero-byte file, which xarray rejects with a `ValueError`, is
+        reported with the domain and the path.
+        """
+        self._spy(monkeypatch)
+        bad = tmp_path / (
+            "regions.nc" if kind == "mask" else "x_uscl.20120101010000.nc"
+        )
+        bad.write_bytes(b"")
+        domain = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc",
+                budget_cdr,
+                boundary_sources=[bad] if kind == "upscaling" else (),
+                region_mask=bad if kind == "mask" else None,
+            )
+        )
+
+        with pytest.raises(CstarError, match=r"Domain 'wio': Cannot read") as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert str(bad) in str(exc.value)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    async def test_every_domain_is_checked_before_any_is_computed(
+        self,
+        tmp_path: Path,
+        cdr_dirs: dict[str, Path],
+        budget_cdr: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a problem in the second domain stops the run before the first
+        domain's metrics are computed.
+        """
+        calls: list[str] = []
+
+        def stub(
+            ds: Any,
+            grid_ds: Any,
+            source_role: str = "release",
+            boundary: Any = None,
+            region_masks: Any = None,
+        ) -> xr.Dataset:
+            calls.append(source_role)
+            return xr.Dataset()
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", stub
+        )
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            lambda *a, **k: None,
+            raising=False,
+        )
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        bp = CdrMetricsBlueprint(
+            name="two",
+            description="A test blueprint whose second domain lacks `_uscl` files.",
+            working_dir=tmp_path / "work",
+            domains={
+                "first": _domain(tmp_path / "g1.nc", cdr_dirs["seg-01"]),
+                "second": _domain(
+                    tmp_path / "g2.nc", budget_cdr, boundary_sources=[empty]
+                ),
+            },
+        )
+        runner = _make_runner(bp)
+
+        with pytest.raises(FileNotFoundError, match="Domain 'second': "):
+            await runner.run()
+
+        assert calls == []
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    @pytest.mark.parametrize("error_type", [ValueError, KeyError])
+    async def test_the_input_check_of_roms_tools_runs_before_any_compute(
+        self,
+        tmp_path: Path,
+        cdr_dirs: dict[str, Path],
+        budget_cdr: Path,
+        uscl_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        error_type: type[Exception],
+    ) -> None:
+        """Verify the budget domain's inputs go to roms-tools' check, once, before
+        any domain is computed, and its refusal names the domain.
+        """
+        computed = self._spy(monkeypatch)
+        checks: list[dict[str, Any]] = []
+
+        def refuse(ds: Any, grid_ds: Any, **kwargs: Any) -> None:
+            checks.append(kwargs)
+            raise error_type("refused by the stub")
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            refuse,
+            raising=False,
+        )
+        bp = CdrMetricsBlueprint(
+            name="two",
+            description="A test blueprint whose second domain asks for a budget.",
+            working_dir=tmp_path / "work",
+            domains={
+                "first": _domain(tmp_path / "g1.nc", cdr_dirs["seg-01"]),
+                "second": _domain(
+                    tmp_path / "g2.nc",
+                    budget_cdr,
+                    boundary_sources=[uscl_dir / "output"],
+                    region_mask=_write_region_mask(tmp_path / "regions.nc"),
+                ),
+            },
+        )
+        runner = _make_runner(bp)
+
+        with pytest.raises(error_type, match=r"Domain 'second': .*refused by the stub"):
+            await runner.run()
+
+        assert computed == []
+        (kwargs,) = checks
+        assert kwargs["source_role"] == "release"
+        assert isinstance(kwargs["boundary"], xr.Dataset)
+        assert isinstance(kwargs["region_masks"], xr.Dataset)
+
+
+@needs_budget
+class TestBudgetRunner:
+    """Tests for `CdrMetricsRunner.run` on one domain with a budget, with the real
+    roms-tools budget.
+    """
+
+    @pytest.fixture
+    def budget_bp(
+        self,
+        tmp_path: Path,
+        fake_roms_tools: _FakeRomsTools,
+        uscl_dir: Path,
+    ) -> CdrMetricsBlueprint:
+        """One domain with budget output, `_uscl` files given latest first, and masks."""
+        fake_roms_tools.ds = _cdr_output_ds(budget=True)
+        cdr = tmp_path / "cdr"
+        for i in range(2):
+            _write_cdr_file(cdr / f"x_cdr.2012010100{i}000.nc", budget=True)
+        late = uscl_dir / "output" / "x_uscl.20120101030000.nc"
+        early = uscl_dir / "output" / "x_uscl.20120101010000.nc"
+        return CdrMetricsBlueprint(
+            name="budget",
+            description="A test budget blueprint.",
+            working_dir=tmp_path / "work",
+            domains={
+                "wio": _domain(
+                    tmp_path / "grid.nc",
+                    cdr,
+                    boundary_sources=[late, early],
+                    region_mask=_write_region_mask(tmp_path / "regions.nc"),
+                )
+            },
+        )
+
+    async def test_the_budget_reaches_the_metrics_file(
+        self, budget_bp: CdrMetricsBlueprint
+    ) -> None:
+        """Verify the export through each open side, its totals and the residuals
+        are written with their `boundary` coordinate, with the values of the
+        `_uscl` files whatever order they were given in.
+        """
+        runner = _make_runner(budget_bp)
+
+        await runner.run()
+
+        assert runner.state.status == ExecutionStatus.COMPLETED
+        path = budget_bp.effective_working_dir / "output" / METRICS_FILENAME
+        with xr.open_dataset(path) as series:
+            export = series["cdr_ALK_export"]
+            assert export.dims == ("time", "boundary")
+            assert series["boundary"].values.tolist() == list(_OPEN_SIDES)
+            assert np.isnan(export.values[0]).all()
+            cumulative = series["cdr_cumulative_ALK_export"]
+            for i, side in enumerate(_OPEN_SIDES):
+                expected = _cdr_export("ALK", 4, [side])
+                np.testing.assert_allclose(cumulative.values[:, i], expected)
+                np.testing.assert_allclose(export.values[1:, i], np.diff(expected))
+            total = series["cdr_cumulative_DIC_export_total"]
+            np.testing.assert_allclose(total.values, _cdr_export("DIC", 4))
+            assert total.values[-1] > 0
+            assert {"cdr_ALK_budget_residual", "cdr_DIC_budget_residual"} <= set(
+                series.data_vars
+            )
+            assert {"hALK", "hDIC", "area", "lat_rho"}.isdisjoint(series.variables)
+
+    async def test_the_budget_closes(self, budget_bp: CdrMetricsBlueprint) -> None:
+        """Verify the inventory change equals the release (and uptake) less the
+        export, to 0.1% of the release, for alkalinity and DIC.
+        """
+        await _make_runner(budget_bp).run()
+
+        path = budget_bp.effective_working_dir / "output" / METRICS_FILENAME
+        with xr.open_dataset(path) as series:
+            for tracer in ("ALK", "DIC"):
+                fraction = series[f"cdr_{tracer}_budget_residual_fraction"]
+                assert fraction.dims == ("time",)
+                assert np.abs(fraction.values[1:]).max() < 1e-3, tracer
+            # a budget that closes only trivially would not show the export
+            assert np.abs(series["cdr_cumulative_ALK_export_total"].values[-1]) > 1.0
+            assert series["cdr_ALK_inventory"].values[-1] != 0.0
+
+    async def test_a_misaligned_upscaling_period_is_refused_with_the_domain(
+        self, budget_bp: CdrMetricsBlueprint, tmp_path: Path
+    ) -> None:
+        """Verify roms-tools' complaint that no `_uscl` window starts where the
+        first `_cdr` window ends is prefixed with the domain.
+        """
+        # windows beginning half a period late
+        late = _write_uscl_file(
+            tmp_path / "late" / "x_uscl.20120101010000.nc", [1, 2, 3]
+        )
+        domain = budget_bp.domains["wio"].model_copy(
+            update={"boundary_sources": _locations(late)}
+        )
+        bp = budget_bp.model_copy(update={"domains": {"wio": domain}})
+
+        runner = _make_runner(bp)
+
+        with pytest.raises(ValueError, match=r"Domain 'wio': .*whole multiple"):
+            await runner.run()
+
+    async def test_a_budget_check_of_roms_tools_stops_the_run_before_any_compute(
+        self,
+        budget_bp: CdrMetricsBlueprint,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a mask that fails roms-tools' check in the second domain is
+        reported with that domain, before the first domain is computed.
+        """
+        calls: list[str] = []
+        real = cdr_metrics.roms_tools.analysis.cdr_analysis.compute_cdr_metrics
+
+        def spy(*args: Any, **kwargs: Any) -> xr.Dataset:
+            calls.append("computed")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", spy
+        )
+        mask = tmp_path / "half.nc"
+        xr.Dataset({"shelf": (("eta_rho", "xi_rho"), np.full((3, 4), 0.5))}).to_netcdf(
+            mask
+        )
+        first = budget_bp.domains["wio"].model_copy(
+            update={"boundary_sources": [], "region_mask": None}
+        )
+        second = budget_bp.domains["wio"].model_copy(
+            update={"region_mask": PathLocation(location=mask)}
+        )
+        bp = budget_bp.model_copy(
+            update={"domains": {"first": first, "second": second}}
+        )
+        runner = _make_runner(bp)
+
+        with pytest.raises(ValueError, match=r"Domain 'second': .*0 and 1"):
+            await runner.run()
+
+        assert calls == []
+
+    async def test_region_budgets_are_written_with_their_labels(
+        self, budget_bp: CdrMetricsBlueprint
+    ) -> None:
+        """Verify the budget per region carries the mask names as the `region` coordinate."""
+        await _make_runner(budget_bp).run()
+
+        path = budget_bp.effective_working_dir / "output" / METRICS_FILENAME
+        with xr.open_dataset(path) as series:
+            release = series["cdr_cumulative_ALK_region_release"]
+            assert release.dims == ("time", "region")
+            assert series["region"].values.tolist() == ["shelf", "offshore"]
+            # 1 mmol/s from the cell in the shelf mask, over 3600 s per window
+            expected = 3.6 * np.arange(4)
+            np.testing.assert_allclose(release.values[:, 0], expected)
+            np.testing.assert_allclose(release.values[:, 1], 0.0)
+            np.testing.assert_allclose(series["cdr_cumulative_ALK_release"], expected)
+
+    async def test_the_existing_variables_and_attributes_are_unchanged(
+        self, budget_bp: CdrMetricsBlueprint, tmp_path: Path
+    ) -> None:
+        """Verify the metrics, attributes and figure are those of the same run
+        without a budget.
+        """
+        plain_domain = budget_bp.domains["wio"].model_copy(
+            update={"boundary_sources": [], "region_mask": None}
+        )
+        plain_bp = budget_bp.model_copy(
+            update={
+                "domains": {"wio": plain_domain},
+                "working_dir": tmp_path / "plain-work",
+            }
+        )
+
+        await _make_runner(budget_bp).run()
+        await _make_runner(plain_bp).run()
+
+        out = "output"
+        with (
+            xr.open_dataset(
+                budget_bp.effective_working_dir / out / METRICS_FILENAME
+            ) as b,
+            xr.open_dataset(
+                plain_bp.effective_working_dir / out / METRICS_FILENAME
+            ) as p,
+        ):
+            assert set(p.data_vars) < set(b.data_vars)
+            for name in p.data_vars:
+                xr.testing.assert_equal(b[name], p[name])
+                assert b[name].attrs == p[name].attrs, name
+            assert b.attrs == p.attrs
+        assert (budget_bp.effective_working_dir / out / FIGURE_FILENAME).exists()
+
+
+@needs_budget
+class TestNestedBudgetRunner:
+    """Tests for the budget of a nested run, through the real `UpscaledCDR`."""
+
+    @pytest.fixture
+    def nested_budget_bp(
+        self,
+        tmp_path: Path,
+        cdr_dirs: dict[str, Path],
+        fake_roms_tools: _FakeRomsTools,
+        uscl_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> CdrMetricsBlueprint:
+        """A child holding the release and a parent receiving a transfer, the parent
+        with `boundary_sources`.
+        """
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.UpscaledCDR, "plot_domains", _save_blank_figure
+        )
+        fake_roms_tools.grid_ds = _grid_ds(ny=4)
+        parent_dir = tmp_path / "parent" / "output"
+        for name in ("x_cdr.20120101000000.nc", "x_cdr.20120101020000.nc"):
+            _write_cdr_file(parent_dir / name, budget=True)
+        child_grid, parent_grid = tmp_path / "child.nc", tmp_path / "parent.nc"
+        fake_roms_tools.ds_by_grid = {
+            child_grid: _cdr_output_ds(
+                lon_range=(9.4, 11.6), lat_range=(19.4, 21.6), ny=4
+            ),
+            parent_grid: _cdr_output_ds(
+                lon_range=(9.0, 12.0),
+                lat_range=(19.0, 22.0),
+                transfer=True,
+                ny=4,
+                budget=True,
+            ),
+        }
+        return CdrMetricsBlueprint(
+            name="nested-budget",
+            description="A test nested budget blueprint.",
+            working_dir=tmp_path / "work",
+            domains={
+                "child": _domain(child_grid, cdr_dirs["seg-01"]),
+                "parent": _domain(
+                    parent_grid,
+                    parent_dir,
+                    source_role="transfer",
+                    boundary_sources=[uscl_dir / "output"],
+                ),
+            },
+        )
+
+    async def test_the_parent_budget_is_written_per_domain(
+        self, nested_budget_bp: CdrMetricsBlueprint
+    ) -> None:
+        """Verify the parent's budget variables carry its name and its own boundary
+        coordinate, and the child, which asked for none, has none.
+        """
+        runner = _make_runner(nested_budget_bp)
+
+        await runner.run()
+
+        assert runner.state.status == ExecutionStatus.COMPLETED
+        path = nested_budget_bp.effective_working_dir / "output" / METRICS_FILENAME
+        with xr.open_dataset(path) as series:
+            export = series["parent_ALK_export"]
+            assert export.dims == ("time", "parent_boundary")
+            assert series["parent_boundary"].values.tolist() == list(_OPEN_SIDES)
+            np.testing.assert_allclose(
+                export.values[1:, 0], np.diff(_cdr_export("ALK", 4, ["south"]))
+            )
+            for tracer in ("ALK", "DIC"):
+                fraction = series[f"parent_{tracer}_budget_residual_fraction"]
+                assert np.abs(fraction.values[1:]).max() < 1e-3, tracer
+            assert not [
+                name for name in series.variables if name.startswith("child_ALK")
+            ]
+            assert {"cdr_carbon_uptake_from_flux", "closure_residual"} <= set(
+                series.data_vars
+            )
