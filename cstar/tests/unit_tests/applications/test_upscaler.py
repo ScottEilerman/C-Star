@@ -246,21 +246,24 @@ class TestUpscalerRunnerUsclFiles:
 _N_TIME, _N_S_RHO, _N_XI, _N_ETA = 2, 4, 3, 2
 
 
-def _write_uscl(path: Path, cdr_tracers: dict[str, tuple[str, ...]]) -> xr.Dataset:
-    """Write a small joined `_uscl` file with a northern and an eastern boundary.
+def _write_uscl(
+    path: Path,
+    cdr_tracers: dict[str, tuple[str, ...]],
+    sides: tuple[str, ...] = ("north", "east"),
+) -> xr.Dataset:
+    """Write a small joined `_uscl` file with a boundary on each of `sides`.
 
     Each flux variable gets distinct values so a column mix-up shows.
     `cdr_tracers` maps a CDR-lite tracer name to the boundaries its
-    `<tracer>_add_<side>` variable is written for.
+    `<tracer>_add_<side>` variable is written for. As in the files ucla-roms
+    writes, `xi_rho` and `eta_rho` are always defined, but only the dimension a
+    side's variables use has a coordinate.
     """
     sizes = {"north": _N_XI, "east": _N_ETA}
     along = {"north": "xi_rho", "east": "eta_rho"}
     ds = xr.Dataset(
-        coords={
-            "s_rho": np.arange(_N_S_RHO),
-            "xi_rho": np.arange(_N_XI),
-            "eta_rho": np.arange(_N_ETA),
-        }
+        coords={"s_rho": np.arange(_N_S_RHO)}
+        | {along[bry]: np.arange(sizes[bry]) for bry in sides}
     )
     ds["ocean_time"] = ("time", np.array([0.0, 3600.0]))
     seed = 0
@@ -271,7 +274,7 @@ def _write_uscl(path: Path, cdr_tracers: dict[str, tuple[str, ...]]) -> xr.Datas
         shape = (_N_TIME, _N_S_RHO, sizes[bry])
         return seed * 1000 + np.arange(np.prod(shape), dtype=float).reshape(shape)
 
-    for bry in ("north", "east"):
+    for bry in sides:
         dims = ("time", "s_rho", along[bry])
         ds[f"lat_{bry}"] = (along[bry], np.linspace(10, 11, sizes[bry]))
         ds[f"lon_{bry}"] = (along[bry], np.linspace(20, 21, sizes[bry]))
@@ -282,6 +285,10 @@ def _write_uscl(path: Path, cdr_tracers: dict[str, tuple[str, ...]]) -> xr.Datas
         for bry in brys:
             ds[f"{tracer}_add_{bry}"] = (("time", "s_rho", along[bry]), field(bry))
     ds.to_netcdf(path)
+    with netCDF4.Dataset(path, "a") as nc:
+        for dim, size in (("xi_rho", _N_XI), ("eta_rho", _N_ETA)):
+            if dim not in nc.dimensions:
+                nc.createDimension(dim, size)
     return ds
 
 
@@ -303,6 +310,30 @@ def _upscale(uscl: Path, out: Path) -> CDRUpscaler:
     upscaler.populate_cdr_dataset()
     upscaler.save(out)
     return upscaler
+
+
+class TestCDRUpscalerOpenSides:
+    """A child open on one axis only: its `_uscl` file has no variable on the
+    other horizontal dimension, so xarray drops that dimension.
+    """
+
+    @pytest.mark.parametrize("side", ["east", "north"])
+    def test_a_child_open_on_one_side_is_upscaled(
+        self, tmp_path: Path, side: str
+    ) -> None:
+        uscl = tmp_path / "roms_uscl.20120101000000.nc"
+        src = _write_uscl(uscl, {}, sides=(side,))
+        with xr.open_dataset(uscl) as ds:
+            assert {"xi_rho", "eta_rho"} - set(ds.sizes)
+
+        upscaler = _upscale(uscl, tmp_path / "cdr.nc")
+
+        assert upscaler.child_boundaries == {side: True}
+        with xr.open_dataset(tmp_path / "cdr.nc") as out:
+            np.testing.assert_array_equal(
+                out["cdr_trcflx_profile"][:, :, 0, :],
+                _shifted(src[f"ALK_add_{side}"].values),
+            )
 
 
 class TestCDRUpscalerTracers:

@@ -451,7 +451,7 @@ class CDRUpscaler:
         """
         Generate a CDRUpscaler instance from a list of joined, time-evolving `_uscl` files.
 
-        Sets simulation- and domain-related attributes eta_rho, xi_rho, s_rho and time.
+        Sets `s_rho`, and reads only the horizontal dimensions the open sides use.
         Determines how many boundary columns are present to be transformed into CDR profiles.
 
         Raises
@@ -493,8 +493,6 @@ class CDRUpscaler:
         except ValueError:
             self.uscl_dataset.close()
             raise
-        self.eta_rho: xr.DataArray = self.uscl_dataset.eta_rho
-        self.xi_rho: xr.DataArray = self.uscl_dataset.xi_rho
         self.s_rho: xr.DataArray = self.uscl_dataset.s_rho
 
         # Determine active boundaries and add up all columns to get no. profiles
