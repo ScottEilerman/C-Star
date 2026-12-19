@@ -676,8 +676,8 @@ def upscale_chain(
     ----------
     levels : Sequence[Step | Sequence[Step]]
         The `ucla_roms` or `ucla_roms_gpu` levels, innermost grid first. A
-        `ucla_roms_gpu` level can be the innermost level only for now: a
-        parent's re-run on the upscaled CDR file is untested on GPU.
+        `ucla_roms_gpu` level cannot be a parent level yet, so it must be the
+        innermost; the error says why.
     use_pio_of : Callable[[Step], bool]
         Whether a level's build uses ParallelIO, which the upscaler must match;
         called with the first step of the parent level.
@@ -727,8 +727,8 @@ def upscale_chain(
             if reason := _NOT_YET_A_PARENT.get(step.application):
                 msg = (
                     f"Step {step.name!r} of level {level.name!r} runs "
-                    f"{step.application}, which cannot run a parent level (any "
-                    f"level but the innermost) yet: {reason}"
+                    f"{step.application}, which cannot run a parent level yet (a "
+                    f"parent is any level but the innermost): {reason}"
                 )
                 raise ValueError(msg)
     if with_cdr := [

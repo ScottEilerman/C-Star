@@ -426,19 +426,10 @@ def test_forge_then_run_records_compute_needs(
 
 class TestUpscaleChain:
     @staticmethod
-    def level(name: str, **kwargs: t.Any) -> Step:
+    def level(name: str, application: str = "roms_marbl", **kwargs: t.Any) -> Step:
         return Step(
             name=name,
-            application="roms_marbl",
-            blueprint=f"/path/{name}.yaml",
-            **kwargs,
-        )
-
-    @staticmethod
-    def gpu_level(name: str, **kwargs: t.Any) -> Step:
-        return Step(
-            name=name,
-            application="ucla_roms_gpu",
+            application=application,
             blueprint=f"/path/{name}.yaml",
             **kwargs,
         )
@@ -556,7 +547,7 @@ class TestUpscaleChain:
         Workplan(name="u", description="u", steps=[*child, *parent, *generated.steps])
 
     def test_gpu_child_under_cpu_parent(self) -> None:
-        child = self.gpu_level("inner")
+        child = self.level("inner", application="ucla_roms_gpu")
         generated = upscale_chain(
             [child, self.level("outer")], use_pio_of=lambda _: False
         )
@@ -583,16 +574,21 @@ class TestUpscaleChain:
     def test_refuses_gpu_parent(self) -> None:
         with pytest.raises(ValueError, match="cannot run a parent level") as ex:
             upscale_chain(
-                [self.level("inner"), self.gpu_level("outer")],
+                [self.level("inner"), self.level("outer", application="ucla_roms_gpu")],
                 use_pio_of=lambda _: False,
             )
         assert "'outer'" in str(ex.value)
         assert "ucla_roms_gpu" in str(ex.value)
+        assert "has not been tested" in str(ex.value)
 
     def test_refuses_gpu_middle_level(self) -> None:
         with pytest.raises(ValueError, match="cannot run a parent level") as ex:
             upscale_chain(
-                [self.level("inner"), self.gpu_level("middle"), self.level("outer")],
+                [
+                    self.level("inner"),
+                    self.level("middle", application="ucla_roms_gpu"),
+                    self.level("outer"),
+                ],
                 use_pio_of=lambda _: False,
             )
         assert "'middle'" in str(ex.value)
@@ -1154,33 +1150,23 @@ class TestChunkedUpscalingWorkplan:
         blueprint: Path,
         *,
         chain_submission: t.Any = None,
-        child_blueprint: Path | None = None,
-        child_application: str = "ucla_roms",
+        child: Step | None = None,
     ) -> Workplan:
         windows = month_windows(dt(2020, 1, 1), dt(2020, 4, 1))
         tail_windows = month_windows(dt(2020, 4, 1), dt(2020, 6, 1))
 
-        def base(name: str) -> Step:
-            if name == "child":
-                return Step(
-                    name=name,
-                    application=child_application,
-                    blueprint=child_blueprint or blueprint,
-                )
-            return Step(name=name, application="ucla_roms", blueprint=blueprint)
-
-        def chunks(name: str, **kwargs: t.Any) -> list[Step]:
+        def chunks(name: str, step: Step | None = None, **kwargs: t.Any) -> list[Step]:
             return chunk_steps(
-                base(name),
+                step or Step(name=name, application="ucla_roms", blueprint=blueprint),
                 kwargs.pop("windows", windows),
                 prefix=name,
                 chain_submission=chain_submission,
                 **kwargs,
             ).steps
 
-        child, parent = chunks("child"), chunks("out")
+        children, parent = chunks("child", child), chunks("out")
         up = upscale_chain(
-            [child, parent],
+            [children, parent],
             use_pio_of=lambda _: False,
             up_blueprints={"out": blueprint},
         ).steps
@@ -1192,7 +1178,7 @@ class TestChunkedUpscalingWorkplan:
         return Workplan(
             name="chunked-upscale",
             description="Chunked child and parent, upscaled, with a parent-only tail.",
-            steps=[*child, *parent, *up, *tail],
+            steps=[*children, *parent, *up, *tail],
             **(
                 {"compute_environment": {"launcher": "slurm"}}
                 if chain_submission
@@ -1228,8 +1214,9 @@ class TestChunkedUpscalingWorkplan:
         )
         wp = self.build(
             Path(single_step_workplan.steps[0].blueprint_path),
-            child_blueprint=gpu_blueprint,
-            child_application="ucla_roms_gpu",
+            child=Step(
+                name="child", application="ucla_roms_gpu", blueprint=gpu_blueprint
+            ),
         )
         assert {s.application for s in wp.steps if s.name.startswith("child")} == {
             "ucla_roms_gpu"
