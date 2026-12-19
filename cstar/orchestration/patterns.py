@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 
 import yaml
 from pydantic import Field, model_validator
@@ -25,6 +26,7 @@ from cstar.applications.ucla_roms.transforms import (
     ContinuanceDirective,
     NestingDirective,
 )
+from cstar.applications.ucla_roms_gpu.models import APP_NAME as GPU_APP_NAME
 from cstar.base.utils import WALLTIME_RE, deep_merge
 from cstar.orchestration.compute_environment import (
     KEY_CHAIN_SUBMISSION,
@@ -64,6 +66,24 @@ INLINE_APPLICATIONS: t.Final[frozenset[str]] = frozenset(
 
 _UPSCALER: t.Final[str] = "upscaler"
 """The application name of the upscaler."""
+
+_UPSCALE_LEVEL_APPLICATIONS: t.Final[tuple[str, ...]] = (APP_NAME, GPU_APP_NAME)
+"""The applications an upscaling level may run."""
+
+_NOT_YET_A_PARENT: t.Final[Mapping[str, str]] = MappingProxyType(
+    {
+        GPU_APP_NAME: (
+            "re-running a roms-marbl-gpu parent with the upscaled CDR file as its "
+            "`cdr_forcing` has not been tested"
+        )
+    }
+)
+"""Level applications that cannot run a parent level yet, with the reason.
+
+Every level but the innermost is a parent: it is re-run as `<parent>_up` with
+the upscaled CDR file as its `cdr_forcing`. Delete an entry once that
+application is shown to read the file.
+"""
 
 _KEY_RUNTIME_PARAMS: t.Final[str] = "runtime_params"
 _KEY_END_DATE: t.Final[str] = "end_date"
@@ -655,7 +675,9 @@ def upscale_chain(
     Parameters
     ----------
     levels : Sequence[Step | Sequence[Step]]
-        The `ucla_roms` levels, innermost grid first.
+        The `ucla_roms` or `ucla_roms_gpu` levels, innermost grid first. A
+        `ucla_roms_gpu` level can be the innermost level only for now: a
+        parent's re-run on the upscaled CDR file is untested on GPU.
     use_pio_of : Callable[[Step], bool]
         Whether a level's build uses ParallelIO, which the upscaler must match;
         called with the first step of the parent level.
@@ -676,7 +698,8 @@ def upscale_chain(
     Raises
     ------
     ValueError
-        If fewer than two levels are given, a level is not `ucla_roms`, a chunk
+        If fewer than two levels are given, a level is neither `ucla_roms` nor
+        `ucla_roms_gpu`, a parent level is `ucla_roms_gpu`, a chunk
         chain is not one `chunk_steps` chain (names, continue-from directives,
         `runtime_params.end_date`), chunks are passed as separate levels, a
         parent is chunked when the innermost level is not or ends its chunks
@@ -690,12 +713,24 @@ def upscale_chain(
         raise ValueError(msg)
     normalized = [_as_level(item) for item in levels]
     all_steps = [step for level in normalized for step in level.steps]
-    if bad := [s.name for s in all_steps if s.application != APP_NAME]:
-        msg = f"upscaling levels other than {APP_NAME} is not yet supported: {bad}"
+    if bad := [
+        s.name for s in all_steps if s.application not in _UPSCALE_LEVEL_APPLICATIONS
+    ]:
+        supported = " or ".join(_UPSCALE_LEVEL_APPLICATIONS)
+        msg = f"upscaling levels other than {supported} is not yet supported: {bad}"
         raise ValueError(msg)
     _check_unchunked([level.steps[0] for level in normalized])
 
     parents = normalized[1:]
+    for level in parents:
+        for step in level.steps:
+            if reason := _NOT_YET_A_PARENT.get(step.application):
+                msg = (
+                    f"Step {step.name!r} of level {level.name!r} runs "
+                    f"{step.application}, which cannot run a parent level (any "
+                    f"level but the innermost) yet: {reason}"
+                )
+                raise ValueError(msg)
     if with_cdr := [
         s.name
         for level in parents
