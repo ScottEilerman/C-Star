@@ -27,6 +27,7 @@ from cstar.orchestration.models import (
     StepRef,
     Workplan,
     WorkplanState,
+    ancestor_map,
 )
 from cstar.orchestration.orchestration import (
     LiveStep,
@@ -1819,8 +1820,8 @@ def test_workplan_deferred_unknown_producer(fake_blueprint_path: Path) -> None:
 def test_workplan_deferred_producer_not_dependency(
     fake_blueprint_path: Path,
 ) -> None:
-    """Verify a deferred blueprint whose producer is not listed in the step's
-    `depends_on` is rejected.
+    """Verify a deferred blueprint whose producer is not upstream of the step
+    is rejected.
 
     Parameters
     ----------
@@ -1848,6 +1849,150 @@ def test_workplan_deferred_producer_not_dependency(
         )
 
     assert "depends_on" in str(error.value)
+
+
+def test_workplan_deferred_producer_upstream_through_another_step(
+    fake_blueprint_path: Path,
+) -> None:
+    """Verify a producer listed only in the `depends_on` of an earlier step
+    is accepted.
+
+    Parameters
+    ----------
+    fake_blueprint_path : Path
+        A path to a file that meets minimum expectations (it exists).
+    """
+    producer = Step(
+        name="producer",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+    )
+    first = Step(
+        name="first",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+        depends_on=["producer"],
+    )
+    middle = Step(
+        name="middle",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+        depends_on=["first"],
+    )
+    consumer = Step.model_validate(
+        {
+            "name": "consumer",
+            "application": "hello_world",
+            "blueprint": {"from_step": "producer"},
+            "depends_on": ["middle"],
+        },
+    )
+
+    wp = Workplan(
+        name="test-plan",
+        description="test-description",
+        steps=[producer, first, middle, consumer],
+    )
+
+    assert isinstance(wp.steps[-1].blueprint_path, DeferredBlueprintRef)
+
+
+def test_workplan_deferred_producer_on_a_sibling_branch_rejected(
+    fake_blueprint_path: Path,
+) -> None:
+    """Verify a producer that is in the workplan but not upstream of the step
+    is rejected, naming the step and the producer.
+
+    Parameters
+    ----------
+    fake_blueprint_path : Path
+        A path to a file that meets minimum expectations (it exists).
+    """
+    producer = Step(
+        name="producer",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+    )
+    other = Step(
+        name="other",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+    )
+    after_producer = Step(
+        name="after-producer",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+        depends_on=["producer"],
+    )
+    consumer = Step.model_validate(
+        {
+            "name": "consumer",
+            "application": "hello_world",
+            "blueprint": {"from_step": "producer"},
+            "depends_on": ["other"],
+        },
+    )
+
+    with pytest.raises(ValidationError) as error:
+        _ = Workplan(
+            name="test-plan",
+            description="test-description",
+            steps=[producer, other, after_producer, consumer],
+        )
+
+    message = str(error.value)
+    assert "'consumer'" in message and "'producer'" in message
+    assert "not upstream" in message
+
+
+def _step_on(blueprint: Path, name: str, *deps: str) -> Step:
+    """Return a hello_world step named `name` that depends on `deps`."""
+    return Step(
+        name=name,
+        application="hello_world",
+        blueprint=blueprint,
+        depends_on=list(deps),
+    )
+
+
+def test_ancestor_map_collects_transitive_dependencies(
+    fake_blueprint_path: Path,
+) -> None:
+    """Verify each step maps to every step above it, external tokens included.
+
+    Parameters
+    ----------
+    fake_blueprint_path : Path
+        A path to a file that meets minimum expectations (it exists).
+    """
+    bp = fake_blueprint_path
+    steps = [
+        _step_on(bp, "a", "up@prior"),
+        _step_on(bp, "b", "a"),
+        _step_on(bp, "c", "b", "x"),
+        _step_on(bp, "x"),
+    ]
+
+    assert ancestor_map(steps) == {
+        "a": {"up@prior"},
+        "b": {"a", "up@prior"},
+        "c": {"a", "b", "x", "up@prior"},
+        "x": set(),
+    }
+
+
+def test_ancestor_map_ends_the_walk_at_a_cycle(fake_blueprint_path: Path) -> None:
+    """Verify a dependency cycle ends the walk instead of looping.
+
+    Parameters
+    ----------
+    fake_blueprint_path : Path
+        A path to a file that meets minimum expectations (it exists).
+    """
+    bp = fake_blueprint_path
+    cyclic = [_step_on(bp, "p", "q"), _step_on(bp, "q", "p")]
+
+    assert ancestor_map(cyclic) == {"p": {"p", "q"}, "q": {"p", "q"}}
 
 
 def test_workplan_dependency_cycle_two_steps_rejected(
@@ -2565,7 +2710,7 @@ def test_workplan_deferred_external_producer_undeclared_alias(
 def test_workplan_deferred_external_producer_not_dependency(
     fake_blueprint_path: Path,
 ) -> None:
-    """Verify a deferred external producer must be listed in `depends_on`."""
+    """Verify a deferred external producer must be upstream of the step."""
     with pytest.raises(ValidationError) as error:
         _ = _external_workplan(
             fake_blueprint_path,
@@ -2575,6 +2720,30 @@ def test_workplan_deferred_external_producer_not_dependency(
 
     assert "depends_on" in str(error.value)
     assert "outer@spinup" in str(error.value)
+
+
+def test_workplan_deferred_external_producer_upstream_through_another_step(
+    fake_blueprint_path: Path,
+) -> None:
+    """Verify an external producer listed only on an earlier step is accepted."""
+    first = Step(
+        name="first",
+        application="hello_world",
+        blueprint=fake_blueprint_path,
+        depends_on=["outer @ spinup"],
+    )
+
+    wp = _external_workplan(
+        fake_blueprint_path,
+        runs={"spinup": "run-1"},
+        depends_on=["first"],
+        consumer_blueprint={"from_step": "outer@spinup"},
+        extra_steps=[first],
+    )
+
+    blueprint = wp.steps[0].blueprint_path
+    assert isinstance(blueprint, DeferredBlueprintRef)
+    assert blueprint.from_step == "outer@spinup"
 
 
 def test_step_depends_on_is_canonical(fake_blueprint_path: Path) -> None:

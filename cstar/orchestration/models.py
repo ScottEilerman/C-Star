@@ -1313,6 +1313,38 @@ class Step(ConfiguredBaseModel):
         return value
 
 
+def ancestor_map(steps: Sequence[Step]) -> dict[str, set[str]]:
+    """Map each step's name to the set of its transitive `depends_on` ancestors.
+
+    Parameters
+    ----------
+    steps : Sequence[Step]
+        The steps to map.
+
+    Returns
+    -------
+    dict[str, set[str]]
+        Step name to the set of every step reachable by following `depends_on`
+        edges, direct or indirect. External `<step>@<alias>` tokens are leaves:
+        they appear in the sets, in the canonical form `depends_on` stores,
+        but have no entries of their own. A dependency cycle ends the walk
+        rather than looping forever.
+    """
+    depends_on = {step.name: step.depends_on for step in steps}
+    ancestors: dict[str, set[str]] = {}
+    for name, direct in depends_on.items():
+        seen: set[str] = set()
+        stack = list(direct)
+        while stack:
+            candidate = stack.pop()
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            stack.extend(depends_on.get(candidate, ()))
+        ancestors[name] = seen
+    return ancestors
+
+
 class Workplan(ConfiguredBaseModel, VersionedDocument):
     """A collection of executable steps and the associated configuration to run them."""
 
@@ -1637,10 +1669,13 @@ class Workplan(ConfiguredBaseModel, VersionedDocument):
     def _check_deferred_blueprints(self) -> "Workplan":
         """Verify deferred blueprint references point at valid producer steps.
 
-        A producer in an external run must use a declared alias; either kind
-        of producer must be listed in the step's `depends_on`.
+        A producer in an external run must use a declared alias. Either kind
+        of producer must be upstream of the step: listed in its `depends_on`
+        or in the `depends_on` of a step it depends on, directly or through
+        others.
         """
         names = {step.name for step in self.steps}
+        upstream: dict[str, set[str]] | None = None
         for step in self.steps:
             if not isinstance(step.blueprint_path, DeferredBlueprintRef):
                 continue
@@ -1660,10 +1695,15 @@ class Workplan(ConfiguredBaseModel, VersionedDocument):
                     f"(declared: {sorted(self.runs)})"
                 )
                 raise ValueError(msg)
-            if token not in step.depends_on:
+            if token in step.depends_on:
+                continue
+            if upstream is None:
+                upstream = ancestor_map(self.steps)
+            if token not in upstream[step.name]:
                 msg = (
                     f"Step {step.name!r} defers its blueprint to step "
-                    f"{token!r} but does not list it in `depends_on`"
+                    f"{token!r}, which is not upstream of it: list {token!r} "
+                    "in its `depends_on` or in that of a step it depends on"
                 )
                 raise ValueError(msg)
 

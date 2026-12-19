@@ -110,7 +110,8 @@ def test_a_segment_with_another_dependency_is_a_problem() -> None:
     assert "linear chain" in problems[0]
 
 
-def test_a_child_chain_after_a_parent_chain_is_a_problem() -> None:
+def test_a_segment_may_repeat_a_dependency_already_upstream() -> None:
+    """Verify a segment listing a step upstream of the one before it still chains."""
     steps = [
         step("p1"),
         step("p2", "p1"),
@@ -120,8 +121,60 @@ def test_a_child_chain_after_a_parent_chain_is_a_problem() -> None:
 
     chains, problems = find_array_chains(steps)
 
-    assert [c.members for c in chains] == [("p1", "p2"), ("c1", "c2")]
+    assert [c.members for c in chains] == [("p1", "p2", "c1", "c2")]
+    assert problems == []
+
+
+def test_a_producer_listed_on_every_segment_is_one_chain() -> None:
+    """Verify the head's dependency repeated on every later segment adds no fork."""
+    steps = [
+        step("forge", app="forge", flag=False),
+        step("a", "forge"),
+        step("b", "a", "forge"),
+        step("c", "forge", "b"),
+    ]
+
+    chains, problems = find_array_chains(steps)
+
+    assert [c.members for c in chains] == [("a", "b", "c")]
+    assert problems == []
+
+
+def test_a_repeated_external_dependency_is_one_chain() -> None:
+    """Verify an external dependency of the head may be repeated on a segment."""
+    steps = [step("a", "up@other"), step("b", "a", "up@other")]
+
+    chains, problems = find_array_chains(steps)
+
+    assert [c.members for c in chains] == [("a", "b")]
+    assert problems == []
+
+
+def test_an_external_dependency_not_upstream_is_a_problem() -> None:
+    """Verify an external dependency the step before lacks breaks the chain."""
+    steps = [step("a"), step("b", "a", "up@other")]
+
+    chains, problems = find_array_chains(steps)
+
+    assert chains == []
     assert len(problems) == 1
+    assert "'b'" in problems[0] and "a, up@other" in problems[0]
+
+
+def test_interleaved_chains_are_a_problem() -> None:
+    """Verify a segment depending on two flagged steps neither upstream of the other."""
+    steps = [
+        step("p1"),
+        step("p2", "p1"),
+        step("c1"),
+        step("c2", "c1", "p2"),
+    ]
+
+    chains, problems = find_array_chains(steps)
+
+    assert [c.members for c in chains] == [("p1", "p2")]
+    assert len(problems) == 1
+    assert "'c2'" in problems[0] and "c1, p2" in problems[0]
 
 
 def test_a_fork_is_a_problem() -> None:
@@ -314,6 +367,66 @@ def test_directive_problems_are_reported_before_chain_problems(
 
     with pytest.raises(ValueError, match=r"1 directive problem\(s\) found"):
         WorkplanTransformer(wp).apply()
+
+
+def _deferred_chunk_workplan(bp: Path, *, producer_on_every_segment: bool) -> Workplan:
+    """Build a producer and three array segments whose blueprint it writes."""
+    producer = Step(name="make-inputs", application="hello_world", blueprint=bp)
+    base = Step.model_validate(
+        {
+            "name": "run",
+            "application": "hello_world",
+            "blueprint": {"from_step": "make-inputs", "filename": "generated.yaml"},
+            "depends_on": ["make-inputs"],
+        },
+    )
+    windows = [(datetime(2023, 1, d), datetime(2023, 1, d + 1)) for d in (1, 2, 3)]
+    segments = chunk_steps(
+        base,
+        windows,
+        prefix="h",
+        walltime="01:00:00",
+        chain_directive=False,
+        chain_submission="array",
+    ).steps
+    if producer_on_every_segment:
+        segments = [
+            s.model_copy(update={"depends_on": [*s.depends_on, "make-inputs"]})
+            if "make-inputs" not in s.depends_on
+            else s
+            for s in segments
+        ]
+    return Workplan(
+        name="deferred-chunks",
+        description="array segments whose blueprint a producer writes",
+        steps=[producer, *segments],
+        compute_environment={"launcher": "slurm"},
+    )
+
+
+@pytest.mark.parametrize("producer_on_every_segment", [False, True])
+def test_a_deferred_array_chain_passes_the_workplan_check(
+    hello_world_bp_path: Path, producer_on_every_segment: bool
+) -> None:
+    """Verify array segments with a deferred blueprint resolve as one chain.
+
+    The producer is listed on the first segment only, as `chunk_steps` writes
+    it, or on every segment.
+    """
+    wp = _deferred_chunk_workplan(
+        hello_world_bp_path, producer_on_every_segment=producer_on_every_segment
+    )
+    sysmgr = _queue_sysmgr(10)
+
+    with (
+        patch("cstar.orchestration.chains.get_sysmgr", return_value=sysmgr),
+        patch("cstar.orchestration.launch.common.get_sysmgr", return_value=sysmgr),
+    ):
+        transformed = WorkplanTransformer(wp).apply()
+
+    chains, problems = find_array_chains(transformed.steps)
+    assert [c.members for c in chains] == [("h-01", "h-02", "h-03")]
+    assert problems == []
 
 
 def _queue_sysmgr(limit: int, primary: str = "main") -> MagicMock:

@@ -51,9 +51,9 @@ gets. The two steps here are exactly the two commands from the previous page:
 
 ``depends_on`` is the ordering. A step does not start until every step it
 lists has finished successfully, and a step that depends on nothing starts at
-once. A deferred blueprint always needs this: ``simulate`` must list
-``make_inputs``, or C-Star refuses the workplan. If a step fails, the steps
-that depend on it are not run.
+once. A deferred blueprint always needs this: ``simulate`` must depend on
+``make_inputs``, directly or through another step, or C-Star refuses the
+workplan. If a step fails, the steps that depend on it are not run.
 
 That is the whole vocabulary for now. Steps can also override values in their
 blueprint and pass run-time information to each other; the :doc:`next page
