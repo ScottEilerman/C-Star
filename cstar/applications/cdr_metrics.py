@@ -99,7 +99,6 @@ a roms-tools that computes the budget, which is checked before anything is read.
 
 import contextlib
 import functools
-import inspect
 import typing as t
 import warnings
 from collections import defaultdict
@@ -204,10 +203,12 @@ CDR_METRICS_VARIABLES: t.Final[tuple[str, ...]] = tuple(_REQUIRED_VARIABLES)
 (`UclaRomsApplication.protected_variables`)."""
 
 _BOUNDARY_KEYWORD: t.Final[str] = "boundary"
-"""The parameter of roms-tools' `compute_cdr_metrics` taking the `_uscl` output;
-its presence marks a version computing the budget."""
+"""The parameter of roms-tools' `compute_cdr_metrics` taking the `_uscl` output."""
 _REGION_MASKS_KEYWORD: t.Final[str] = "region_masks"
 """The parameter of roms-tools' `compute_cdr_metrics` taking the region masks."""
+_CHECK_INPUTS_FUNCTION: t.Final[str] = "check_cdr_metrics_inputs"
+"""The roms-tools function that checks the inputs of `compute_cdr_metrics` without
+reading a 3-D field; its presence marks a version computing the budget."""
 _TIME_DIM: t.Final[str] = "time"
 """The record dimension of the output and of the metrics."""
 
@@ -610,11 +611,10 @@ def supports_budget() -> bool:
     Returns
     -------
     bool
-        Whether its `compute_cdr_metrics` accepts `boundary` (and so
-        `region_masks`).
+        Whether it has `check_cdr_metrics_inputs`, which comes with the budget
+        of `compute_cdr_metrics` (`boundary`, `region_masks`).
     """
-    compute = roms_tools.analysis.cdr_analysis.compute_cdr_metrics
-    return _BOUNDARY_KEYWORD in inspect.signature(compute).parameters
+    return hasattr(roms_tools.analysis.cdr_analysis, _CHECK_INPUTS_FUNCTION)
 
 
 def check_budget_support(domains: Mapping[str, CdrDomain]) -> None:
@@ -637,16 +637,18 @@ def check_budget_support(domains: Mapping[str, CdrDomain]) -> None:
             f"Domains {names} ask for a carbon budget (`boundary_sources` or "
             f"`region_mask`), but the installed roms-tools {roms_tools.__version__} "
             "cannot compute one. Install a roms-tools whose `compute_cdr_metrics` "
-            "accepts `boundary` and `region_masks`."
+            "accepts `boundary` and `region_masks`, and that has "
+            "`check_cdr_metrics_inputs`."
         )
         raise CstarError(msg)
 
 
 def load_upscaling_output(files: Sequence[UpscalingFile]) -> "xr.Dataset":
-    """Open `_uscl` output as one time-sorted dataset in memory.
+    """Open `_uscl` output lazily as one time-sorted dataset.
 
-    The boundary strips are small, so they are read whole. The times are left as
-    the seconds ROMS wrote, as roms-tools' budget expects.
+    Each file is one dask chunk, so a long run's boundary strips are read a
+    file at a time rather than held in memory. The times are left as the
+    seconds ROMS wrote, as roms-tools' budget expects.
 
     Parameters
     ----------
@@ -668,11 +670,12 @@ def load_upscaling_output(files: Sequence[UpscalingFile]) -> "xr.Dataset":
     pieces = []
     for file in files:
         try:
-            with xr.open_dataset(
-                file.path, decode_times=False, decode_timedelta=False
-            ) as ds:
-                pieces.append(ds.load())
-        except OSError as err:
+            pieces.append(
+                xr.open_dataset(
+                    file.path, chunks={}, decode_times=False, decode_timedelta=False
+                )
+            )
+        except (OSError, ValueError) as err:
             raise CstarError(f"Cannot read {file.path}: {err}") from err
     return xr.concat(pieces, dim=_TIME_DIM).sortby("avg_begin_time")
 
@@ -701,7 +704,7 @@ def load_region_masks(path: Path) -> "xr.Dataset":
     try:
         with xr.open_dataset(path) as ds:
             return ds.load()
-    except OSError as err:
+    except (OSError, ValueError) as err:
         raise CstarError(f"Cannot read {path}: {err}") from err
 
 
@@ -907,7 +910,10 @@ def prepare_domain(name: str, domain: CdrDomain) -> PreparedDomain:
     FileNotFoundError
         If a source holds no `_cdr` or `_uscl` output.
     ValueError
-        If the output is incomplete or not contiguous.
+        If the output is incomplete or not contiguous, or the budget inputs fail
+        roms-tools' checks.
+    KeyError
+        If roms-tools' check requires a variable that is missing.
     """
     prefix = f"Domain {name!r}: "
     budget: dict[str, xr.Dataset] = {}
@@ -928,10 +934,21 @@ def prepare_domain(name: str, domain: CdrDomain) -> PreparedDomain:
                 domain.region_mask.location
             )
         ds, grid_ds = load_cdr_output(domain.grid.location, files)
+        if domain.is_budget:
+            # Raises `ValueError` for a budget input it refuses, and `KeyError`
+            # for a missing variable, which should not happen: the tables checked
+            # above hold every variable it needs and every grid has `pm` and
+            # `pn`. Both get the domain's name below, before any domain is
+            # computed.
+            roms_tools.analysis.cdr_analysis.check_cdr_metrics_inputs(
+                ds, grid_ds, source_role=domain.source_role, **budget
+            )
     except FileNotFoundError as err:
         raise FileNotFoundError(f"{prefix}{err}") from err
     except ValueError as err:
         raise ValueError(f"{prefix}{err}") from err
+    except KeyError as err:
+        raise KeyError(f"{prefix}{err.args[0] if err.args else err}") from err
     except CstarError as err:
         raise CstarError(f"{prefix}{err}") from err
     return PreparedDomain(name, domain, ds, grid_ds, len(files), budget)

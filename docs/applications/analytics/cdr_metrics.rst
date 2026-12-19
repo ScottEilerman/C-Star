@@ -177,9 +177,12 @@ The run needs these settings:
 
 - ``cdr_output`` on with averaged output (``cdr_output.do_avg``), as for the
   metrics, and the extra ``_cdr`` variables ``hALK``, ``hALK_ALT_CO2``,
-  ``ALK_ALT_source`` and ``DIC_ALT_source``. The application checks the files
-  and variables of every domain before it computes any, and reports any
-  variable that is missing with the ROMS setting that writes it.
+  ``ALK_ALT_source`` and ``DIC_ALT_source``. The application checks the
+  files, variables and budget inputs of every domain before it computes any,
+  and reports any variable that is missing with the ROMS setting that writes
+  it. Two checks need the full fields and run as each domain is computed: the
+  sign of the release source, and that no released tracer is on the outermost
+  cells of the domain.
 - ``upscale_settings.do_upscale`` on a MARBL build with CDR forcing, which
   writes the ``_uscl`` files with the alkalinity and DIC that crossed each
   open boundary.

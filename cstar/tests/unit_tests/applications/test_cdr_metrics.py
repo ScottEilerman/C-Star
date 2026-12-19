@@ -62,7 +62,7 @@ WINDOW = 3600.0
 
 needs_budget = pytest.mark.skipif(
     not supports_budget(),
-    reason="the installed roms-tools has no carbon budget (no `boundary` parameter)",
+    reason="the installed roms-tools has no carbon budget (no `check_cdr_metrics_inputs`)",
 )
 """Marks a test that computes the budget with roms-tools."""
 
@@ -1876,6 +1876,8 @@ class TestLoadUpscalingOutput:
 
         joined = load_upscaling_output(files[::-1])
 
+        # lazy: a long hourly run's strips are gigabytes per domain
+        assert joined["ALK_add_south"].chunks is not None
         begin = WINDOW + _USCL_WINDOW * np.arange(6)
         assert joined["avg_begin_time"].values.tolist() == begin.tolist()
         assert joined["avg_end_time"].values.tolist() == (begin + _USCL_WINDOW).tolist()
@@ -1910,10 +1912,12 @@ class TestBudgetCapability:
 
     @staticmethod
     def _legacy_metrics(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-        """Replace `compute_cdr_metrics` with one without `boundary`, as in
-        roms-tools 5.6.0; return the keyword arguments of its calls.
+        """Replace `compute_cdr_metrics` with one without `boundary`, and remove the
+        input check, as in roms-tools 5.6.0; return the keyword arguments of its
+        calls.
         """
         module = cdr_metrics.roms_tools.analysis.cdr_analysis
+        monkeypatch.delattr(module, "check_cdr_metrics_inputs", raising=False)
         real = module.compute_cdr_metrics
         calls: list[dict[str, Any]] = []
 
@@ -1926,16 +1930,14 @@ class TestBudgetCapability:
         monkeypatch.setattr(module, "compute_cdr_metrics", legacy)
         return calls
 
-    def test_supports_budget_follows_the_signature(
+    def test_supports_budget_follows_the_input_check(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify the check is whether `compute_cdr_metrics` takes `boundary`."""
+        """Verify the budget is supported when roms-tools has its input check."""
         module = cdr_metrics.roms_tools.analysis.cdr_analysis
-
-        def budgeted(ds: Any, grid_ds: Any, boundary: Any = None) -> None:
-            return None
-
-        monkeypatch.setattr(module, "compute_cdr_metrics", budgeted)
+        monkeypatch.setattr(
+            module, "check_cdr_metrics_inputs", lambda *a, **k: None, raising=False
+        )
         assert supports_budget() is True
 
         self._legacy_metrics(monkeypatch)
@@ -2009,8 +2011,18 @@ class TestBudgetInputs:
 
     @staticmethod
     def _spy(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-        """Replace `compute_cdr_metrics` with a stub recording its keyword arguments."""
+        """Replace `compute_cdr_metrics` with a stub recording its keyword arguments.
+
+        The input check of roms-tools is replaced by one that accepts anything, as
+        the fake `_cdr` output does not hold the budget variables.
+        """
         calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            lambda *a, **k: None,
+            raising=False,
+        )
 
         def stub(ds: Any, grid_ds: Any, **kwargs: Any) -> xr.Dataset:
             calls.append(kwargs)
@@ -2209,6 +2221,13 @@ class TestBudgetInputs:
             raise ValueError("the _cdr period must be a whole multiple")
 
         monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            lambda *a, **k: None,
+            raising=False,
+        )
+
+        monkeypatch.setattr(
             cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", refuse
         )
         domain = CdrDomain.model_validate(
@@ -2265,6 +2284,37 @@ class TestBudgetInputs:
         assert str(bad) in str(exc.value)
 
     @pytest.mark.usefixtures("fake_roms_tools")
+    @pytest.mark.parametrize("kind", ["mask", "upscaling"])
+    def test_an_empty_file_is_named(
+        self,
+        tmp_path: Path,
+        budget_cdr: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+    ) -> None:
+        """Verify a zero-byte file, which xarray rejects with a `ValueError`, is
+        reported with the domain and the path.
+        """
+        self._spy(monkeypatch)
+        bad = tmp_path / (
+            "regions.nc" if kind == "mask" else "x_uscl.20120101010000.nc"
+        )
+        bad.write_bytes(b"")
+        domain = CdrDomain.model_validate(
+            _domain(
+                tmp_path / "g.nc",
+                budget_cdr,
+                boundary_sources=[bad] if kind == "upscaling" else (),
+                region_mask=bad if kind == "mask" else None,
+            )
+        )
+
+        with pytest.raises(CstarError, match=r"Domain 'wio': Cannot read") as exc:
+            compute_domain_metrics("wio", domain)
+
+        assert str(bad) in str(exc.value)
+
+    @pytest.mark.usefixtures("fake_roms_tools")
     async def test_every_domain_is_checked_before_any_is_computed(
         self,
         tmp_path: Path,
@@ -2290,6 +2340,12 @@ class TestBudgetInputs:
         monkeypatch.setattr(
             cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", stub
         )
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            lambda *a, **k: None,
+            raising=False,
+        )
         empty = tmp_path / "empty"
         empty.mkdir()
         bp = CdrMetricsBlueprint(
@@ -2309,6 +2365,58 @@ class TestBudgetInputs:
             await runner.run()
 
         assert calls == []
+
+    @pytest.mark.usefixtures("fake_roms_tools")
+    @pytest.mark.parametrize("error_type", [ValueError, KeyError])
+    async def test_the_input_check_of_roms_tools_runs_before_any_compute(
+        self,
+        tmp_path: Path,
+        cdr_dirs: dict[str, Path],
+        budget_cdr: Path,
+        uscl_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        error_type: type[Exception],
+    ) -> None:
+        """Verify the budget domain's inputs go to roms-tools' check, once, before
+        any domain is computed, and its refusal names the domain.
+        """
+        computed = self._spy(monkeypatch)
+        checks: list[dict[str, Any]] = []
+
+        def refuse(ds: Any, grid_ds: Any, **kwargs: Any) -> None:
+            checks.append(kwargs)
+            raise error_type("refused by the stub")
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis,
+            "check_cdr_metrics_inputs",
+            refuse,
+            raising=False,
+        )
+        bp = CdrMetricsBlueprint(
+            name="two",
+            description="A test blueprint whose second domain asks for a budget.",
+            working_dir=tmp_path / "work",
+            domains={
+                "first": _domain(tmp_path / "g1.nc", cdr_dirs["seg-01"]),
+                "second": _domain(
+                    tmp_path / "g2.nc",
+                    budget_cdr,
+                    boundary_sources=[uscl_dir / "output"],
+                    region_mask=_write_region_mask(tmp_path / "regions.nc"),
+                ),
+            },
+        )
+        runner = _make_runner(bp)
+
+        with pytest.raises(error_type, match=r"Domain 'second': .*refused by the stub"):
+            await runner.run()
+
+        assert computed == []
+        (kwargs,) = checks
+        assert kwargs["source_role"] == "release"
+        assert isinstance(kwargs["boundary"], xr.Dataset)
+        assert isinstance(kwargs["region_masks"], xr.Dataset)
 
 
 @needs_budget
@@ -2411,6 +2519,45 @@ class TestBudgetRunner:
 
         with pytest.raises(ValueError, match=r"Domain 'wio': .*whole multiple"):
             await runner.run()
+
+    async def test_a_budget_check_of_roms_tools_stops_the_run_before_any_compute(
+        self,
+        budget_bp: CdrMetricsBlueprint,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a mask that fails roms-tools' check in the second domain is
+        reported with that domain, before the first domain is computed.
+        """
+        calls: list[str] = []
+        real = cdr_metrics.roms_tools.analysis.cdr_analysis.compute_cdr_metrics
+
+        def spy(*args: Any, **kwargs: Any) -> xr.Dataset:
+            calls.append("computed")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(
+            cdr_metrics.roms_tools.analysis.cdr_analysis, "compute_cdr_metrics", spy
+        )
+        mask = tmp_path / "half.nc"
+        xr.Dataset({"shelf": (("eta_rho", "xi_rho"), np.full((3, 4), 0.5))}).to_netcdf(
+            mask
+        )
+        first = budget_bp.domains["wio"].model_copy(
+            update={"boundary_sources": [], "region_mask": None}
+        )
+        second = budget_bp.domains["wio"].model_copy(
+            update={"region_mask": PathLocation(location=mask)}
+        )
+        bp = budget_bp.model_copy(
+            update={"domains": {"first": first, "second": second}}
+        )
+        runner = _make_runner(bp)
+
+        with pytest.raises(ValueError, match=r"Domain 'second': .*0 and 1"):
+            await runner.run()
+
+        assert calls == []
 
     async def test_region_budgets_are_written_with_their_labels(
         self, budget_bp: CdrMetricsBlueprint
