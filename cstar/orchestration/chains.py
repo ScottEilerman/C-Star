@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from cstar.base.exceptions import CstarError
 from cstar.orchestration.compute_environment import KEY_CHAIN_SUBMISSION
-from cstar.orchestration.models import KEY_SCHEDULER, StepRef
+from cstar.orchestration.models import KEY_SCHEDULER, StepRef, ancestor_map
 from cstar.system.manager import get_sysmgr
 
 if t.TYPE_CHECKING:
@@ -31,7 +31,11 @@ _SEGMENT_KEYS: t.Final[frozenset[str]] = frozenset(
 
 @dataclass(frozen=True)
 class ArrayChain:
-    """Steps submitted as one job array: each depends only on the one before."""
+    """Steps submitted as one job array: each follows the one before.
+
+    A member may also depend on a step already upstream of the member before it
+    (a repeated edge); such an edge adds no ordering to the chain.
+    """
 
     members: tuple[str, ...]
     """The step names in order; at least two."""
@@ -82,14 +86,16 @@ def find_array_chains(steps: Sequence["Step"]) -> tuple[list[ArrayChain], list[s
     Returns
     -------
     tuple[list[ArrayChain], list[str]]
-        The chains (maximal paths of two or more flagged steps, each depending
-        only on the one before it), and one message per misconfiguration found.
+        The chains (maximal paths of two or more flagged steps, each
+        depending on the one before it and otherwise only on steps already
+        upstream of that one), and one message per misconfiguration found.
         A step without the flag is a plain job wherever it sits, never a member.
     """
     by_name = {s.name: s for s in steps}
     flagged = {s.name for s in steps if _flagged(s)}
     problems: list[str] = []
 
+    upstream: dict[str, set[str]] | None = None
     previous: dict[str, str] = {}
     for step in steps:
         if step.name not in flagged:
@@ -101,14 +107,22 @@ def find_array_chains(steps: Sequence["Step"]) -> tuple[list[ArrayChain], list[s
         ]
         if not local:
             continue  # a head; its other dependencies (a Forge step) are fine
-        if len(step.depends_on) != 1:
+        if len(step.depends_on) == 1:
+            previous[step.name] = step.depends_on[0]
+            continue
+        # the step before is the one that has every other dependency upstream
+        if upstream is None:
+            upstream = ancestor_map(steps)
+        deps = set(step.depends_on)
+        before = [p for p in local if deps <= upstream[p] | {p}]
+        if not before:
             problems.append(
-                f"step {step.name!r} depends on more than the step before it: "
-                f"{', '.join(step.depends_on)}; only a linear chain can be "
-                "submitted as one array"
+                f"step {step.name!r} depends on more than the step before it "
+                f"and the steps upstream of that one: {', '.join(step.depends_on)}; "
+                "only a linear chain can be submitted as one array"
             )
             continue
-        previous[step.name] = step.depends_on[0]
+        previous[step.name] = before[0]
 
     successors: dict[str, list[str]] = {}
     for name, prev in previous.items():

@@ -95,8 +95,9 @@ class SchedulerComputeSpec(BaseModel):
     """The account the job is charged to."""
     chain_submission: ChainSubmission = "jobs"
     """How a chain of steps is submitted: `"array"` submits a chain of steps (each
-    step after the first depends only on the one before it) to SLURM as one
-    throttled job array, so the waiting steps gain queue age.
+    step after the first depends on the one before it and otherwise only on steps
+    already upstream of that one) to SLURM as one throttled job array, so the
+    waiting steps gain queue age.
 
     A single step, or a step not in such a chain, is submitted as a plain job.
     Only the SLURM launcher accepts `"array"`. Not an attempt setting: a resume

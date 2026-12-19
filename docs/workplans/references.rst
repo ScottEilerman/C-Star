@@ -188,8 +188,9 @@ The rules
 
 - Every alias used in a step must be declared under ``runs``. Step names
   and aliases may not contain ``@``.
-- A step that reads from another run's step must list it in ``depends_on``,
-  exactly as for a step of its own workplan.
+- A step that reads from another run's step must have it upstream, listed in
+  its ``depends_on`` or in that of a step it depends on, exactly as for a step
+  of its own workplan.
 - The other run's step must have **completed** when the workplan is
   submitted. The one exception is a run on this machine whose step is still
   running under SLURM: the new step is then submitted to wait for that job.

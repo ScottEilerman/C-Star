@@ -56,7 +56,8 @@ simulation. Configure exactly one of:
 
 - ``step`` -- the name of the step whose output holds the parent run's
   boundary files; a step of another workplan run is named ``<step>@<alias>``
-  (see :ref:`workplan_external_runs`) and must be listed in ``depends_on``
+  (see :ref:`workplan_external_runs`) and must be upstream of this step,
+  listed in its ``depends_on`` or in that of a step it depends on
 - ``path`` -- a fixed directory or file path to the parent run's boundary
   files
 

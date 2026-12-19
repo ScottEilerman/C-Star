@@ -1087,7 +1087,8 @@ class Launcher(t.Protocol, t.Generic[_THandle]):
         Parameters
         ----------
         steps : Sequence[LiveStep]
-            The steps of the chain, in order; each depends only on the one before.
+            The steps of the chain, in order; each follows the one before, and
+            any other step it depends on is already upstream of that one.
         dependencies : list[_THandle]
             The handles the first step waits on.
         run_uuid : str

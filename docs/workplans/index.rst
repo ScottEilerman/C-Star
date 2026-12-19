@@ -62,10 +62,11 @@ A step that will produce it (``from_step``)
    an earlier step writes it: Forge writes the UCLA-ROMS blueprint of the
    domain it generates. ``blueprint: {from_step: make_inputs}`` tells C-Star
    to look in that step's output when this step starts. The producing step
-   must be listed in ``depends_on``. ``filename`` is optional: without it the
-   blueprint the producing step recorded is used. Because the blueprint
-   cannot be read at submit time, a deferred step under SLURM is allocated
-   one CPU unless its ``compute_overrides`` say otherwise.
+   must be upstream of this one: listed in its ``depends_on``, or in that of a
+   step it depends on. ``filename`` is optional: without it the blueprint the
+   producing step recorded is used. Because the blueprint cannot be read at
+   submit time, a deferred step under SLURM is allocated one CPU unless its
+   ``compute_overrides`` say otherwise.
 ``inline``
    No file at all: the blueprint is built from the step's
    ``blueprint_overrides`` alone, seeded with the step's name, application
@@ -460,8 +461,10 @@ first. If the refusal says some segments are held back, cancel the run.
 ``cstar workplan check`` refuses a chain that:
 
 - is not submitted by SLURM;
-- has a segment depending on anything but the one before it, so a nested child
-  chain cannot be an array;
+- has a segment that depends on anything but the segment before it and the
+  steps already upstream of that segment (a producer listed on every segment is
+  fine), so a child chain whose segments each wait on their own parent segment
+  cannot be an array;
 - has segments that differ in more than ``max_walltime``;
 - is longer than the number of jobs the queue lets one user submit, where
   C-Star can read that limit.

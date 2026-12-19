@@ -58,6 +58,7 @@ from cstar.orchestration.models import (
     Step,
     StepRef,
     Workplan,
+    ancestor_map,
 )
 from cstar.orchestration.orchestration import (
     LiveStep,
@@ -432,9 +433,10 @@ def fill_runs(
 def external_dependencies(workplan: Workplan) -> list[StepRef]:
     """List the steps of external runs that a workplan depends on.
 
-    The workplan model guarantees that every external reference is also a
-    declared dependency, so this is the full set of external steps to refresh
-    and gate.
+    The workplan model guarantees that every external reference is also
+    listed in the `depends_on` of the step that refers to it or of a step
+    upstream of that one, so this is the full set of external steps to
+    refresh and gate.
 
     Parameters
     ----------
@@ -1620,46 +1622,6 @@ def materialize_inline_blueprints(steps: Sequence[LiveStep]) -> list[LiveStep]:
     return materialized
 
 
-def _canonical(token: str) -> str:
-    """Return a step reference token in canonical form; a malformed one unchanged."""
-    try:
-        return str(StepRef.parse(token))
-    except ValueError:
-        return token
-
-
-def _ancestor_map(steps: Sequence[LiveStep]) -> dict[str, set[str]]:
-    """Map each step's name to the set of its transitive `depends_on` ancestors.
-
-    Parameters
-    ----------
-    steps : Sequence[LiveStep]
-        The steps to map.
-
-    Returns
-    -------
-    dict[str, set[str]]
-        Step name to the set of every step name reachable by following
-        `depends_on` edges, direct or indirect. External `<step>@<alias>`
-        tokens are leaves: they appear in the sets, in canonical form, but have
-        no entries of their own. Terminates on a dependency cycle via a
-        visited set rather than looping forever.
-    """
-    depends_on = {step.name: [_canonical(d) for d in step.depends_on] for step in steps}
-    ancestors: dict[str, set[str]] = {}
-    for name in depends_on:
-        seen: set[str] = set()
-        stack = list(depends_on.get(name, ()))
-        while stack:
-            candidate = stack.pop()
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            stack.extend(depends_on.get(candidate, ()))
-        ancestors[name] = seen
-    return ancestors
-
-
 def allowed_directives(application: str) -> dict[str, type["Directive"]]:
     """Return the directives a step of `application` may declare, by key.
 
@@ -1701,7 +1663,7 @@ def collect_directive_problems(steps: Sequence[LiveStep]) -> list[str]:
         One message per problem found, each prefixed with the step and
         directive it concerns; empty when every step's directives are valid.
     """
-    ancestors = _ancestor_map(steps)
+    ancestors = ancestor_map(steps)
     by_name = {step.name: step for step in steps}
     step_names = set(by_name)
     problems: list[str] = []
