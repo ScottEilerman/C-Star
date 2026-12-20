@@ -252,6 +252,131 @@ class TestChunkSteps:
                 chain_directive=False,
             )
 
+    STREAMS: t.ClassVar[dict[str, dict[str, float]]] = {
+        "basic_output_settings": {"nrpf_avg": 86400.0, "nrpf_his": 3600.0},
+        "cdr_output_settings": {"nrpf_cdr": 86400.0},
+    }
+
+    def test_segment_restarts_restart_each_month_at_its_end(self) -> None:
+        # a partial January, February 2023 (28 d), March (31 d), April (30 d)
+        # and, at the end, February 2024 (29 d)
+        windows = [
+            *month_windows(dt(2023, 1, 15), dt(2023, 5, 1)),
+            *month_windows(dt(2024, 2, 1), dt(2024, 3, 1)),
+        ]
+        generated = chunk_steps(
+            BASE, windows, prefix="m", segment_restarts=self.STREAMS
+        )
+
+        days = []
+        for step, (start, end) in zip(generated.steps, windows, strict=True):
+            days.append((end - start).days)
+            assert step.blueprint_overrides["namelist_overrides"] == {
+                "basic_output_settings": {
+                    "wrt_file_rst": True,
+                    "output_period_rst": (end - start).total_seconds(),
+                    "monthly_restarts": False,
+                    "nrpf_avg": days[-1],
+                    "nrpf_his": 24 * days[-1],
+                },
+                "cdr_output_settings": {"nrpf_cdr": days[-1]},
+            }
+        assert days == [17, 28, 31, 30, 29]
+
+    def test_segment_restarts_override_the_base_monthly_restarts(self) -> None:
+        base = BASE.model_copy(
+            update={
+                "blueprint_overrides": {
+                    "namelist_overrides": {
+                        "basic_output_settings": {
+                            "monthly_restarts": True,
+                            "output_period_rst": 2678400.0,
+                            "wrt_file_rst": False,
+                        }
+                    }
+                }
+            }
+        )
+        windows = month_windows(dt(2023, 2, 1), dt(2023, 3, 1))
+        (step,) = chunk_steps(base, windows, prefix="m", segment_restarts={}).steps
+
+        assert step.blueprint_overrides["namelist_overrides"] == {
+            "basic_output_settings": {
+                "monthly_restarts": False,
+                "output_period_rst": 2419200.0,
+                "wrt_file_rst": True,
+            }
+        }
+
+    @pytest.mark.parametrize(
+        ("streams", "match"),
+        [
+            # 5 days does not divide a 28-day February
+            ({"cdr_output_settings": {"nrpf_cdr": 432000.0}}, "432000.0 s"),
+            ({"cdr_output_settings": {"nrpf_cdr": 0.0}}, "positive"),
+            # longer than the window
+            ({"basic_output_settings": {"nrpf_avg": 2678400.0}}, "divide"),
+            # so long that the window is 0 periods, to round-off
+            ({"basic_output_settings": {"nrpf_avg": 1e16}}, "divide"),
+            (
+                {"basic_output_settings": {"output_period_rst": 86400.0}},
+                "not basic_output_settings.output_period_rst",
+            ),
+            (
+                {"basic_output_settings": {"nrpf_rst": 86400.0}},
+                "not basic_output_settings.nrpf_rst",
+            ),
+        ],
+    )
+    def test_segment_restarts_refusals(
+        self, streams: dict[str, dict[str, float]], match: str
+    ) -> None:
+        windows = month_windows(dt(2023, 2, 1), dt(2023, 3, 1))
+        with pytest.raises(ValueError, match=match):
+            chunk_steps(BASE, windows, prefix="m", segment_restarts=streams)
+
+    def test_segment_restarts_refuse_a_fractional_window(self) -> None:
+        # a 31-day month in 7 equal chunks: 382628.57... s each
+        windows = equal_windows(dt(2023, 1, 1), dt(2023, 2, 1), 7)
+        with pytest.raises(ValueError, match="not a whole number of seconds"):
+            chunk_steps(BASE, windows, prefix="m", segment_restarts={})
+
+    def test_segment_restarts_refuse_a_first_source_at_another_time(self) -> None:
+        windows = month_windows(dt(2023, 2, 1), dt(2023, 3, 1))
+        source = StepSource(step="spinup", timestamp=dt(2023, 1, 15))
+        with pytest.raises(ValueError, match="not at the restart"):
+            chunk_steps(
+                BASE,
+                windows,
+                prefix="m",
+                first_source=source,
+                chain_directive=True,
+                segment_restarts={},
+            )
+        aligned = source.model_copy(update={"timestamp": dt(2023, 2, 1)})
+        chunk_steps(
+            BASE,
+            windows,
+            prefix="m",
+            first_source=aligned,
+            chain_directive=True,
+            segment_restarts={},
+        )
+
+    @pytest.mark.parametrize("cadence", [{"output_period_rst": 86400.0}, {}])
+    def test_segment_restarts_refuse_a_restart_cadence(
+        self, cadence: dict[str, float]
+    ) -> None:
+        windows = month_windows(dt(2023, 2, 1), dt(2023, 3, 1))
+        with pytest.raises(ValueError, match="not both"):
+            chunk_steps(
+                BASE,
+                windows,
+                prefix="m",
+                restart_cadence=cadence,
+                segment_restarts={},
+            )
+
     def test_chain_submission_is_written_on_every_segment(self) -> None:
         windows = equal_windows(dt(2023, 1, 1), dt(2023, 1, 4), 3)
         generated = chunk_steps(
@@ -556,6 +681,29 @@ class TestUpscaleChain:
         up, out_up = generated.steps
         assert up.blueprint_overrides["uscl_file_location"] == self.location("inner")
         assert out_up.application == "ucla_roms"
+
+    def test_rerun_chunks_keep_the_parent_segment_restarts(self) -> None:
+        windows = month_windows(dt(2023, 1, 1), dt(2023, 4, 1))
+        child = self.chain("in")
+        parent = chunk_steps(
+            Step(name="out", application="roms_marbl", blueprint="/path/out.yaml"),
+            windows,
+            prefix="out",
+            segment_restarts={"basic_output_settings": {"nrpf_avg": 86400.0}},
+        ).steps
+        _, *ups = upscale_chain([child, parent], use_pio_of=lambda _: False).steps
+
+        for mirrored, source in zip(ups, parent, strict=True):
+            assert (
+                mirrored.blueprint_overrides["namelist_overrides"]
+                == source.blueprint_overrides["namelist_overrides"]
+            )
+        assert dig(
+            ups[1].blueprint_overrides,
+            "namelist_overrides",
+            "basic_output_settings",
+            "output_period_rst",
+        ) == float(28 * 86400)
 
     def test_chunked_gpu_child_under_chunked_cpu_parent(self) -> None:
         child = self.chain("in", application="ucla_roms_gpu")
