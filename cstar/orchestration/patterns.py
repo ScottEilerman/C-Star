@@ -44,6 +44,7 @@ from cstar.orchestration.models import (
     Workplan,
 )
 from cstar.roms.outputs import RestartFile, restart_timestamp
+from cstar.roms.precheck import is_whole_multiple
 
 if t.TYPE_CHECKING:
     from cstar.applications.core import EmittedBlueprint
@@ -88,6 +89,13 @@ application is shown to read the file.
 _KEY_RUNTIME_PARAMS: t.Final[str] = "runtime_params"
 _KEY_END_DATE: t.Final[str] = "end_date"
 _KEY_CDR_FORCING: t.Final[str] = "cdr_forcing"
+_KEY_NAMELIST_OVERRIDES: t.Final[str] = "namelist_overrides"
+_KEY_BASIC_OUTPUT: t.Final[str] = "basic_output_settings"
+_KEY_OUTPUT_PERIOD_RST: t.Final[str] = "output_period_rst"
+_KEY_MONTHLY_RESTARTS: t.Final[str] = "monthly_restarts"
+_KEY_WRT_FILE_RST: t.Final[str] = "wrt_file_rst"
+_NRPF_PREFIX: t.Final[str] = "nrpf"
+_KEY_NRPF_RST: t.Final[str] = "nrpf_rst"
 
 
 class Generated(t.NamedTuple):
@@ -352,11 +360,7 @@ def _chain(
         if restart_cadence:
             overrides = deep_merge(
                 overrides,
-                {
-                    "namelist_overrides": {
-                        "basic_output_settings": dict(restart_cadence)
-                    }
-                },
+                {_KEY_NAMELIST_OVERRIDES: {_KEY_BASIC_OUTPUT: dict(restart_cadence)}},
             )
         overrides = deep_merge(overrides, dict(extra))
 
@@ -398,6 +402,56 @@ def _chain(
     return Generated(steps=steps, runs=runs)
 
 
+def _segment_restart_overrides(
+    window: Window, segment_restarts: Mapping[str, Mapping[str, float]]
+) -> dict[str, t.Any]:
+    """The namelist overrides that make one chunk restart at its end alone.
+
+    Restarts are on, the restart period is the chunk's length, with
+    `monthly_restarts` off, and each named `nrpf` key is the chunk's length over
+    its stream's output period: one file per chunk, which divides the restart
+    period.
+    """
+    start, end = window
+    seconds = (end - start).total_seconds()
+    if seconds != int(seconds):
+        msg = (
+            f"the window {start} to {end} is not a whole number of seconds, "
+            "and a run stops at its last whole second, before such a restart"
+        )
+        raise ValueError(msg)
+    groups: dict[str, dict[str, t.Any]] = {
+        _KEY_BASIC_OUTPUT: {
+            _KEY_WRT_FILE_RST: True,
+            _KEY_OUTPUT_PERIOD_RST: seconds,
+            _KEY_MONTHLY_RESTARTS: False,
+        }
+    }
+    for group, periods in segment_restarts.items():
+        settings = groups.setdefault(group, {})
+        for key, period in periods.items():
+            if not key.startswith(_NRPF_PREFIX) or key == _KEY_NRPF_RST:
+                msg = (
+                    "`segment_restarts` sets the records per file (`nrpf`) of "
+                    f"output streams only, not {group}.{key}"
+                )
+                raise ValueError(msg)
+            if (
+                period <= 0
+                or period > seconds
+                or not is_whole_multiple(seconds, period)
+            ):
+                msg = (
+                    f"{group}.{key}: the output period ({period} s) must be "
+                    f"positive and divide the window {start} to {end} "
+                    f"({seconds} s), or no number of records per file lets "
+                    "the chunk restart at its end"
+                )
+                raise ValueError(msg)
+            settings[key] = round(seconds / period)
+    return {_KEY_NAMELIST_OVERRIDES: groups}
+
+
 def chunk_steps(
     base: Step,
     windows: Sequence[Window],
@@ -408,12 +462,14 @@ def chunk_steps(
     restart_cadence: Mapping[str, t.Any] | None = None,
     chain_directive: bool = True,
     chain_submission: ChainSubmission | None = None,
+    segment_restarts: Mapping[str, Mapping[str, float]] | None = None,
 ) -> Generated:
     """Split one run into chained steps, one per time window.
 
-    Each chunk overrides only `runtime_params.end_date`; the start of a chunk
-    comes from the restart of the previous one. The blueprint file is never
-    read.
+    Each chunk overrides `runtime_params.end_date`, and the output namelist
+    settings that `restart_cadence` or `segment_restarts` give; the start of a
+    chunk comes from the restart of the previous one. The blueprint file is
+    never read.
 
     Parameters
     ----------
@@ -435,15 +491,52 @@ def chunk_steps(
         `False` for applications without directives.
     chain_submission : ChainSubmission | None
         Written into every chunk's scheduler overrides when set.
+    segment_restarts : Mapping[str, Mapping[str, float]] | None
+        Restart each chunk at its end without `monthly_restarts`, for a model
+        that has no calendar restarts (`ucla_roms_gpu`): every chunk turns
+        restarts on, sets `output_period_rst` to its own length and turns
+        `monthly_restarts` off. Each `{group: {nrpf key: output period in s}}`
+        entry sets that `nrpf` to the chunk's length over the period, one file
+        per chunk; name every output stream the run writes, with the output
+        period its blueprint gives, since each must divide the restart period.
+        `{}` sets the restart period alone. A key that is not an `nrpf` key, or
+        a period that does not divide a chunk's length, raises. Not with
+        `restart_cadence`. The restart lands on a chunk's end only when the
+        first window starts where the run does (the blueprint's `start_date`,
+        or the restart of `first_source`) and the model's time step divides
+        every chunk's length; only a `first_source` timestamp other than the
+        first window's start, and a window that is not a whole number of
+        seconds, raise here.
 
     Returns
     -------
     Generated
     """
+    if segment_restarts is not None and restart_cadence is not None:
+        msg = "give `restart_cadence` or `segment_restarts`, not both"
+        raise ValueError(msg)
+    if (
+        segment_restarts is not None
+        and windows
+        and first_source is not None
+        and first_source.timestamp is not None
+        and first_source.timestamp != windows[0][0]
+    ):
+        msg = (
+            f"the first window starts at {windows[0][0]}, not at the restart "
+            f"it continues from ({first_source.timestamp}), so its restart "
+            "would not land at its end"
+        )
+        raise ValueError(msg)
+    extras = (
+        [_segment_restart_overrides(w, segment_restarts) for w in windows]
+        if segment_restarts is not None
+        else [{} for _ in windows]
+    )
     return _chain(
         base,
         windows,
-        [{} for _ in windows],
+        extras,
         prefix=prefix,
         first_source=first_source,
         walltime=walltime,
@@ -499,7 +592,7 @@ def spinup_ramp(
     return _chain(
         base,
         windows,
-        [{"namelist_overrides": {"time_stepping": {"dt": dt}}} for _, dt in ramp],
+        [{_KEY_NAMELIST_OVERRIDES: {"time_stepping": {"dt": dt}}} for _, dt in ramp],
         prefix=prefix,
         first_source=first_source,
         walltime=None,
@@ -1269,7 +1362,8 @@ def predicted_restarts(
     restart_cadence : Mapping[str, Any] | None
         `basic_output_settings` overrides; an `output_period_rst` (seconds)
         adds a restart every period from each window's start, unless
-        `monthly_restarts` is set.
+        `monthly_restarts` is set. `None` for chunks from
+        `chunk_steps(segment_restarts=...)`, which restart only at their end.
 
     Returns
     -------
@@ -1279,8 +1373,8 @@ def predicted_restarts(
     found = {end for _, end in windows}
 
     cadence = restart_cadence or {}
-    period = cadence.get("output_period_rst")
-    if period and period > 0 and not cadence.get("monthly_restarts", False):
+    period = cadence.get(_KEY_OUTPUT_PERIOD_RST)
+    if period and period > 0 and not cadence.get(_KEY_MONTHLY_RESTARTS, False):
         step = timedelta(seconds=period)
         for start, end in windows:
             moment = start + step

@@ -13,8 +13,9 @@ import logging
 import math
 import shlex
 from collections.abc import Callable, Generator
+from datetime import datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from unittest import mock
 
 import numpy as np
@@ -25,7 +26,10 @@ import yaml
 import cstar
 from cstar.base.additional_code import AdditionalCode
 from cstar.base.exceptions import CstarError, CstarExpectationFailed
+from cstar.base.utils import deep_merge
 from cstar.io.build_cache import BuildReuse
+from cstar.orchestration.models import Step
+from cstar.orchestration.patterns import chunk_steps, month_windows
 from cstar.roms.discretization import ROMSDiscretization
 from cstar.roms.file_system import BUILD_RECORD_NAME
 from cstar.roms.gpu_external_codebase import ROMSGpuExternalCodeBase
@@ -1044,6 +1048,56 @@ class TestRuntimeSettings:
         nml = sim.roms_runtime_settings  # no error
 
         check_output_streams_divide_rst(nml)
+
+    @pytest.mark.parametrize("year", [2023, 2024])
+    def test_a_february_chunk_from_segment_restarts_passes(
+        self, make_simulation: SimulationFactory, year: int
+    ) -> None:
+        """Monthly restart settings, which the GPU checks refuse, pass once a
+        February chunk of `chunk_steps(segment_restarts=...)` overrides them: the
+        restart period is the chunk's length and each stream it names divides
+        it. Only the namelist checks run; the simulation keeps the fixture's dates.
+        """
+        monthly = {
+            "basic_output_settings": {
+                "wrt_file_rst": True,
+                "monthly_restarts": True,
+                "output_period_rst": 2678400.0,
+                "wrt_file_his": True,
+                "output_period_his": 3600.0,
+                "nrpf_his": 20,
+                "wrt_file_avg": True,
+                "output_period_avg": 86400.0,
+                "nrpf_avg": 31,
+            }
+        }
+        base = Step(name="c", application="ucla_roms_gpu", blueprint="/path/c.yaml")
+        (chunk,) = chunk_steps(
+            base,
+            month_windows(datetime(year, 2, 1), datetime(year, 3, 1)),
+            prefix="c",
+            segment_restarts={
+                "basic_output_settings": {"nrpf_his": 3600.0, "nrpf_avg": 86400.0}
+            },
+        ).steps
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=V0_17_0_NAMELIST.read_text(),
+            namelist_overrides=deep_merge(
+                monthly,
+                cast(
+                    "dict[str, Any]",
+                    chunk.blueprint_overrides.get("namelist_overrides", {}),
+                ),
+            ),
+        )
+
+        output = sim.roms_runtime_settings.basic_output_settings  # no error
+
+        days = 29 if year == 2024 else 28
+        assert output.monthly_restarts is False
+        assert output.output_period_rst == days * 86400.0
+        assert (output.nrpf_his, output.nrpf_avg) == (24 * days, days)
 
     def test_a_joined_layout_names_whole_files_and_writes_into_output(
         self, make_simulation: SimulationFactory, tmp_path: Path
