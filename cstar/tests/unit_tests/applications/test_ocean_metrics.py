@@ -45,6 +45,7 @@ from cstar.applications.ocean_metrics import (
     find_restarts,
     find_stream_files,
     judge,
+    producer_time_step,
     segment_restarts,
     segment_stream_files,
 )
@@ -83,6 +84,7 @@ from cstar.orchestration.transforms import (
     fsm_resolver,
     materialize_inline_blueprints,
 )
+from cstar.roms.file_system import GENERATED_NAMELIST_NAME
 
 SUITE_KEYS = {
     "name",
@@ -871,6 +873,19 @@ class TestTemplateSetup:
         assert files == [
             glob.escape(str(p)) for out in (out2, out1) for p in sorted(out.iterdir())
         ]
+
+    async def test_suite_gets_the_producers_model_dt(
+        self, tmp_path: Path, om: FakeOceanMetrics
+    ) -> None:
+        """Verify the written suite's defaults hold the producer's time step."""
+        tmp_path = tmp_path.resolve()
+        out = _producer(tmp_path, "seg-01", 150.0)
+        _touch(out / "output_rst.20120101000000.nc")
+        bp = _make_bp(tmp_path, outputs={"seg-01": _loc(out)})
+
+        await _make_runner(bp).run()
+
+        assert _suite(bp)["defaults"][app.MODEL_DT_NAME] == 150.0
 
     async def test_input_check_argv(self, tmp_path: Path, om: FakeOceanMetrics) -> None:
         """Verify `input-check` passes its inputs directory and no restart files."""
@@ -2311,6 +2326,97 @@ def _stream_segment(
 
 def _outputs(*dirs: Path) -> dict[str, PathLocation]:
     return {d.parent.name: PathLocation(location=d) for d in dirs}
+
+
+def _producer(tmp_path: Path, name: str, dt: float | str | None) -> Path:
+    """Make a step's `output` directory, with a generated namelist when `dt` is set."""
+    root = tmp_path / name
+    (root / "output").mkdir(parents=True)
+    if dt is not None:
+        (root / "work").mkdir()
+        (root / "work" / GENERATED_NAMELIST_NAME).write_text(
+            f"&time_stepping\n  dt = {dt}\n/\n"
+        )
+    return root / "output"
+
+
+class TestModelDt:
+    """`producer_time_step` and the `model_dt` suite default."""
+
+    @pytest.mark.parametrize("dt", ["0.0", "-150.0", "'abc'", ".true."])
+    def test_unusable_dt_gives_no_value(self, tmp_path: Path, dt: str) -> None:
+        """Verify a zero, negative, non-numeric or logical `dt` gives no value."""
+        out = _producer(tmp_path, "seg-01", dt)
+
+        assert producer_time_step({"seg-01": PathLocation(location=out)}) is None
+
+    @pytest.mark.parametrize("written", [150.0, "150"])
+    def test_default_is_the_namelist_dt(
+        self, tmp_path: Path, written: float | str
+    ) -> None:
+        """Verify a producer's `time_stepping.dt` becomes the `model_dt` default."""
+        out = _producer(tmp_path, "seg-01", written)
+        dt = producer_time_step({"seg-01": PathLocation(location=out)})
+        bp = _make_bp(tmp_path)
+
+        raw = app._set_step_keys({}, bp, bp.effective_working_dir, model_dt=dt)
+
+        assert raw["defaults"][app.MODEL_DT_NAME] == 150.0
+
+    def test_no_namelist_adds_nothing(self, tmp_path: Path) -> None:
+        """Verify a producer without a namelist gives no value and no error."""
+        out = _producer(tmp_path, "seg-01", None)
+        dt = producer_time_step({"seg-01": PathLocation(location=out)})
+        bp = _make_bp(tmp_path)
+
+        raw = app._set_step_keys({}, bp, bp.effective_working_dir, model_dt=dt)
+
+        assert dt is None
+        assert app.MODEL_DT_NAME not in raw["defaults"]
+
+    def test_producers_that_disagree_raise(self, tmp_path: Path) -> None:
+        """Verify two producers with different time steps are an error."""
+        sources = {
+            "seg-01": PathLocation(location=_producer(tmp_path, "seg-01", 150.0)),
+            "seg-02": PathLocation(location=_producer(tmp_path, "seg-02", 120.0)),
+        }
+
+        with pytest.raises(CstarError, match=r"seg-01.*150.*seg-02.*120"):
+            producer_time_step(sources)
+
+    def test_producers_that_agree_give_one_value(self, tmp_path: Path) -> None:
+        """Verify producers with the same time step give that value."""
+        sources = {
+            "seg-01": PathLocation(location=_producer(tmp_path, "seg-01", 150.0)),
+            "seg-02": PathLocation(location=_producer(tmp_path, "seg-02", 150.0)),
+        }
+
+        assert producer_time_step(sources) == 150.0
+
+    def test_directory_that_is_not_an_output_dir_is_skipped(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify a directory that is not a step's `output` gives no value."""
+        out = _producer(tmp_path, "seg-01", 150.0)
+        other = out.parent / "elsewhere"
+        other.mkdir()
+
+        assert producer_time_step({"seg-01": PathLocation(location=other)}) is None
+
+    def test_context_named_model_dt_raises(self, tmp_path: Path) -> None:
+        """Verify a context named `model_dt` clashes with the producer's value."""
+        bp = _make_bp(tmp_path, context={app.MODEL_DT_NAME: _loc(tmp_path)})
+
+        with pytest.raises(CstarError, match="model_dt"):
+            app._set_step_keys({}, bp, bp.effective_working_dir, model_dt=150.0)
+
+    def test_suite_default_named_model_dt_raises(self, tmp_path: Path) -> None:
+        """Verify a suite default named `model_dt` clashes with the producer's."""
+        bp = _make_bp(tmp_path)
+        raw = {"defaults": {app.MODEL_DT_NAME: 1}}
+
+        with pytest.raises(CstarError, match="model_dt"):
+            app._set_step_keys(raw, bp, bp.effective_working_dir, model_dt=150.0)
 
 
 def _names(files: Sequence[Path]) -> list[str]:

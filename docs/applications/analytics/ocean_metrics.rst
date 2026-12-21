@@ -33,8 +33,12 @@ directive tells a check step which segments to read: when the step starts, it
 fills in the blueprint's ``outputs`` with the output directory of each step
 named under ``steps``, and its ``grid`` with the grid the first of them ran
 on. The named steps must be segments the check depends on, directly or through
-other steps. The long form, which you write if you need to point a check at
-something else, is:
+other steps. The suite also gets a default ``model_dt``, the ``time_stepping.dt``
+in seconds of the segments' generated namelist, so a page can write
+``args: {dt: "{model_dt}"}``. It is left out when the segments' namelist
+gives no time step, and the step stops if the segments ran with different time
+steps. The long form, which you write if you need to point a check
+at something else, is:
 
 .. code-block:: yaml
 

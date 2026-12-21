@@ -78,6 +78,13 @@ neither (a step with neither, and no directive, is refused when the workplan is
 checked); this suits segments whose blueprints a Forge step writes, so that the grid is
 not known when the workplan is submitted.
 
+When every ``outputs`` source is the ``output`` directory of a step whose ``work``
+directory holds the namelist C-Star generated, the suite also gets the default
+``model_dt``, the ``time_stepping.dt`` those segments ran with, in seconds. A source
+without such a namelist, or with no finite, positive ``dt`` in it, adds nothing. The
+step stops with an error when two sources give different time steps, or when the suite
+or the blueprint's ``context`` sets ``model_dt`` itself and a time step was found.
+
 The suite is written to ``work/suite.yaml``: a template by ocean-metrics' own
 ``ocean-metrics-suite new``, then the step's cache, catalogs, context and limits are set
 in it. The report, its figures, metrics, manifest and log land in
@@ -102,11 +109,13 @@ import glob
 import importlib
 import importlib.util
 import io
+import math
 import sys
 import typing as t
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
+import f90nml
 import yaml
 from pydantic import Field, StringConstraints, ValidationError, model_validator
 
@@ -146,6 +155,7 @@ from cstar.orchestration.transforms import (
     OverrideTransform,
     lookup_step,
 )
+from cstar.roms.file_system import GENERATED_NAMELIST_NAME
 from cstar.roms.outputs import OUTPUT_FILE_PATTERN, RestartFile
 
 if t.TYPE_CHECKING:
@@ -155,6 +165,9 @@ APP_NAME: t.Final[str] = "ocean_metrics"
 """The unique identifier for the ocean-metrics application type."""
 _APP_NAME_LONG: t.Final[str] = "ocean-metrics checks (experimental)"
 """The long-form application name."""
+
+MODEL_DT_NAME: t.Final[str] = "model_dt"
+"""The suite default that holds the producer's model time step, in seconds."""
 
 PACKAGE: t.Final[str] = "ocean_metrics"
 """The import name of the ocean-metrics package."""
@@ -605,6 +618,52 @@ def segment_restarts(source: Path) -> list[RestartFile]:
         )
         raise ValueError(msg)
     return sorted(files, key=lambda file: file.path)
+
+
+def producer_time_step(sources: Mapping[str, PathLocation]) -> float | None:
+    """Read the model time step the sources' producers ran with.
+
+    A source counts when it is the `output` directory of a step whose `work`
+    directory holds the namelist C-Star generated. A source without a readable
+    namelist or a finite, positive ``time_stepping.dt`` gives no value.
+
+    Parameters
+    ----------
+    sources : Mapping[str, PathLocation]
+        The directories to read (see `find_restarts`), by label.
+
+    Returns
+    -------
+    float | None
+        The time step in seconds that every source agrees on, or None.
+
+    Raises
+    ------
+    CstarError
+        If two sources give different time steps.
+    """
+    found: dict[str, float] = {}
+    for label, source in sources.items():
+        root = source.location.parent
+        fs = JobFileSystemManager(root)
+        if not source.location.is_dir() or (
+            fs.output_dir.resolve() != source.location.resolve()
+        ):
+            continue
+        try:
+            nml = f90nml.read(fs.run_dir / GENERATED_NAMELIST_NAME)
+            raw = nml["time_stepping"]["dt"]
+            # f90nml reads `.true.` as a bool, which float() would take as 1 s.
+            dt = math.nan if isinstance(raw, bool) else float(raw)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if math.isfinite(dt) and dt > 0:
+            found[label] = dt
+    if len(set(found.values())) > 1:
+        listed = ", ".join(f"{label!r}: {dt:g} s" for label, dt in found.items())
+        msg = f"the outputs disagree on the model time step ({listed})"
+        raise CstarError(msg)
+    return next(iter(found.values()), None)
 
 
 def find_restarts(sources: Mapping[str, PathLocation]) -> list[Path]:
@@ -1061,14 +1120,30 @@ def _fill_source(
 
 
 def _set_step_keys(
-    raw: dict[str, t.Any], blueprint: OceanMetricsBlueprint, step_root: Path
+    raw: dict[str, t.Any],
+    blueprint: OceanMetricsBlueprint,
+    step_root: Path,
+    *,
+    model_dt: float | None = None,
 ) -> dict[str, t.Any]:
     """Point a suite's output, cache and catalogs at the step, and add its context.
+
+    Parameters
+    ----------
+    raw : dict[str, Any]
+        The suite.
+    blueprint : OceanMetricsBlueprint
+        The step's blueprint, which holds the context.
+    step_root : Path
+        The step's directory.
+    model_dt : float, optional
+        The producer's time step, added as the default `MODEL_DT_NAME` when known.
 
     Raises
     ------
     CstarError
-        If a context name is already one of the suite's defaults.
+        If a context name is already one of the suite's defaults, or the time step
+        is known and the suite or the context already names it.
     """
     fs = JobFileSystemManager(step_root)
     defaults = dict(raw.get("defaults") or {})
@@ -1081,6 +1156,14 @@ def _set_step_keys(
     defaults.update(
         {name: str(path.location) for name, path in blueprint.context.items()}
     )
+    if model_dt is not None:
+        if MODEL_DT_NAME in defaults or MODEL_DT_NAME in blueprint.context:
+            msg = (
+                f"{MODEL_DT_NAME!r} is set from the outputs' model time step; "
+                "rename the suite default or context of that name"
+            )
+            raise CstarError(msg)
+        defaults[MODEL_DT_NAME] = model_dt
 
     searched = [str(path.location) for path in blueprint.catalogs.values()]
     searched += raw.get("catalog_search_paths") or []
@@ -1257,7 +1340,9 @@ class OceanMetricsRunner(BlueprintRunner[OceanMetricsBlueprint]):
             )
             raw = _write_template_suite(om, argv, suite_path)
 
-        raw = _set_step_keys(raw, bp, fs.root_dir)
+        raw = _set_step_keys(
+            raw, bp, fs.root_dir, model_dt=producer_time_step(bp.outputs)
+        )
         om.config.SuiteConfig.model_validate(raw)
         suite_path.write_text(yaml.safe_dump(raw, sort_keys=False))
         log.info(f"Wrote the suite to {suite_path}")
