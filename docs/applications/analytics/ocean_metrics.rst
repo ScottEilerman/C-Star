@@ -105,7 +105,10 @@ segments. An input check after Forge is the other case worth putting in series.
 ``gate: true``, a ``stop`` fails the check, so a check in series stops the run
 there. To go on, change the limits file, or set ``gate: false``, and submit the
 workplan again with ``cstar workplan submit --run-id <run-id>``: the check runs
-again, and the segments that finished are not run again.
+again, and the segments that finished are not run again. A check that could not
+be evaluated (a page that failed or was skipped, a value that is NaN, a check
+with no limit) is only logged; add ``stop_on_unevaluated: true`` to
+``gate: true`` to fail the step on those too, and on a run that judged nothing.
 
 For a check in series, write a suite file with only the run-health pages, which
 download no observations. ``outputs-from`` fills its one ``refresh:`` source
@@ -216,6 +219,10 @@ takes:
    what as ``stop``.
 ``gate``
    Whether a ``stop`` verdict fails the step. The default is ``false``.
+``stop_on_unevaluated``
+   With ``gate: true``, whether a check that could not be evaluated, or a run
+   that judged nothing, also fails the step; see above. The default is
+   ``false``; ``true`` without ``gate: true`` is refused.
 ``catalogs``, ``check_paths``, ``context``
    Observation catalogs, project check modules, and named paths, each a
    mapping from a label of your choosing to a ``location``.
