@@ -89,9 +89,11 @@ How the step ends:
 - Pages that do not draw complete the step with a warning naming them.
 - With ``gate: true``, a ``stop`` verdict fails the step, so the steps that depend on
   it are cancelled. To go on, change the limits file or set ``gate: false``, and
-  resubmit the run. Other findings are logged and complete the step; a check that
-  could not be evaluated is never a pass. ``cstar workplan check`` refuses
-  ``gate: true`` while the installed ocean-metrics reports no verdict.
+  resubmit the run. With ``stop_on_unevaluated: true`` as well, a check that could not
+  be evaluated, or a run that judged nothing, also fails the step. Otherwise other
+  findings are logged and complete the step; a check that could not be evaluated is
+  never a pass. ``cstar workplan check`` refuses ``gate: true`` while the installed
+  ocean-metrics reports no verdict.
 """
 
 import contextlib
@@ -260,7 +262,7 @@ class OceanMetricsBlueprint(Blueprint):
 
     application: str = APP_NAME
     """The application identifier."""
-    schema_version: str = "1.0.0"
+    schema_version: str = "1.1.0"
     """The current schema version for this blueprint."""
     suite: SuiteTemplate | None = Field(default=None)
     """The shipped template to write the suite from; give this or `suite_file`."""
@@ -301,6 +303,9 @@ class OceanMetricsBlueprint(Blueprint):
     refer to them as ``{name}``."""
     gate: bool = Field(default=False)
     """Whether a `stop` verdict fails the step, cancelling the steps that depend on it."""
+    stop_on_unevaluated: bool = Field(default=False)
+    """With `gate`, whether a check that could not be evaluated, or a run that judged
+    nothing, also fails the step."""
 
     @model_validator(mode="after")
     def _one_suite_and_its_inputs(self) -> "OceanMetricsBlueprint":
@@ -338,6 +343,10 @@ class OceanMetricsBlueprint(Blueprint):
         if self.streams and self.suite_file is None:
             problems.append(
                 "streams names the refresh: sources of a suite_file; remove streams"
+            )
+        if self.stop_on_unevaluated and not self.gate:
+            problems.append(
+                "stop_on_unevaluated needs gate: true; set gate or remove it"
             )
         if problems:
             raise ValueError("; ".join(problems))
@@ -392,14 +401,21 @@ def _drawing_warnings(result: t.Any) -> list[str]:
     return lines
 
 
-def judge(result: t.Any, *, gate: bool) -> SuiteOutcome:
+def judge(
+    result: t.Any,
+    *,
+    gate: bool,
+    stop_on_unevaluated: bool,
+) -> SuiteOutcome:
     """Decide how a suite's result ends the step.
 
     Drawing problems (pages skipped or failed, nothing drawn) complete the step with
-    warnings. When the result carries check records, a `stop` finding fails the step
-    if it gates and is logged otherwise; `report` findings and records that could
-    not be evaluated are logged. A result without check records (an ocean-metrics
-    release without a verdict) cannot stop a gating step, which is logged.
+    warnings. When the result carries check records, a `stop` finding fails the step if
+    it gates and is logged otherwise; `report` findings and records that could not be
+    evaluated are logged, unless the step gates with `stop_on_unevaluated`, when they
+    fail it like a `stop`, as does a result with no records at all. A result without
+    check records (an ocean-metrics release without a verdict) cannot stop a gating
+    step, which is logged.
 
     Parameters
     ----------
@@ -407,6 +423,9 @@ def judge(result: t.Any, *, gate: bool) -> SuiteOutcome:
         What `run_suite` returned.
     gate : bool
         Whether a `stop` verdict fails the step.
+    stop_on_unevaluated : bool
+        With `gate`, whether a record that could not be evaluated, or no records at
+        all, fails the step.
 
     Returns
     -------
@@ -422,7 +441,9 @@ def judge(result: t.Any, *, gate: bool) -> SuiteOutcome:
             )
         return SuiteOutcome(warnings=tuple(warnings))
 
+    checks = list(checks)
     stops: list[str] = []
+    unevaluated: list[str] = []
     findings: list[str] = []
     for record in checks:
         level = _record_field(record, "level")
@@ -433,15 +454,28 @@ def judge(result: t.Any, *, gate: bool) -> SuiteOutcome:
             stops.append(_describe(record, STOP_LEVEL))
         elif level == REPORT_LEVEL:
             findings.append(_describe(record, REPORT_LEVEL))
+        elif gate and stop_on_unevaluated:
+            unevaluated.append(_describe(record, UNEVALUATED))
         else:
             findings.append(_describe(record, UNEVALUATED))
 
-    if gate and stops:
+    if gate and stop_on_unevaluated and not checks:
+        unevaluated.append(f"{UNEVALUATED}: the suite gave no check records")
+
+    if gate and (stops or unevaluated):
+        counts = f"{len(stops)} stop-level problem(s)"
+        fix = "change the limits file or set `gate: false`"
+        if unevaluated:
+            counts += f" and {len(unevaluated)} unevaluated record(s)"
+            fix = (
+                "fix the inputs or check ids the unevaluated records name, "
+                "change the limits file, or set `gate: false`"
+            )
         errors = (
-            f"The check found {len(stops)} stop-level problem(s), and the step gates "
-            "the run, so the steps that depend on it are cancelled. To go on, change "
-            "the limits file or set `gate: false`, and resubmit the run.",
+            f"The check found {counts}, and the step gates the run, so the steps "
+            f"that depend on it are cancelled. To go on, {fix}, and resubmit the run.",
             *stops,
+            *unevaluated,
         )
         return SuiteOutcome(failed=True, errors=errors, warnings=(*warnings, *findings))
     return SuiteOutcome(warnings=(*warnings, *stops, *findings))
@@ -1234,7 +1268,9 @@ class OceanMetricsRunner(BlueprintRunner[OceanMetricsBlueprint]):
             result = om.run.run_suite(suite_path)
 
         self.products.extend(suite_products(result, fs.root_dir))
-        outcome = judge(result, gate=bp.gate)
+        outcome = judge(
+            result, gate=bp.gate, stop_on_unevaluated=bp.stop_on_unevaluated
+        )
         for line in outcome.warnings:
             log.warning(line)
         if outcome.failed:

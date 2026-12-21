@@ -48,6 +48,7 @@ from cstar.applications.ocean_metrics import (
     segment_restarts,
     segment_stream_files,
 )
+from cstar.applications.ucla_roms.app import output_products
 from cstar.base.env import ENV_CSTAR_DATA_HOME, ENV_CSTAR_RUNID
 from cstar.base.exceptions import CstarError
 from cstar.cli.blueprint.check import app as blueprint_check
@@ -56,6 +57,7 @@ from cstar.entrypoint.config import ServiceConfiguration
 from cstar.execution.handler import ExecutionStatus
 from cstar.orchestration import transforms
 from cstar.orchestration.adapter import prepare_directive_file
+from cstar.orchestration.launch.local import LocalHandle, ProxiedRunRequestFormatter
 from cstar.orchestration.manifest import (
     Product,
     StepRecord,
@@ -66,9 +68,14 @@ from cstar.orchestration.models import BlueprintIdentity, PathLocation, Step, Wo
 from cstar.orchestration.orchestration import (
     LiveStep,
     LiveWorkplan,
+    Status,
     synthesize_blueprint,
 )
+from cstar.orchestration.orchestration import (
+    RunRequest as StepRunRequest,
+)
 from cstar.orchestration.serialization import deserialize, serialize
+from cstar.orchestration.state import StateRepository
 from cstar.orchestration.transforms import (
     DirectiveConfig,
     WorkplanTransformer,
@@ -540,6 +547,32 @@ class TestBlueprintValidation:
     def _refused(self, tmp_path: Path, match: str, **changes: Any) -> None:
         with pytest.raises(ValidationError, match=match):
             OceanMetricsBlueprint.model_validate(self._data(tmp_path, **changes))
+
+    def test_stop_on_unevaluated_is_off_by_default(self, tmp_path: Path) -> None:
+        """Verify the field defaults to off."""
+        bp = OceanMetricsBlueprint.model_validate(
+            self._data(
+                tmp_path,
+                suite="input-check",
+                inputs=_loc(tmp_path),
+                grid=_loc(tmp_path / "g.nc"),
+            )
+        )
+
+        assert bp.stop_on_unevaluated is False
+
+    def test_stop_on_unevaluated_without_the_gate_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify the field is refused unless the step gates."""
+        self._refused(
+            tmp_path,
+            "stop_on_unevaluated needs gate: true",
+            suite="input-check",
+            inputs=_loc(tmp_path),
+            grid=_loc(tmp_path / "g.nc"),
+            stop_on_unevaluated=True,
+        )
 
     def test_suite_and_suite_file_together_are_refused(self, tmp_path: Path) -> None:
         """Verify naming both a template and a suite file is refused."""
@@ -1205,7 +1238,7 @@ class TestJudge:
 
     def test_a_clean_run_has_no_warnings(self, om: FakeOceanMetrics) -> None:
         """Verify exit code 0 without check records neither fails nor warns."""
-        outcome = judge(om.make_result(), gate=False)
+        outcome = judge(om.make_result(), gate=False, stop_on_unevaluated=False)
 
         assert outcome == app.SuiteOutcome()
 
@@ -1231,7 +1264,7 @@ class TestJudge:
             ],
         )
 
-        outcome = judge(result, gate=False)
+        outcome = judge(result, gate=False, stop_on_unevaluated=False)
 
         assert not outcome.failed
         assert outcome.errors == ()
@@ -1243,7 +1276,9 @@ class TestJudge:
         self, om: FakeOceanMetrics
     ) -> None:
         """Verify an exit code the application does not know is still reported."""
-        outcome = judge(om.make_result(exit_code=7), gate=False)
+        outcome = judge(
+            om.make_result(exit_code=7), gate=False, stop_on_unevaluated=False
+        )
 
         assert outcome.warnings == ("ocean-metrics exit code 7: drawing problems",)
 
@@ -1253,7 +1288,7 @@ class TestJudge:
         """
         result = _ResultWithChecks(checks=[_check("stop")])
 
-        outcome = judge(result, gate=True)
+        outcome = judge(result, gate=True, stop_on_unevaluated=False)
 
         assert outcome.failed
         assert "gate: false" in outcome.errors[0]
@@ -1262,7 +1297,11 @@ class TestJudge:
 
     def test_a_stop_without_the_gate_warns(self) -> None:
         """Verify a stop record only warns when the step does not gate."""
-        outcome = judge(_ResultWithChecks(checks=[_check("stop")]), gate=False)
+        outcome = judge(
+            _ResultWithChecks(checks=[_check("stop")]),
+            gate=False,
+            stop_on_unevaluated=False,
+        )
 
         assert not outcome.failed
         assert outcome.errors == ()
@@ -1271,7 +1310,9 @@ class TestJudge:
     def test_a_report_finding_warns_and_never_fails(self) -> None:
         """Verify a report record warns even when the step gates."""
         outcome = judge(
-            _ResultWithChecks(checks=[_check("report", "r1", "look")]), gate=True
+            _ResultWithChecks(checks=[_check("report", "r1", "look")]),
+            gate=True,
+            stop_on_unevaluated=False,
         )
 
         assert not outcome.failed
@@ -1281,24 +1322,83 @@ class TestJudge:
         """Verify pass and info records produce nothing."""
         result = _ResultWithChecks(checks=[_check("pass"), _check("info")])
 
-        assert judge(result, gate=True) == app.SuiteOutcome()
+        assert judge(result, gate=True, stop_on_unevaluated=False) == app.SuiteOutcome()
 
     @pytest.mark.parametrize("level", [None, "unknown", "warn"])
     def test_an_unknown_level_is_never_a_pass(self, level: Any) -> None:
         """Verify a record with a level the application does not know is reported
         as one that could not be evaluated, and does not fail a gating step.
         """
-        outcome = judge(_ResultWithChecks(checks=[_check(level)]), gate=True)
+        outcome = judge(
+            _ResultWithChecks(checks=[_check(level)]),
+            gate=True,
+            stop_on_unevaluated=False,
+        )
 
         assert not outcome.failed
         assert outcome.warnings == ("could not evaluate: c1: boom",)
+
+    def test_unevaluated_fails_the_gate_with_the_field(self) -> None:
+        """Verify `stop_on_unevaluated` fails a gating step on unevaluated records,
+        and the message counts them apart from the stops.
+        """
+        result = _ResultWithChecks(
+            checks=[
+                _check("unevaluated", "u1", "no file"),
+                _check("stop", "s1", "bad"),
+                _check("report", "r1", "look"),
+            ]
+        )
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=True)
+
+        assert outcome.failed
+        assert (
+            "1 stop-level problem(s) and 1 unevaluated record(s)" in outcome.errors[0]
+        )
+        assert outcome.errors[1:] == (
+            "stop: s1: bad",
+            "could not evaluate: u1: no file",
+        )
+        assert outcome.warnings == ("report: r1: look",)
+
+    def test_a_run_that_judged_nothing_fails_with_the_field(self) -> None:
+        """Verify no check records fail a step that gates with `stop_on_unevaluated`,
+        and pass it without the field.
+        """
+        result = _ResultWithChecks(checks=[])
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=True)
+
+        assert outcome.failed
+        assert (
+            "0 stop-level problem(s) and 1 unevaluated record(s)" in outcome.errors[0]
+        )
+        assert not judge(result, gate=True, stop_on_unevaluated=False).failed
+
+    def test_the_message_names_unevaluated_only_when_there_are_some(self) -> None:
+        """Verify a stop alone, with the field set, is not reported as unevaluated."""
+        result = _ResultWithChecks(checks=[_check("stop", "s1", "bad")])
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=True)
+
+        assert outcome.failed
+        assert "unevaluated" not in outcome.errors[0]
+
+    def test_the_field_changes_nothing_without_the_gate(self) -> None:
+        """Verify `judge` without `gate` only warns, whatever the field says."""
+        result = _ResultWithChecks(checks=[_check("unevaluated", "u1", "no file")])
+
+        outcome = judge(result, gate=False, stop_on_unevaluated=True)
+
+        assert not outcome.failed
 
     def test_records_may_be_mappings_or_objects(self) -> None:
         """Verify records held as attributes are read like those held as mappings."""
         as_object = types.SimpleNamespace(id="o1", level="stop", message="obj")
         result = _ResultWithChecks(checks=[_check("stop", "m1", "map"), as_object])
 
-        outcome = judge(result, gate=True)
+        outcome = judge(result, gate=True, stop_on_unevaluated=False)
 
         assert outcome.failed
         assert outcome.errors[1:] == ("stop: m1: map", "stop: o1: obj")
@@ -1316,7 +1416,7 @@ class TestJudge:
             ]
         )
 
-        outcome = judge(result, gate=True)
+        outcome = judge(result, gate=True, stop_on_unevaluated=False)
 
         assert outcome.failed
         assert outcome.errors[1:] == ("stop: c1: drift",)
@@ -1325,16 +1425,23 @@ class TestJudge:
     def test_a_record_without_an_id_or_message_is_still_described(self) -> None:
         """Verify a record that has neither id nor message is shown whole."""
         outcome = judge(
-            _ResultWithChecks(checks=[{"level": "report", "extra": 1}]), gate=False
+            _ResultWithChecks(checks=[{"level": "report", "extra": 1}]),
+            gate=False,
+            stop_on_unevaluated=False,
         )
 
         assert outcome.warnings == ("report: {'level': 'report', 'extra': 1}",)
 
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
     def test_a_gate_without_a_verdict_warns_that_it_has_no_effect(
-        self, om: FakeOceanMetrics
+        self, om: FakeOceanMetrics, stop_on_unevaluated: bool
     ) -> None:
-        """Verify a gating step under a release without check records says so."""
-        outcome = judge(om.make_result(), gate=True)
+        """Verify a gating step under a release without check records says so, and
+        does not fail, with or without `stop_on_unevaluated`.
+        """
+        outcome = judge(
+            om.make_result(), gate=True, stop_on_unevaluated=stop_on_unevaluated
+        )
 
         assert not outcome.failed
         assert len(outcome.warnings) == 1
@@ -1342,13 +1449,16 @@ class TestJudge:
 
     def test_no_gate_without_a_verdict_says_nothing(self, om: FakeOceanMetrics) -> None:
         """Verify a step that does not gate gets no `no effect` warning."""
-        assert judge(om.make_result(), gate=False).warnings == ()
+        assert (
+            judge(om.make_result(), gate=False, stop_on_unevaluated=False).warnings
+            == ()
+        )
 
     def test_drawing_warnings_come_before_findings(self) -> None:
         """Verify drawing warnings and findings are both kept, drawing first."""
         result = _ResultWithChecks(exit_code=3, checks=[_check("report", "r", "m")])
 
-        outcome = judge(result, gate=True)
+        outcome = judge(result, gate=True, stop_on_unevaluated=False)
 
         assert outcome.warnings[0].startswith("ocean-metrics exit code 3")
         assert outcome.warnings[-1] == "report: r: m"
@@ -1498,6 +1608,19 @@ class TestRunnerOutcome:
             "report: r: look",
             "could not evaluate: u: odd",
         ]
+
+    async def test_an_unevaluated_record_fails_a_step_with_the_field(
+        self, tmp_path: Path, install_om: Callable[..., FakeOceanMetrics]
+    ) -> None:
+        """Verify the field makes a gating step fail on an unevaluated record."""
+        om = install_om(checks=True)
+        om.result = om.make_result(checks=[_check("unevaluated")])
+        runner = _make_runner(_make_bp(tmp_path, gate=True, stop_on_unevaluated=True))
+
+        await runner.run()
+
+        assert runner.result.state.status == ExecutionStatus.FAILED
+        assert "1 unevaluated record(s)" in _errors(runner)
 
     @pytest.mark.parametrize("gate", [True, False])
     async def test_a_gate_without_a_verdict_has_no_effect(
@@ -2671,18 +2794,27 @@ _ROMS_TEMPLATE = "ucla_roms/blueprint.4.0.0.yaml"
 """The ucla_roms blueprint the segments' records name, in the templates directory."""
 
 
-def _roms_blueprint(bp_templates_dir: Path, path: Path, grid: str) -> Path:
-    """Write a ucla_roms blueprint, as a segment ran it, with its grid at `grid`."""
-    data = yaml.safe_load((bp_templates_dir / _ROMS_TEMPLATE).read_text())
+def _roms_blueprint(
+    bp_templates_dir: Path, path: Path, grid: str, template: str = _ROMS_TEMPLATE
+) -> Path:
+    """Write a ROMS blueprint from `template`, as a segment ran it, with its grid
+    at `grid`.
+    """
+    data = yaml.safe_load((bp_templates_dir / template).read_text())
     data["grid"]["data"][0]["location"] = grid
     _touch(path, yaml.safe_dump(data, sort_keys=False))
     return path
 
 
 def _record_for(
-    step: LiveStep, blueprint_file: str, application: str = "ucla_roms"
+    step: LiveStep,
+    blueprint_file: str,
+    application: str = "ucla_roms",
+    products: Sequence[Product] = (),
 ) -> None:
-    """Write the record of a completed step that ran `blueprint_file`."""
+    """Write the record of a completed step that ran `blueprint_file`, listing
+    `products`.
+    """
     write_step_record(
         step.fsm.root_dir,
         StepRecord(
@@ -2694,6 +2826,7 @@ def _record_for(
             blueprint_file=blueprint_file,
             outcome="completed",
             finished_at=datetime(2026, 10, 15, 12, tzinfo=UTC),
+            products=list(products),
         ),
     )
 
@@ -2707,33 +2840,49 @@ def _segment(
     record: str | None = "work/blueprint.yaml",
     deferred: bool = False,
     depends_on: Sequence[str] = (),
+    application: str = "ucla_roms",
+    template: str = _ROMS_TEMPLATE,
+    outputs: Sequence[str] = (),
 ) -> LiveStep:
     """Build a ROMS step that ran, with a record naming a blueprint on `grid`.
 
     A `record` of `None` writes no record, and `""` a record with no blueprint file.
+    `outputs` are file names written to the step's output directory, and listed in
+    the record as the runner lists them.
     """
     step = LiveStep(
         name=name,
-        application="ucla_roms",
+        application=application,
         blueprint=({"from_step": "forge"} if deferred else "unused.yaml"),  # type: ignore[arg-type]
         working_dir=root / name,
         depends_on=list(depends_on),
     )
-    _roms_blueprint(bp_templates_dir, step.fsm.root_dir / "work/blueprint.yaml", grid)
+    _roms_blueprint(
+        bp_templates_dir, step.fsm.root_dir / "work/blueprint.yaml", grid, template
+    )
+    for output in outputs:
+        _touch(step.fsm.output_dir / output)
     if record is not None:
-        _record_for(step, record)
+        _record_for(
+            step,
+            record,
+            application,
+            output_products(step.fsm.output_dir, step.fsm.root_dir, use_pio=False),
+        )
     return step
 
 
 def _check_step(tmp_path: Path, steps: Sequence[str], **blueprint: Any) -> LiveStep:
-    """Build a `mid-run-check` step that reads `steps` through `outputs-from`."""
+    """Build a step that reads `steps` through `outputs-from`: a `mid-run-check`
+    unless the blueprint gives a `suite_file`.
+    """
     root = tmp_path / "check"
     path = tmp_path / "check_bp.yaml"
     data = {
         "name": "check",
         "description": "A check.",
         "working_dir": str(root),
-        "suite": "mid-run-check",
+        **({} if "suite_file" in blueprint else {"suite": "mid-run-check"}),
         **blueprint,
     }
     serialize(path, OceanMetricsBlueprint.model_validate(data))
@@ -3351,3 +3500,214 @@ steps:
 
         assert hook(bp, OutputsFromDirective.FILLS) == []
         assert hook(bp, frozenset()) == [NO_RESTARTS_MESSAGE]
+
+
+# ----------------------------------------------------------------------------
+# 14. A gated check of a GPU producer's daily means stops the chain
+# ----------------------------------------------------------------------------
+
+GPU_STREAMS = {"avg": "avg", "cdr": "cdr"}
+"""The daily-average streams a `ucla_roms_gpu` step writes, by refresh: source."""
+GPU_OUTPUTS = [
+    f"output_{stream}.201201{day:02d}000000.nc"
+    for stream in GPU_STREAMS
+    for day in (1, 2)
+]
+"""The joined daily-average files of those streams, as the model names them."""
+GPU_SUITE = """\
+name: gpu-daily-means
+refresh:
+  sources:
+    - name: avg
+    - name: cdr
+pages:
+  - title: Project check
+    check:
+      call: "{module}:daily_means"
+"""
+"""A suite file whose sources are named as the keys of `GPU_STREAMS`."""
+GPU_CHECK_MODULE = """\
+def daily_means():
+    return [{{"id": "gpu.daily_means", "level": "{level}", "message": "the means"}}]
+"""
+"""A project check module: its page function returns one record of `level`."""
+
+
+def _proxy(
+    tmp_path: Path, step: LiveStep, command: list[str], deps: list[LocalHandle]
+) -> subprocess.Popen[bytes]:
+    """Start the local launcher's proxy script for a step, and record it as the
+    launcher does: it waits on `deps` and aborts if one did not finish `Done`.
+    """
+    script = tmp_path / f"{step.name}.sh"
+    script.write_text(
+        ProxiedRunRequestFormatter(step, deps).format(StepRunRequest(command=command))
+    )
+    proc = subprocess.Popen(["sh", str(script)], stdout=subprocess.DEVNULL)
+    sentinel = StateRepository.sentinel_path(step.name)
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_text(
+        f"pid: '{proc.pid}'\nname: {step.name}\nstatus: {Status.Submitted.value}\n"
+    )
+    return proc
+
+
+class TestGateOnGpuOutput:
+    """A gated check of a `ucla_roms_gpu` step's daily means, and the step that
+    depends on the check.
+    """
+
+    @pytest.fixture
+    def chain(
+        self,
+        tmp_path: Path,
+        bp_templates_dir: Path,
+        install_om: Callable[..., FakeOceanMetrics],
+    ) -> Callable[[str, bool], LiveWorkplan]:
+        """Build a GPU month, a gated check of its `avg` and `cdr` means whose
+        `check:` page returns a record of the given level, and the next month.
+        """
+
+        def build(level: str, stop_on_unevaluated: bool) -> LiveWorkplan:
+            month = _segment(
+                tmp_path,
+                bp_templates_dir,
+                "month-01",
+                str(tmp_path / "grid.nc"),
+                application="ucla_roms_gpu",
+                template="ucla_roms_gpu/blueprint.2.0.0.yaml",
+                outputs=GPU_OUTPUTS,
+            )
+            module = f"gpu_checks_{tmp_path.name}".replace("-", "_")
+            code = GPU_CHECK_MODULE.format(level=level)
+            folder = _touch(tmp_path / "checks" / f"{module}.py", code).parent
+            suite = _touch(tmp_path / "suite.yaml", GPU_SUITE.format(module=module))
+            check = _check_step(
+                tmp_path,
+                [month.name],
+                suite_file=_loc(suite),
+                streams=GPU_STREAMS,
+                check_paths={"project": _loc(folder)},
+                gate=True,
+                stop_on_unevaluated=stop_on_unevaluated,
+            )
+            following = LiveStep(
+                name="month-02",
+                application="ucla_roms_gpu",
+                blueprint="unused.yaml",  # type: ignore[arg-type]
+                working_dir=tmp_path / "month-02",
+                depends_on=[month.name, check.name],
+            )
+
+            def run_suite(path: Path) -> _ResultWithChecks:
+                """Run the suite's `check:` page as ocean-metrics does."""
+                raw = yaml.safe_load(Path(path).read_text())
+                sources = raw["refresh"]["sources"]
+                assert [s["name"] for s in sources] == list(GPU_STREAMS)
+                assert all(len(s["files"]) == 2 for s in sources)
+                name, function = raw["pages"][0]["check"]["call"].split(":")
+                try:
+                    records = getattr(importlib.import_module(name), function)()
+                finally:
+                    sys.modules.pop(name, None)
+                return _ResultWithChecks(checks=records)
+
+            install_om(checks=True)
+            sys.modules["ocean_metrics.suites.run"].run_suite = run_suite  # type: ignore[attr-defined]
+            return _plan(month, check, following)
+
+        return build
+
+    @staticmethod
+    async def _drive(
+        plan: LiveWorkplan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[OceanMetricsRunner, bool]:
+        """Run the check, then the launcher's proxy for it and for the next month.
+
+        Returns the check's runner, and whether the next month's command ran.
+        """
+        monkeypatch.setenv(ENV_CSTAR_DATA_HOME, str(tmp_path / "home"))
+        monkeypatch.setenv(ENV_CSTAR_RUNID, "gpu-gate")
+        check, following = plan["check"], plan["month-02"]
+        bp = _filled(check, plan)
+        assert list(bp.outputs) == ["month-01"]
+        assert bp.grid == PathLocation(location=tmp_path / "grid.nc")
+
+        runner = _make_runner(bp, step="check")
+        try:
+            await runner.execute()
+        finally:
+            runner._restore_signal_handlers()
+
+        # the check's process exits non-zero for any outcome but completed
+        exit_code = 0 if runner.outcome == ExecutionStatus.COMPLETED else 1
+        marker = tmp_path / "month-02-ran.txt"
+        check_proc = _proxy(tmp_path, check, ["sh", "-c", f"exit {exit_code}"], [])
+        check_proc.wait(timeout=30)
+        handle = LocalHandle(
+            pid=str(check_proc.pid),
+            name=check.name,
+            run_id="gpu-gate",
+            start_at=datetime.now(tz=UTC),
+            status=Status.Running,
+        )
+        _proxy(tmp_path, following, ["touch", str(marker)], [handle]).wait(timeout=30)
+        return runner, marker.exists()
+
+    async def test_a_stop_in_the_gpu_means_fails_the_step_and_holds_the_next(
+        self,
+        chain: Callable[[str, bool], LiveWorkplan],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify `outputs-from` accepts the GPU step, the suite reads its two
+        streams' files, the stop record fails the step with the gate's message,
+        and the step that depends on it is aborted by the launcher's dependency
+        rule, so its command never runs.
+        """
+        runner, next_ran = await self._drive(
+            chain("stop", False), tmp_path, monkeypatch
+        )
+
+        assert runner.outcome == ExecutionStatus.FAILED
+        assert "1 stop-level problem(s), and the step gates the run" in _errors(runner)
+        assert "gpu.daily_means" in _errors(runner)
+        assert not next_ran
+        for name in ("check", "month-02"):
+            sentinel = StateRepository.sentinel_path(name)
+            assert f"status: {Status.Failed.value}" in sentinel.read_text()
+
+    async def test_an_unevaluated_check_passes_the_gate_without_the_field(
+        self,
+        chain: Callable[[str, bool], LiveWorkplan],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify, by default, an unevaluated record completes the check and the
+        next month runs.
+        """
+        runner, next_ran = await self._drive(
+            chain("unevaluated", False), tmp_path, monkeypatch
+        )
+
+        assert runner.outcome == ExecutionStatus.COMPLETED
+        assert next_ran
+
+    async def test_an_unevaluated_check_fails_the_gate_with_the_field(
+        self,
+        chain: Callable[[str, bool], LiveWorkplan],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify `stop_on_unevaluated` fails the check on an unevaluated record,
+        and the next month is aborted.
+        """
+        runner, next_ran = await self._drive(
+            chain("unevaluated", True), tmp_path, monkeypatch
+        )
+
+        assert runner.outcome == ExecutionStatus.FAILED
+        assert "0 stop-level problem(s) and 1 unevaluated record(s)" in _errors(runner)
+        assert not next_ran
+        sentinel = StateRepository.sentinel_path("month-02")
+        assert f"status: {Status.Failed.value}" in sentinel.read_text()
