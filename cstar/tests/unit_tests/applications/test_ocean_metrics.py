@@ -549,10 +549,11 @@ class TestBlueprintValidation:
             OceanMetricsBlueprint.model_validate(self._data(tmp_path, **changes))
 
     def test_stop_on_unevaluated_is_off_by_default(self, tmp_path: Path) -> None:
-        """Verify the field defaults to off."""
+        """Verify the field defaults to off, also on a step that gates."""
         bp = OceanMetricsBlueprint.model_validate(
             self._data(
                 tmp_path,
+                gate=True,
                 suite="input-check",
                 inputs=_loc(tmp_path),
                 grid=_loc(tmp_path / "g.nc"),
@@ -1392,6 +1393,7 @@ class TestJudge:
         outcome = judge(result, gate=False, stop_on_unevaluated=True)
 
         assert not outcome.failed
+        assert outcome.warnings == ("could not evaluate: u1: no file",)
 
     def test_records_may_be_mappings_or_objects(self) -> None:
         """Verify records held as attributes are read like those held as mappings."""
