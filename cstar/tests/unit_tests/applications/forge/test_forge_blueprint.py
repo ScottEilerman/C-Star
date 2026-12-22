@@ -4404,6 +4404,132 @@ def test_esper_salinity_conditioning_off_leaves_no_trace_in_saved_files_or_hashe
     assert reloaded.content_hash() == cfg.content_hash()
 
 
+_ESPER_REGIONS = [
+    {
+        "name": "Hudson Bay",
+        "polygon": [[-95.0, 51.0], [-76.0, 51.0], [-76.0, 64.0], [-95.0, 64.0]],
+        "longitude": -50.0,
+    }
+]
+
+
+def _esper_forcing_inputs(initial=None, boundary=None):
+    """ESPER in the initial conditions and at the boundary, each with its regions."""
+    import copy
+
+    from cstar.catalog.domain_catalog import default_catalog as cat
+
+    fdata = copy.deepcopy(cat.forcing_data("glorys-era5-unified"))
+    sections = (fdata["initial_conditions"], fdata["forcing"]["boundary"])
+    for section, regions in zip(sections, (initial, boundary), strict=True):
+        source = {"name": "ESPER"}
+        if regions is not None:
+            source["esper_regions"] = copy.deepcopy(regions)
+        section["bgc_sources"] = [
+            _CHL_FE_ITEM,
+            {"source": source, "use_vars": _ESPER_USE_VARS},
+        ]
+    return fdata
+
+
+def test_esper_regions_survive_the_resolver_and_a_saved_blueprint():
+    """The resolver rebuilds a source key by key, so a field it forgets is dropped."""
+    import yaml
+
+    cfg = _build(forcing_inputs=_esper_forcing_inputs(_ESPER_REGIONS, _ESPER_REGIONS))
+    data = yaml.safe_load(cfg.to_yaml_str())
+    for section in ("initial_conditions", "boundary"):
+        source = data["forcing"][section]["bgc_sources"][-1]["source"]
+        assert source["esper_regions"] == _ESPER_REGIONS
+    again = ForgeBlueprint.from_yaml_data(data)
+    assert again.forcing == cfg.forcing
+    assert again.content_hash() == cfg.content_hash()
+    without = _build(forcing_inputs=_esper_forcing_inputs())
+    assert without.content_hash() != cfg.content_hash()
+
+
+@pytest.mark.parametrize("unset", [None, []])
+def test_unset_esper_regions_leave_no_trace_in_saved_files_or_hashes(unset):
+    plain = _build(forcing_inputs=_esper_forcing_inputs())
+    cfg = _build(forcing_inputs=_esper_forcing_inputs(unset, unset))
+    assert "esper_regions" not in cfg.to_yaml_str()
+    assert cfg.content_hash() == plain.content_hash()
+
+
+@pytest.mark.parametrize(
+    ("initial", "boundary"),
+    [
+        (_ESPER_REGIONS, None),
+        (None, _ESPER_REGIONS),
+        (_ESPER_REGIONS, [{**_ESPER_REGIONS[0], "longitude": -51.0}]),
+    ],
+)
+def test_initial_and_boundary_esper_regions_must_agree(initial, boundary):
+    with pytest.raises(
+        ValueError,
+        match=r"initial_conditions\.bgc_sources\[1\] and boundary\.bgc_sources\[1\]"
+        r".*different esper_regions",
+    ):
+        _build(forcing_inputs=_esper_forcing_inputs(initial, boundary))
+
+
+def test_esper_regions_need_no_partner_in_a_section_without_esper():
+    fdata = _esper_forcing_inputs(_ESPER_REGIONS, None)
+    fdata["forcing"]["boundary"]["bgc_sources"] = [
+        {"source": {"name": "UNIFIED", "climatology": True}}
+    ]
+    cfg = _build(forcing_inputs=fdata)
+    source = cfg.forcing.initial_conditions.bgc_sources[-1].source
+    assert source.esper_regions[0].longitude == -50.0
+
+
+def test_source_spec_esper_regions_only_for_esper():
+    from cstar.applications.forge.blueprint import SourceSpec
+
+    region = _ESPER_REGIONS[0]
+    assert SourceSpec(name="ESPER", esper_regions=[region]).esper_regions
+    with pytest.raises(ValueError, match="esper_regions are only valid when name"):
+        SourceSpec(name="UNIFIED", esper_regions=[region])
+    for change, message in (
+        ({"polygon": region["polygon"][:2]}, "at least 3 items"),
+        ({"polygon": [[0, 1, 2]] * 3}, "polygon"),
+        ({"longitude": None}, "longitude"),
+        ({"lon": 3}, "Extra inputs"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            SourceSpec(name="ESPER", esper_regions=[{**region, **change}])
+
+
+def test_esper_regions_reach_the_roms_tools_source():
+    from cstar.applications.forge.engine import sources_to_forcing_override
+
+    cfg = _build(forcing_inputs=_esper_forcing_inputs(_ESPER_REGIONS, _ESPER_REGIONS))
+    override = sources_to_forcing_override(cfg)
+    for section in (override["initial_conditions"], override["forcing"]["boundary"]):
+        source = section["bgc_sources"][-1]["source"]
+        assert "esper_regions" not in source
+        assert source["regions"] == _ESPER_REGIONS
+
+    without = sources_to_forcing_override(
+        _build(forcing_inputs=_esper_forcing_inputs())
+    )
+    source = without["initial_conditions"]["bgc_sources"][-1]["source"]
+    assert "regions" not in source
+
+
+def test_roms_tools_accepts_the_esper_regions_forge_sends():
+    """The three keys of a region are roms-tools' own, and it refuses any other."""
+    from roms_tools.setup import esper
+
+    from cstar.applications.forge.blueprint import SourceSpec
+
+    if not hasattr(esper, "check_esper_regions"):
+        pytest.skip("this roms-tools has no ESPER regions")
+    spec = SourceSpec(name="ESPER", esper_regions=_ESPER_REGIONS)
+    sent = [region.model_dump(mode="json") for region in spec.esper_regions]
+    assert esper.check_esper_regions(sent) == _ESPER_REGIONS
+
+
 def test_esper_conditioning_on_requires_the_woa_salinity_dataset():
     """A hand-edited blueprint that flips the switch without `WOA_SALINITY` in
     `datasets` is rejected at load time, naming the one thing to add.

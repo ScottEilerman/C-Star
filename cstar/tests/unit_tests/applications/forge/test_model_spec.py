@@ -88,6 +88,7 @@ class TestSourceSpec:
             "constants",
             "esper_method",
             "esper_equation",
+            "esper_regions",
         )
         dumped = SourceSpec(name="ERA5").model_dump(mode="json")
         assert not set(source_specific) & set(dumped)

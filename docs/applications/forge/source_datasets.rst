@@ -116,7 +116,10 @@ ESPER *(experimental)*
    This needs the CWorthy PyESPER fork at tag ``v1.1.1+cworthy.1`` or later
    (``git clone --branch v1.1.1+cworthy.1 https://github.com/CWorthy-ocean/PyESPER``
    then ``pip install -e .``; the fork is not on PyPI or conda); the bundled
-   ``glorys-era5-esper`` forcing spec has it on. ESPER oxygen is floored at
+   ``glorys-era5-esper`` forcing spec has it on. ESPER also picks its
+   coefficients by position alone, and can pick the wrong ocean's in a marginal
+   sea; ``esper_regions`` evaluates it as if at another longitude inside named
+   polygons (see below). ESPER oxygen is floored at
    5.0 mmol/m³ (MARBL's default ``parm_o2_min``) by roms-tools regardless of
    this switch. ESPER tracers are also groomed by default: ROMS-Tools detects
    implausible values and refills them from the surrounding water. Turn this
@@ -125,6 +128,25 @@ ESPER *(experimental)*
    by hand with ``groom_settings`` in the forge blueprint (see the `ROMS-Tools
    datasets overview
    <https://roms-tools.readthedocs.io/en/latest/datasets_overview.html>`__).
+
+   ``esper_regions`` is set in the forge blueprint, and the wizard keeps it.
+   This example shows the syntax; whether a longitude suits a sea is for you to
+   test against observations:
+
+   .. code-block:: yaml
+
+      source:
+        name: ESPER
+        esper_regions:
+          - name: Hudson Bay
+            polygon: [[-95, 51], [-76, 51], [-76, 64], [-95, 64]]
+            longitude: -50
+
+   The corners are ``[longitude, latitude]``, in order, and each edge runs the
+   shorter way round. Give every ESPER source of
+   ``initial_conditions`` and ``boundary`` the same regions; Forge refuses a
+   blueprint where they differ. The ROMS-Tools datasets overview says what the
+   longitude does and does not apply to.
 
 Provided by you
 ---------------

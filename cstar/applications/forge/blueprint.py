@@ -1015,6 +1015,22 @@ class Domain(_Section):
 GlorysRestoringTimeResolution = Literal["monthly", "daily"]
 
 
+class EsperRegion(_Section):
+    """A named polygon in which an ``ESPER`` source is evaluated at another longitude.
+
+    roms-tools checks the rest (names, ranges, the grid's water cells) before it
+    generates any forcing: see ``roms_tools.setup.esper.check_esper_regions``.
+    """
+
+    name: str
+    """What to call it in error messages and in the attributes of the files."""
+    polygon: list[tuple[float, float]] = Field(min_length=3)
+    """The corners as ``[longitude, latitude]``, in order around the polygon. Each edge
+    runs the shorter way round, so one may cross the dateline."""
+    longitude: float
+    """The longitude (degrees east) PyESPER is evaluated at inside the polygon."""
+
+
 class SourceSpec(_Section):
     """A forcing source item as the user authors it.
 
@@ -1087,6 +1103,16 @@ class SourceSpec(_Section):
     the content hash** (``exclude_if``), so blueprints written before the field
     existed keep their hash, and blueprints saved with it off still load on builds
     that do not know it -- the same arrangement as an unset ``carbonate_sensitivity``."""
+    esper_regions: list[EsperRegion] | None = Field(
+        default=None, exclude_if=lambda v: not v
+    )
+    """Polygons in which PyESPER is evaluated as if the points lay at another longitude,
+    for marginal seas where it picks the coefficients of the wrong ocean by position.
+    Only valid when ``name == "ESPER"``. Every ESPER source of the initial conditions and
+    the boundary must have the same ones, or the two would disagree where a polygon
+    reaches an open boundary. Needs a roms-tools whose ESPER source takes ``regions``.
+
+    Left out of saved blueprints while unset, like ``esper_salinity_conditioning``."""
 
     @property
     def dataset_names(self) -> tuple[str, ...]:
@@ -1141,10 +1167,11 @@ class SourceSpec(_Section):
             self.esper_method is not None
             or self.esper_equation is not None
             or self.esper_salinity_conditioning
+            or self.esper_regions
         ) and not is_esper:
             raise ValueError(
-                "esper_method/esper_equation/esper_salinity_conditioning are only "
-                "valid when name is 'ESPER'"
+                "esper_method/esper_equation/esper_salinity_conditioning/esper_regions "
+                "are only valid when name is 'ESPER'"
             )
         # No path requirement for ESPER: without one, roms-tools imports PyESPER
         # from the environment and PyESPER resolves its own data directories
@@ -1745,6 +1772,22 @@ class Forcing(_Section):
                 raise ValueError(
                     f"{label}.source.time_resolution applies only to a surface "
                     "restoring source; remove it"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _esper_sources_share_their_regions(self) -> Forcing:
+        esper = [
+            (label, src.esper_regions or [])
+            for label, src in self.labelled_sources()
+            if src.name.upper() == "ESPER"
+        ]
+        for label, regions in esper[1:]:
+            if regions != esper[0][1]:
+                raise ValueError(
+                    f"{esper[0][0]} and {label} are ESPER sources with different "
+                    "esper_regions, so the initial and boundary data could disagree "
+                    "at an open boundary; give both the same esper_regions"
                 )
         return self
 

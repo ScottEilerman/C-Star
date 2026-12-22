@@ -819,6 +819,13 @@ def test_stale_constants_not_emitted_after_switch_to_static_source(editor, cat):
     BgcSourceItem(**item)
 
 
+_ESPER_REGION = {
+    "name": "Hudson Bay",
+    "polygon": [[-95.0, 51.0], [-76.0, 51.0], [-76.0, 64.0]],
+    "longitude": -50.0,
+}
+
+
 @pytest.mark.parametrize("cat", ["ic_bgc", "boundary_bgc"])
 def test_stale_esper_fields_not_emitted_after_switch_to_static_source(editor, cat):
     w = editor._make_row(
@@ -829,10 +836,12 @@ def test_stale_esper_fields_not_emitted_after_switch_to_static_source(editor, ca
                 "esper_method": "lir",
                 "esper_equation": 16,
                 "esper_salinity_conditioning": True,
+                "esper_regions": [_ESPER_REGION],
             }
         },
     )
     item = editor._gather_item(cat, w)
+    assert item["source"]["esper_regions"] == [_ESPER_REGION]
     assert item["source"]["esper_method"] == "lir"
     assert item["source"]["esper_equation"] == 16
     assert item["source"]["esper_salinity_conditioning"] is True
@@ -843,6 +852,7 @@ def test_stale_esper_fields_not_emitted_after_switch_to_static_source(editor, ca
     assert "esper_method" not in item["source"]
     assert "esper_equation" not in item["source"]
     assert "esper_salinity_conditioning" not in item["source"]
+    assert "esper_regions" not in item["source"]
     BgcSourceItem(**item)
 
 
@@ -1241,6 +1251,7 @@ def test_sources_to_inputs_round_trips_ic_bgc_sources_losslessly():
                             "name": "ESPER",
                             "esper_method": "lir",
                             "esper_equation": 16,
+                            "esper_regions": [_ESPER_REGION],
                         },
                         "use_vars": ["NO3"],
                         "serialize_dask": True,
@@ -1267,6 +1278,8 @@ def test_sources_to_inputs_round_trips_ic_bgc_sources_losslessly():
     ed = _ForcingEditor(W, seed, on_change=lambda: None)
     gathered = ed.gather()
     assert gathered["initial_conditions"] == seed["initial_conditions"]
+    esper = gathered["initial_conditions"]["bgc_sources"][1]["source"]
+    assert esper["esper_regions"] == [_ESPER_REGION]
 
 
 def test_river_bgc_widgets_visible_only_when_include_bgc_checked(editor):

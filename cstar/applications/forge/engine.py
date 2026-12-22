@@ -360,6 +360,8 @@ def sources_to_forcing_override(cfg: ForgeBlueprint) -> dict[str, Any]:
         # into roms-tools' mapping with the staged WOA23 file's path.
         if spec.esper_salinity_conditioning:
             d["salinity_conditioning"] = True
+        if spec.esper_regions:
+            d["regions"] = [r.model_dump(mode="json") for r in spec.esper_regions]
         return d
 
     def _item(item) -> dict[str, Any]:
