@@ -44,10 +44,12 @@ EMITTED_RUN_SECTIONS: Final[tuple[str, ...]] = (
     "random_output",
     "cdr_frc",
     "cdr_lite",
+    "upscale_output",
 )
 """The Forge sections that decide what a run writes and which files it needs:
 those the GPU model's start-up checks read, and those behind the size of its
-output records, its boundary extraction and its carbonate sensitivities."""
+output records, its boundary extraction and export, and its carbonate
+sensitivities."""
 
 _MONTHLY_SOURCES: Final = frozenset({"ERA5", "GLORYS"})
 """Sources whose records are daily or closer, which roms-tools writes as one file

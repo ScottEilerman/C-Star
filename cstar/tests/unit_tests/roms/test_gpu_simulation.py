@@ -30,6 +30,7 @@ from cstar.base.utils import deep_merge
 from cstar.io.build_cache import BuildReuse
 from cstar.orchestration.models import Step
 from cstar.orchestration.patterns import chunk_steps, month_windows
+from cstar.roms import precheck
 from cstar.roms.discretization import ROMSDiscretization
 from cstar.roms.file_system import BUILD_RECORD_NAME
 from cstar.roms.gpu_external_codebase import ROMSGpuExternalCodeBase
@@ -997,17 +998,21 @@ class TestRuntimeSettings:
     def test_an_output_record_too_large_for_the_gpu_is_refused(
         self, make_simulation: SimulationFactory
     ) -> None:
-        """A history record of 315 variables, over the GPU's 256, is refused until
-        the passive tracers are left out of it (Rule L).
+        """A CDR_LITE record of 300 variables, over the GPU's 256, is refused until
+        one of its parts is left out (Rule L).
         """
+        parts = dict.fromkeys(
+            ("wrt_tracers", "wrt_thickness_weighted", "wrt_vertical_integrals"), True
+        )
         oversized: dict[str, dict[str, Any]] = {
-            "param_settings": {"nt_passive": 300},
-            "basic_output_settings": {
-                "wrt_file_his": True,
-                "output_period_his": 3600.0,
-                "nrpf_his": 24,
-                "output_period_rst": 86400.0,
+            "param_settings": {"nt_cdr_dor": 100},
+            "cdr_lite_output_settings": {
+                "do_cdr_lite_output": True,
+                "output_period_cdr_lite": 86400.0,
+                "nrpf_cdr_lite": 1,
+                **parts,
             },
+            "basic_output_settings": {"output_period_rst": 86400.0},
         }
         namelist_text = V0_17_0_NAMELIST.read_text()
         sim = make_simulation(
@@ -1017,7 +1022,7 @@ class TestRuntimeSettings:
         )
 
         with pytest.raises(
-            NamelistConsistencyError, match="_his: 315 variables"
+            NamelistConsistencyError, match="_cdrtrc: 300 variables"
         ) as raised:
             _ = sim.roms_runtime_settings
 
@@ -1028,7 +1033,10 @@ class TestRuntimeSettings:
             namelist_text=namelist_text,
             namelist_overrides={
                 **oversized,
-                "ts_output_settings": {"wrt_passive": False},
+                "cdr_lite_output_settings": {
+                    **oversized["cdr_lite_output_settings"],
+                    "wrt_tracers": False,
+                },
             },
         )
 
@@ -1040,7 +1048,10 @@ class TestRuntimeSettings:
         make_simulation: SimulationFactory,
         writers_per_node: int,
         refused: bool,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # a restart this large has more tracers than the model runs (Rule M)
+        monkeypatch.setattr(precheck, "GPU_MAX_PASSIVE_TRACERS", 300)
         sim = make_simulation(
             release=GPU_NEW_RELEASE,
             namelist_text=V0_17_0_NAMELIST.read_text(),
@@ -1060,7 +1071,25 @@ class TestRuntimeSettings:
         else:
             _ = sim.roms_runtime_settings
 
-    def test_the_record_limit_is_not_applied_to_v0_1_3(
+    @pytest.mark.parametrize(("pairs", "refused"), [(64, False), (65, True)])
+    def test_more_tracers_than_the_gpu_advances_are_refused(
+        self, make_simulation: SimulationFactory, pairs: int, refused: bool
+    ) -> None:
+        """64 OAE pairs are 128 tracers, the GPU's limit (Rule M)."""
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=V0_17_0_NAMELIST.read_text(),
+            namelist_overrides={"param_settings": {"nt_cdr_oae": pairs}},
+        )
+
+        if refused:
+            with pytest.raises(NamelistConsistencyError, match="has 130: ") as raised:
+                _ = sim.roms_runtime_settings
+            assert raised.value.rule == "gpu_tracer_count"
+        else:
+            _ = sim.roms_runtime_settings
+
+    def test_the_tracer_and_record_limits_are_not_applied_to_v0_1_3(
         self, make_simulation: SimulationFactory
     ) -> None:
         sim = make_simulation(

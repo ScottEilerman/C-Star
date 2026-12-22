@@ -1,5 +1,5 @@
-"""Tests for Rules F, G, and L, `cstar.roms.precheck.check_gpu_features`,
-`check_gpu_array_sizes`, and `check_gpu_record_sizes`.
+"""Tests for Rules F, G, L, and M, `cstar.roms.precheck.check_gpu_features`,
+`check_gpu_array_sizes`, `check_gpu_tracer_count`, and `check_gpu_record_sizes`.
 
 Rule F mirrors the GPU model's start-up checks of the namelist, one guard per era:
 v0.1.3-beta's ``src/host/feature_guard.F90`` (sixteen switches stop the run, five
@@ -35,6 +35,8 @@ from cstar.roms.precheck import (
     check_gpu_array_sizes,
     check_gpu_features,
     check_gpu_record_sizes,
+    check_gpu_tracer_count,
+    gpu_passive_tracers,
     gpu_records,
 )
 
@@ -455,6 +457,12 @@ VALUE_STOPS_V0_2_0 = [
      {"param_settings": {"nt_bgc": 0},
       "marbl_biogeochemistry_settings": {"use_marbl": True}},
      "param_settings", ("nt_bgc",), "&param_settings nt_bgc does not match"),
+    ("boundary_export_without_tracers",
+     {"upscale_settings": {"do_upscale": True},
+      "marbl_biogeochemistry_settings": {"use_marbl": False},
+      "param_settings": {"nt_cdr_oae": 0, "nt_cdr_dor": 0}},
+     "upscale_settings", ("do_upscale",),
+     "&upscale_settings do_upscale = .true. needs MARBL tracers"),
     ("marbl_diagnostic_outside_the_set", _dia(["PH", "photoC_TOT"]),
      "marbl_biogeochemistry_settings", ("marbl_diagnostics_to_write",),
      "&marbl_biogeochemistry_settings marbl_diagnostics_to_write names"),
@@ -744,7 +752,7 @@ def test_the_guard_is_selected_by_the_release_the_schema_reads():
     assert _GPU_VALUE_STOPS_V0_3_1[: len(_GPU_VALUE_STOPS_V0_2_0)] == (
         _GPU_VALUE_STOPS_V0_2_0
     )
-    assert len(_GPU_VALUE_STOPS_V0_3_1) == len(_GPU_VALUE_STOPS_V0_2_0) + 3
+    assert len(_GPU_VALUE_STOPS_V0_3_1) == len(_GPU_VALUE_STOPS_V0_2_0) + 2
 
 
 @pytest.mark.parametrize("key", SPLINE_BLOCKS)
@@ -802,6 +810,7 @@ def _mpdata_settings(
             "nt_cdr_oae": oae,
             "nt_cdr_dor": dor,
         },
+        "marbl_biogeochemistry_settings": {"use_marbl": bgc > 0},
     }
 
 
@@ -827,32 +836,148 @@ def test_mpdata_runs_on_128_passive_tracers(counts):
     ],
 )
 def test_mpdata_stops_on_more_than_128_passive_tracers(counts):
+    """The guard gives the one message there is for the limit, count included."""
     error = _stops_v0_3_1(_mpdata_settings(**counts))
-    assert "passive_horizontal = 'mpdata': MPDATA runs at most 128 passive" in str(
-        error
-    )
-    assert (error.section, error.keys) == (
-        "tracer_advection_settings",
-        ("passive_horizontal",),
-    )
+    assert "This run has 129: " in str(error)
+    assert error.rule == "gpu_tracer_count"
 
 
 @pytest.mark.parametrize("scheme", ["u3", "hsimt"])
-def test_other_horizontal_schemes_have_no_tracer_limit(scheme):
-    _no_warnings(_mpdata_settings(scheme, passive=300), V0_3_1)
-
-
-def test_the_mpdata_limit_needs_every_count():
-    """A partial mapping without a count does not fire (the composed namelist is
-    checked again before launch).
-    """
-    settings = _mpdata_settings(passive=300)
-    del settings["param_settings"]["nt_cdr_dor"]
+def test_the_start_up_guard_leaves_the_other_schemes_to_the_tracer_count(scheme):
+    """The model stops them at the first step, not at start-up (Rule M)."""
+    settings = _mpdata_settings(scheme, passive=129)
     _no_warnings(settings, V0_3_1)
+    with pytest.raises(NamelistConsistencyError, match="at most 128 passive"):
+        check_gpu_tracer_count(settings)
 
 
-def test_the_mpdata_limit_is_no_stop_of_0_2_0():
+@pytest.mark.parametrize(
+    ("passive", "stops"), [(128, False), (129, True), ([1, 2], False)]
+)
+def test_a_partial_mapping_gives_the_fewest_tracers(passive, stops):
+    """A blueprint's bare overrides stop MPDATA on the counts they hold; the schema
+    refuses what is no count.
+    """
+    settings = {
+        "tracer_advection_settings": {"passive_horizontal": "mpdata"},
+        "param_settings": {"nt_passive": passive},
+    }
+    if stops:
+        assert _stops_v0_3_1(settings).rule == "gpu_tracer_count"
+    else:
+        _no_warnings(settings, V0_3_1)
+
+
+def test_mpdata_is_no_setting_of_0_2_0():
     _no_warnings(_mpdata_settings(passive=300), V0_2_0)
+
+
+def _counts(*, use_marbl=False, **param) -> dict[str, dict[str, object]]:
+    return {
+        "param_settings": param,
+        "marbl_biogeochemistry_settings": {"use_marbl": use_marbl},
+    }
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        _counts(nt_cdr_oae=64),
+        _counts(nt_cdr_dor=128),
+        _counts(nt_passive=128),
+        _counts(use_marbl=True, nt_bgc=32, nt_cdr_oae=48),
+        _counts(use_marbl=True, nt_bgc=32, nt_cdr_dor=96),
+        _counts(use_marbl=True, nt_bgc=32, nt_passive=3, nt_cdr_oae=40, nt_cdr_dor=13),
+        # MARBL's tracers are the run's only with MARBL on
+        _counts(nt_bgc=32, nt_cdr_oae=64),
+        # ROMS reads a negative number of passive tracers as none
+        _counts(nt_passive=-1, nt_cdr_dor=128),
+    ],
+)
+def test_a_run_of_128_passive_tracers_passes(settings):
+    """128 is the limit; one more of any kind (a pair of OAE tracers is two) is over."""
+    assert sum(count for _, count in gpu_passive_tracers(settings)) == 128
+    check_gpu_tracer_count(settings)
+
+    settings["param_settings"]["nt_cdr_dor"] = (
+        settings["param_settings"].get("nt_cdr_dor", 0) + 1
+    )
+    with pytest.raises(NamelistConsistencyError, match="This run has 129: "):
+        check_gpu_tracer_count(settings)
+
+
+def test_a_namelist_that_sets_no_tracers_passes():
+    check_gpu_tracer_count({})
+
+
+def test_the_tracer_error_names_the_limit_the_count_and_its_parts():
+    settings = _counts(use_marbl=True, nt_bgc=32, nt_cdr_oae=50)
+
+    with pytest.raises(NamelistConsistencyError) as raised:
+        check_gpu_tracer_count(settings)
+
+    assert "at most 128 passive tracers" in str(raised.value)
+    assert (
+        "This run has 132: 32 MARBL tracers (nt_bgc) + "
+        "100 CDR_LITE OAE tracers (2 x nt_cdr_oae)." in str(raised.value)
+    )
+    assert raised.value.rule == "gpu_tracer_count"
+    assert raised.value.section == "param_settings"
+
+
+@pytest.mark.parametrize(
+    ("counts", "remedy"),
+    [
+        ({"nt_passive": 129}, "Run fewer tracers."),
+        ({"nt_cdr_oae": 65}, "split the releases over several runs."),
+        (
+            {"nt_cdr_dor": 97, "nt_bgc": 32, "use_marbl": True},
+            "split the releases over several runs, or run them without MARBL.",
+        ),
+        # 130 without MARBL
+        (
+            {"nt_cdr_oae": 65, "nt_bgc": 32, "use_marbl": True},
+            "split the releases over several runs.",
+        ),
+    ],
+)
+def test_the_tracer_error_advises_only_what_the_run_can_change(counts, remedy):
+    with pytest.raises(NamelistConsistencyError) as raised:
+        check_gpu_tracer_count(_counts(**counts))
+
+    assert str(raised.value).endswith(remedy)
+
+
+def test_a_whole_namelist_is_counted_as_its_dump_is(v0_2_0_namelist):
+    v0_2_0_namelist.param_settings.nt_cdr_oae = 64
+    v0_2_0_namelist.param_settings.nt_passive = 0
+    v0_2_0_namelist.marbl_biogeochemistry_settings.use_marbl = False
+    check_gpu_tracer_count(v0_2_0_namelist)
+    v0_2_0_namelist.param_settings.nt_passive = 1
+    for settings in (v0_2_0_namelist, v0_2_0_namelist.model_dump()):
+        with pytest.raises(NamelistConsistencyError, match="This run has 129: "):
+            check_gpu_tracer_count(settings)
+
+
+@pytest.mark.parametrize(
+    "tracers", [{"use_marbl": True, "nt_bgc": 32}, {"nt_cdr_oae": 1}, {"nt_cdr_dor": 1}]
+)
+def test_the_boundary_export_runs_with_marbl_or_cdr_lite_tracers(tracers):
+    counts = {"nt_bgc": 0, "nt_cdr_oae": 0, "nt_cdr_dor": 0, **tracers}
+    settings = _counts(**counts) | {"upscale_settings": {"do_upscale": True}}
+    _no_warnings(settings, V0_2_0)
+
+
+def test_the_boundary_export_is_no_record_of_the_server():
+    """64 OAE pairs on four sides are 516 variables in a `_uscl` file, which one rank
+    writes without the server and its limit of 256.
+    """
+    settings = _counts(nt_cdr_oae=64) | {
+        "upscale_settings": {"do_upscale": True},
+        "basic_output_settings": {"wrt_file_rst": True},
+    }
+    assert [r.stream for r in gpu_records(settings, writers=1)] == ["_rst"]
+    check_gpu_record_sizes(settings, writers=1)
 
 
 def test_the_0_3_1_guard_keeps_every_0_2_0_value_stop():

@@ -180,6 +180,20 @@ def test_forcing_sources_and_their_grouping(cfg: ForgeBlueprint) -> None:
     ]
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_boundary_export_is_described(cfg: ForgeBlueprint, on: bool) -> None:
+    """The boundary export's switch and periods reach the emitted settings."""
+    export = {**cfg.model_settings["upscale_output"], "do_upscale": on}
+    settings = {**cfg.model_settings, "upscale_output": export}
+
+    emitted = emitted_run(cfg.model_copy(update={"model_settings": settings}))
+
+    written = emitted.settings["upscale_settings"]
+    assert written["do_upscale"] is on
+    assert written["output_period_upscale"] == export["output_period_uscl"]
+    assert written["nrpf_upscale"] == export["nrpf_uscl"]
+
+
 def test_cpu_blueprint_is_described_too() -> None:
     """A `ucla_roms` blueprint gets the CPU namelist schema."""
     emitted = emitted_run(_resolve(model=_CPU_MODEL))

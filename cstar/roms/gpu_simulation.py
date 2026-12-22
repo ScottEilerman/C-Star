@@ -78,6 +78,7 @@ from cstar.roms.precheck import (
     check_gpu_array_sizes,
     check_gpu_features,
     check_gpu_record_sizes,
+    check_gpu_tracer_count,
 )
 from cstar.roms.simulation import IOLayout, ROMSSimulation
 from cstar.system.manager import get_sysmgr
@@ -761,12 +762,12 @@ class ROMSGpuSimulation(ROMSSimulation):
 
         Rule F, the GPU model's start-up feature guard, Rule G, the arrays
         it declares smaller than ucla-roms (also checked before the build),
-        and, from the 0.17 vocabulary on, Rule L, the variables one output record
-        holds, then the base class's rules. Of those, rule D (file names too long to read)
-        mirrors the model, with ucla-roms' shorter name buffers; rule E (forcing
-        files) allows ucla-roms' limit for the namelist's vocabulary (360 for
-        0.11.0, 10000 for 0.17), more than the GPU's 64, which Rule G checks
-        first;
+        and, from the 0.17 vocabulary on, Rule M, the passive tracers it advects,
+        and Rule L, the variables one output record holds, then the base class's
+        rules. Of those, rule D (file names too long to read) mirrors the model,
+        with ucla-roms' shorter name buffers; rule E (forcing files) allows
+        ucla-roms' limit for the namelist's vocabulary (360 for 0.11.0, 10000 for
+        0.17), more than the GPU's 64, which Rule G checks first;
         rule A (every output stream's rollover divides the restart period) the
         GPU model does not check, but it names and splits files as ucla-roms
         does, so a rollover that does not divide the restart period leaves a
@@ -795,14 +796,16 @@ class ROMSGpuSimulation(ROMSSimulation):
         ------
         NamelistConsistencyError
             If the namelist switches on a feature the GPU model does not have,
-            gives a GPU-model array more values than the model reads, asks for an
-            output record with more variables than it writes, has an
-            output stream whose rollover does not divide the restart period, or
-            names a file too long for the model to read.
+            gives a GPU-model array more values than the model reads, has more
+            passive tracers than it advects, asks for an output record with more
+            variables than it writes, has an output stream whose rollover does
+            not divide the restart period, or names a file too long for the model
+            to read.
         """
         check_gpu_features(nml, type(nml))
         check_gpu_array_sizes(nml)
         if not type(nml).reads_cppdefs_opt:
+            check_gpu_tracer_count(nml)
             check_gpu_record_sizes(nml, writers=self.rank_layout.writers)
         super()._check_runtime_settings(nml)
 

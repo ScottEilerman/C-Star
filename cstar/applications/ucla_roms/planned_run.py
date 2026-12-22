@@ -15,7 +15,7 @@ import math
 import typing as t
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 
@@ -85,6 +85,10 @@ class PlanUnknownError(CstarError):
     """A fact about a planned run that its workplan does not decide."""
 
 
+class InvalidNamelistError(PlanUnknownError):
+    """A namelist whose settings cannot be known because the launch refuses it."""
+
+
 @dataclass(frozen=True)
 class ForcingCount:
     """How many files of one forcing kind a run reads."""
@@ -104,6 +108,23 @@ def _file_times(variable: str, first: datetime, last: datetime) -> FileTimes:
         reference=EPOCH,
         cyclic=False,
     )
+
+
+def planned_date(value: str | date) -> datetime:
+    """Read a date of a blueprint.
+
+    Raises
+    ------
+    PlanUnknownError
+        If it names a time zone, which model time does not have.
+    """
+    read = coerce_datetime(value)
+    if read.tzinfo:
+        msg = (
+            f"the date {value} names a time zone, and model time has none: leave it out"
+        )
+        raise PlanUnknownError(msg)
+    return read
 
 
 def _months(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
@@ -189,6 +210,8 @@ def blueprint_settings(
     ------
     PlanUnknownError
         If the namelist is not a file on this machine, or cannot be read.
+    InvalidNamelistError
+        If the overrides make a namelist the launch refuses.
     """
     run_time = blueprint.code.run_time
     listed = run_time.filter
@@ -213,7 +236,7 @@ def blueprint_settings(
         return schema.model_validate(merged).model_dump()
     except ValueError as err:
         msg = f"its namelist_overrides are not valid: {err}"
-        raise PlanUnknownError(msg) from err
+        raise InvalidNamelistError(msg) from err
 
 
 _T = t.TypeVar("_T")
@@ -480,8 +503,8 @@ class PlannedRun:
         """One of the dates of the step's blueprint."""
         dates = _mapping(self.blueprint.get("runtime_params", {}), "its runtime_params")
         try:
-            return coerce_datetime(dates[key])
-        except (KeyError, TypeError, ValueError) as err:
+            return planned_date(dates[key])
+        except (KeyError, TypeError, ValueError, OverflowError) as err:
             msg = f"step {self.name!r} has no usable {key}"
             raise PlanUnknownError(msg) from err
 
@@ -635,7 +658,7 @@ class PlannedRun:
         )
 
     @property
-    def takes_sensitivities_from_steps(self) -> bool:
+    def has_sensitivity_directive(self) -> bool:
         """Whether the step has a `carbonate-sensitivity-from` directive."""
         return self._directive(CarbonateSensitivityDirective.key()) is not None
 
@@ -666,8 +689,8 @@ class PlannedRun:
     @cached_property
     def sensitivity_records(self) -> SourceRecords:
         """The carbonate sensitivity records the run writes, in days after `EPOCH`:
-        one each at the start and the end, and one every period, at the middle of the
-        period it averages when the output is averaged.
+        one each at the start and the end, and one every period or month, at the
+        middle of what it averages when the output is averaged.
         """
         times = [self.start, *self._gas_record_times, self.end]
         return SourceRecords(
@@ -678,6 +701,13 @@ class PlannedRun:
     def _gas_record_times(self) -> list[datetime]:
         """The times of the periodic records of the run's ``_cdrgas`` files."""
         gas = self.group("cdr_gas_exch_output_settings")
+        if gas.get("cdr_gas_monthly_averages"):
+            # UCLA ROMS closes an average at each month start, whatever the period
+            closes = [
+                end for _, end in _months(self.start, self.end) if end <= self.end
+            ]
+            opens = [self.start, *closes]
+            return [a + (b - a) / 2 for a, b in zip(opens, closes, strict=False)]
         what = f"the CDR gas-exchange output of step {self.name!r}"
         period = _positive(gas, "output_period_cdr_gas", what)
         lag = 0.5 if gas.get("wrt_cdr_gas_avg") else 0.0
@@ -708,9 +738,9 @@ class PlannedRun:
             assert axis.reference is not None
             if axis.reference.cyclic:
                 return None
-            origin = (axis.reference.date - EPOCH) / _DAY
-            times = [origin + value for value in axis.values]
-            records.append(SourceRecords(str(path), times))
+            records.append(
+                SourceRecords.placed(str(path), axis, axis.reference.date, EPOCH)
+            )
         return tuple(records)
 
     def _listed(self, kind: str) -> list[Path]:
@@ -835,7 +865,7 @@ def generated_files(
         into files only once its data is read.
     """
     produced = emitted.blueprint["runtime_params"]
-    first, last = (coerce_datetime(produced[key]) for key in ("start_date", "end_date"))
+    first, last = (planned_date(produced[key]) for key in ("start_date", "end_date"))
     # a source has a record on either side of the window where it can
     months = _months(first, last)
     around = _months(first - _DAY, last + _DAY)

@@ -2,7 +2,7 @@
 
 import typing as t
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -246,6 +246,51 @@ def test_averaged_sensitivities_are_stamped_mid_period(plan: Plan) -> None:
 
     offsets = [t - first for t in plan.run("source-1").sensitivity_records.times]
     assert offsets == [0, 0.5, 1.5, 2]
+
+
+def test_monthly_sensitivities_have_one_record_a_month(plan: Plan) -> None:
+    """UCLA ROMS closes a monthly average at each month start, whatever the period."""
+    gas = {
+        "do_cdr_gas_exch_output": True,
+        "wrt_cdr_gas_avg": True,
+        "cdr_gas_monthly_averages": True,
+        "output_period_cdr_gas": 3600,
+        "nrpf_cdr_gas": 2,
+    }
+    settings = {"cdr_gas_exch_output_settings": gas}
+    plan.step("control", datetime(2012, 1, 11), datetime(2012, 4, 1), settings)
+
+    run = plan.run("control")
+
+    first = run.sensitivity_records.times[0]
+    days = [t - first for t in run.sensitivity_records.times]
+    # 21 days of January, February (29), March (31)
+    assert days == [0, 10.5, 35.5, 65.5, 81]
+    assert len(run.sensitivity_output) == 2
+
+
+@pytest.mark.parametrize("value", [date(2012, 1, 4), "2012-01-04"])
+def test_an_unquoted_date_is_read(plan: Plan, value: t.Any) -> None:
+    """YAML reads an unquoted date as a date, not as text."""
+    change = {"runtime_params": {"end_date": value}}
+    plan.step("parent", T0, T0 + DAY, overrides=change)
+
+    assert plan.run("parent").end == datetime(2012, 1, 4)
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [("2012-01-04T00:00:00Z", "names a time zone"), ("9" * 20, "no usable end_date")],
+)
+def test_a_date_that_is_no_model_time_is_unknown(
+    plan: Plan, value: str, why: str
+) -> None:
+    """A run whose dates cannot be placed is said to be unchecked."""
+    change = {"runtime_params": {"end_date": value}}
+    plan.step("parent", T0, T0 + DAY, overrides=change)
+
+    with pytest.raises(PlanUnknownError, match=why):
+        _ = plan.run("parent").end
 
 
 def test_overridden_step_count_leaves_the_end_unknown(plan: Plan) -> None:

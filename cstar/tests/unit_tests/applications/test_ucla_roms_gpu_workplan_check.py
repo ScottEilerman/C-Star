@@ -1,7 +1,7 @@
 """Refusing, before anything runs, a plan the GPU model cannot run."""
 
 import typing as t
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -17,8 +17,12 @@ from cstar.applications.core import (
 )
 from cstar.applications.ucla_roms_gpu.models import APP_NAME, UclaRomsGpuBlueprint
 from cstar.applications.ucla_roms_gpu.workplan_check import emitted_run_warnings
+from cstar.base.utils import deep_merge
 from cstar.cli.blueprint.check import check
-from cstar.roms.namelist import gpu_namelist_schema_for_ref
+from cstar.roms.namelist import (
+    RomsGpuNamelistV0_3_1,
+    gpu_namelist_schema_for_ref,
+)
 from cstar.tests.unit_tests.applications.test_planned_run import (
     DAY,
     T0,
@@ -46,11 +50,11 @@ def _tracers(oae: int = 1, dor: int = 0, *, online: bool = True) -> Settings:
 
 
 def _large_record() -> Settings:
-    """A `_cdrtrc` record of 70 ALK + 70 DIC integrals, 70 sources, and 70 gas
-    exchange fields: 280 variables, 210 without the sources.
+    """A `_cdrtrc` record of 100 DOR integrals, 100 sources, and 100 gas exchange
+    fields: 300 variables, 200 without the sources.
     """
     return {
-        **_tracers(70),
+        **_tracers(0, 100),
         "cdr_frc_settings": {"cdr_source": True, "cdr_forcing_type": "3d"},
         "cdr_lite_output_settings": {
             "do_cdr_lite_output": True,
@@ -79,7 +83,7 @@ def test_oversized_record_is_refused(plan: Plan) -> None:
     (problem,) = _found(plan, "lite").problems
 
     assert "at most 256 variables" in problem
-    assert "_cdrtrc: 280 variables" in problem
+    assert "_cdrtrc: 300 variables" in problem
 
 
 def test_record_fixed_by_the_step_overrides_passes(plan: Plan) -> None:
@@ -88,6 +92,142 @@ def test_record_fixed_by_the_step_overrides_passes(plan: Plan) -> None:
     plan.step("lite", T0, T0 + DAY, _large_record(), overrides=change)
 
     assert _found(plan, "lite") == StepFindings("lite")
+
+
+def _marbl(tracers: int = 32, *, on: bool = True) -> Settings:
+    """MARBL switched on or off, with its tracer count."""
+    return {
+        "param_settings": {"nt_bgc": tracers},
+        "marbl_biogeochemistry_settings": {"use_marbl": on},
+    }
+
+
+@pytest.mark.parametrize(
+    ("oae", "dor", "marbl", "over"),
+    [
+        (64, 0, False, None),
+        (0, 128, False, None),
+        (48, 0, True, None),
+        (64, 1, False, "129: 128 CDR_LITE OAE tracers (2 x nt_cdr_oae) + 1 CDR_LITE"),
+        (50, 0, True, "132: 32 MARBL tracers (nt_bgc) + 100 CDR_LITE OAE tracers"),
+    ],
+)
+def test_tracer_count_is_limited_to_128(
+    plan: Plan, oae: int, dor: int, marbl: bool, over: str | None
+) -> None:
+    """A deferred step may have 128 tracers besides temperature and salinity."""
+    settings = deep_merge(_tracers(oae, dor), _marbl(32 if marbl else 0, on=marbl))
+    plan.step("lite", T0, T0 + DAY, settings)
+
+    found = _found(plan, "lite")
+
+    if over is None:
+        assert found == StepFindings("lite")
+    else:
+        (problem,) = found.problems
+        assert "at most 128 passive tracers" in problem
+        assert f"This run has {over}" in problem
+
+
+def test_tracer_count_is_that_of_the_step_overrides(plan: Plan) -> None:
+    """A step that turns off its producer's MARBL has only the CDR-LiTE tracers."""
+    settings = deep_merge(_tracers(50), _marbl())
+    change = {"namelist_overrides": _marbl(0, on=False)}
+    plan.step("lite", T0, T0 + DAY, settings, overrides=change)
+
+    assert _found(plan, "lite") == StepFindings("lite")
+
+
+@pytest.mark.parametrize(("known", "refused"), [(96, False), (97, True)])
+def test_uncounted_tracers_are_said_to_be_unchecked(
+    plan: Plan, known: int, refused: bool
+) -> None:
+    """Tracers yet to be counted pass with a warning, unless the others are too many."""
+    settings = deep_merge(_marbl(), {"param_settings": {"nt_passive": known}})
+    settings |= {"cdr_lite_settings": {"cdr_online_carbonate_sensitivity": True}}
+    plan.step("lite", T0, T0 + DAY, settings, uncounted="the tracers are in a file")
+
+    found = _found(plan, "lite")
+
+    assert ["This run has 129: " in p for p in found.problems] == [True] * refused
+    (warning,) = found.warnings
+    assert ("number of its passive tracers" in warning) is not refused
+    assert "size of its output records (the tracers are in a file)" in warning
+
+
+def _export(**values: t.Any) -> Settings:
+    """Daily boundary export files that divide a daily restart."""
+    return {
+        **restarts(),
+        "upscale_settings": {
+            "do_upscale": True,
+            "output_period_upscale": 86400.0,
+            "nrpf_upscale": 1,
+            **values,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        # 516 variables in one file: 129 on each of four sides
+        (_tracers(64), None),
+        ({**_tracers(), **_export(nrpf_upscale=2)}, "nrpf_upscale (2)"),
+        (
+            deep_merge(_tracers(0), _marbl(0, on=False)),
+            "do_upscale = .true. needs MARBL tracers",
+        ),
+        (
+            {
+                **_tracers(),
+                "tracer_advection_settings": {"passive_horizontal": "hsimt"},
+            },
+            "do not work with upscale_settings.do_upscale",
+        ),
+        (
+            {
+                **_marbl(),
+                "tracer_advection_settings": {"passive_posdef_limit": True},
+            },
+            "do not work with upscale_settings.do_upscale",
+        ),
+    ],
+    ids=["64-pairs", "rollover", "no-tracers", "advection", "limiter"],
+)
+def test_boundary_export(plan: Plan, settings: Settings, expected: str | None) -> None:
+    """The boundary export is refused for what stops it, not for its size."""
+    plan.step("lite", T0, T0 + DAY, {**_export(), **settings})
+
+    found = _found(plan, "lite")
+
+    assert found.warnings == ()
+    if expected is None:
+        assert found.problems == ()
+    else:
+        (problem,) = found.problems
+        assert expected in problem
+
+
+def test_boundary_export_of_uncounted_tracers_passes(plan: Plan) -> None:
+    """A run whose tracers cannot be counted has some to export."""
+    settings = {**deep_merge(_tracers(0), _marbl(0, on=False)), **_export()}
+    plan.step("lite", T0, T0 + DAY, settings, uncounted="the tracers are in a file")
+
+    assert _found(plan, "lite").problems == ()
+
+
+def test_advection_that_cdr_lite_tracers_cannot_use_is_refused(plan: Plan) -> None:
+    """The limiter stops a run with CDR-LiTE tracers, counted or not."""
+    settings = {
+        **_tracers(0),
+        "tracer_advection_settings": {"passive_posdef_limit": True},
+    }
+    plan.step("lite", T0, T0 + DAY, settings, uncounted="the tracers are in a file")
+
+    (problem,) = _found(plan, "lite").problems
+
+    assert "need non-negative tracers" in problem
 
 
 def _nested(plan: Plan, per_file: int) -> Plan:
@@ -234,7 +374,9 @@ def test_coarse_source_after_a_fine_one_is_no_gap(plan: Plan) -> None:
 def test_listed_files_of_one_record_each(
     plan: Plan, tmp_path: Path, missing: int | None
 ) -> None:
-    """Hourly files of one record cover the run; without three of them they do not."""
+    """Hourly files of one record cover the run; without three of them they leave a
+    gap, which the model runs across.
+    """
     data = []
     for hour in range(25):
         if missing is not None and missing <= hour < missing + 3:
@@ -247,9 +389,42 @@ def test_listed_files_of_one_record_each(
     overrides = {"forcing": {"carbonate_sensitivity": {"data": data}}}
     plan.step("lite", T0, T0 + DAY, _tracers(online=False), overrides=overrides)
 
-    problems = _found(plan, "lite").problems
+    found = _found(plan, "lite")
 
-    assert ["no record between" in p for p in problems] == [True] * bool(missing)
+    assert found.problems == ()
+    assert ["no record between" in w for w in found.warnings] == [True] * bool(missing)
+
+
+@pytest.mark.parametrize("directive", [False, True], ids=["listed", "directive"])
+def test_uneven_records_inside_one_file(
+    plan: Plan, tmp_path: Path, directive: bool
+) -> None:
+    """Hourly, then 6-hourly records: a warning for a file the blueprint lists, and a
+    refusal for one a directive gathers, as at launch.
+    """
+    path = tmp_path / "merged_cdrgas.20120101000000.nc"
+    times = ("ddic_dco2_time", [*(h / 24 for h in range(13)), 0.75, 1.0])
+    attrs = {"model_reference_date": "2012-01-01"}
+    xr.Dataset({"ddic_dco2_time": times}, attrs=attrs).to_netcdf(path)
+    given: dict[str, t.Any] = (
+        {"directives": {"carbonate-sensitivity-from": {"path": str(path)}}}
+        if directive
+        else {
+            "overrides": {
+                "forcing": {
+                    "carbonate_sensitivity": {"data": [{"location": str(path)}]}
+                }
+            }
+        }
+    )
+    plan.step("lite", T0, T0 + DAY, _tracers(online=False), **given)
+
+    found = _found(plan, "lite")
+
+    (message,) = found.problems if directive else found.warnings
+    assert "no record between 2012-01-01 12:00:00" in message
+    assert "(and 1 more)" in message
+    assert len(found.problems) == directive
 
 
 def test_source_outside_the_window_may_come_first(plan: Plan) -> None:
@@ -439,9 +614,22 @@ def test_step_that_sets_both_counts_is_checked(plan: Plan) -> None:
     ("overrides", "expected"),
     [
         ({}, None),
-        (_large_record(), "280 variables"),
+        (_large_record(), "300 variables"),
+        ({"param_settings": {"nt_cdr_oae": 64}}, None),
+        ({"param_settings": {"nt_cdr_oae": 65}}, "This run has 130: "),
+        (_tracers(64) | _export(), None),
+        (_tracers() | _export(nrpf_upscale=2), "nrpf_upscale (2)"),
+        (
+            _tracers()
+            | _export()
+            | {"tracer_advection_settings": {"passive_horizontal": "hsimt"}},
+            "do not work with upscale_settings.do_upscale",
+        ),
     ],
-    ids=["legal", "record-size"],
+    ids=[
+        *("legal", "record-size", "128-tracers", "130-tracers"),
+        *("export", "export-rollover", "export-advection"),
+    ],
 )
 def test_blueprint_problems_of_a_local_namelist(
     tmp_path: Path, overrides: dict[str, t.Any], expected: str | None
@@ -490,6 +678,50 @@ def test_blueprint_warns_of_passive_tracers(tmp_path: Path) -> None:
     assert "wrt_passive" in warning
 
 
+def test_the_uncounted_limits_of_the_old_release_are_said_to_be_unchecked(
+    tmp_path: Path,
+) -> None:
+    """v0.1.3-beta has the tracer and record limits, and C-Star cannot count for it."""
+    data = gpu_blueprint(tmp_path)
+    data["code"]["roms"]["commit"] = "v0.1.3-beta"
+    fixtures = Path(__file__).parents[1] / "roms/fixtures"
+    old = (fixtures / "example_namelist_v0_11_0.nml").read_text()
+    (tmp_path / "toy.nml").write_text(old)
+    blueprint = UclaRomsGpuBlueprint.model_validate(data)
+
+    warnings = get_application(APP_NAME).blueprint_warnings(blueprint)
+
+    assert any(
+        "the number of its passive tracers; the size of its output records" in warning
+        and "v0.1.3-beta" in warning
+        for warning in warnings
+    )
+
+
+def test_mpdata_over_the_limit_is_one_problem(plan: Plan) -> None:
+    """The start-up guard and the tracer count name one limit once."""
+    scheme = {"tracer_advection_settings": {"passive_horizontal": "mpdata"}}
+    plan.step("lite", T0, T0 + DAY, {"param_settings": {"nt_passive": 129}} | scheme)
+
+    (problem,) = _found(plan, "lite").problems
+
+    assert "This run has 129: " in problem
+
+
+def test_mpdata_over_the_limit_is_one_problem_of_a_blueprint(tmp_path: Path) -> None:
+    """The same for a blueprint's own namelist."""
+    data = gpu_blueprint(tmp_path)
+    nml = RomsGpuNamelistV0_3_1.read(tmp_path / "toy.nml")
+    nml.tracer_advection_settings.passive_horizontal = "mpdata"
+    nml.param_settings.nt_passive = 129
+    nml.write(tmp_path / "toy.nml")
+    blueprint = UclaRomsGpuBlueprint.model_validate(data)
+
+    (problem,) = get_application(APP_NAME).blueprint_problems(blueprint)
+
+    assert "passive tracers" in problem
+
+
 def test_blueprint_with_remote_namelist_warns(tmp_path: Path) -> None:
     """A namelist that cannot be read here is a warning, not a problem."""
     data = gpu_blueprint(tmp_path)
@@ -499,7 +731,10 @@ def test_blueprint_with_remote_namelist_warns(tmp_path: Path) -> None:
 
     assert app.blueprint_problems(blueprint) == []
     (warning,) = app.blueprint_warnings(blueprint)
-    assert "the features it switches on; the size of its output records" in warning
+    assert (
+        "the features it switches on; the number of its passive tracers; the size of "
+        "its output records" in warning
+    )
 
 
 def test_blueprint_check_applies_the_file_limit(
@@ -560,8 +795,13 @@ def _emitted(
 @pytest.mark.parametrize(
     ("emitted", "expected"),
     [
-        (_emitted(_large_record()), "280 variables"),
-        (_emitted(_large_record(), uncounted="in a file"), None),
+        (_emitted(_large_record()), "300 variables"),
+        (_emitted(_tracers(64)), None),
+        (_emitted(_tracers(65)), "This run has 130: "),
+        (
+            _emitted(_large_record(), uncounted="in a file"),
+            "number of its passive tracers; the size of its output records (in a file)",
+        ),
         # monthly files: January 2010 to May 2015 is 5 * 12 + 4 = 64
         (
             _emitted(
@@ -578,8 +818,15 @@ def _emitted(
             ),
             "at least 65 forcing files",
         ),
+        (
+            _emitted(end=datetime(2010, 1, 2, tzinfo=UTC)),
+            "the number of forcing files (the date 2010-01-02 00:00:00+00:00 names",
+        ),
     ],
-    ids=["record-size", "tracers-unknown", "64-files", "65-files"],
+    ids=[
+        *("record-size", "128-tracers", "130-tracers", "tracers-unknown"),
+        *("64-files", "65-files", "zoned-date"),
+    ],
 )
 def test_emitted_run_warnings(emitted: EmittedRun, expected: str | None) -> None:
     """A producer is warned of the limits its blueprint would break as it stands."""

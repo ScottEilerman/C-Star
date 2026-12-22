@@ -1,50 +1,65 @@
 """Check a planned GPU run against the limits roms-marbl-gpu stops on.
 
-The model finds these only once it runs, after the build and the queue: an output
-record with more variables than its writer holds, a feature it does not have, more
-forcing files than it reads, and carbonate sensitivities that do not span the run.
-The first two follow from the namelist (:func:`feature_problems`, :func:`record_problems`); the others also
-need the run window and what other steps write, so they are checked against the
-workplan (:func:`workplan_findings`).
+The model finds these only once it runs, after the build and the queue: a feature it
+does not have, more tracers than it advects, an output record with more variables
+than its writer holds, more forcing files than it reads, and carbonate sensitivities
+that do not span the run. The first three follow from the namelist
+(:func:`namelist_problems`); the others also need the run window and what other steps
+write, so they are checked against the workplan (:func:`workplan_findings`).
 """
 
-import math
 import typing as t
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import timedelta
+from functools import partial
 
 from cstar.applications.core import EmittedRun, StepFindings
 from cstar.applications.ucla_roms.planned_run import (
     EPOCH,
     FORCING_KINDS,
+    InvalidNamelistError,
     PlannedRun,
     PlannedRuns,
     PlanUnknownError,
     blueprint_settings,
     generated_files,
+    planned_date,
 )
 from cstar.applications.ucla_roms_gpu.models import (
     APP_NAME,
     TilingParameterSet,
     UclaRomsGpuBlueprint,
 )
-from cstar.base.utils import coerce_datetime
 from cstar.orchestration.models import DeferredBlueprintRef
 from cstar.orchestration.orchestration import LiveWorkplan
 from cstar.roms.forcing_window import FileTimes, files_in_window
-from cstar.roms.namelist import RomsNamelistBase
+from cstar.roms.namelist import (
+    RomsNamelistBase,
+    TracerAdvectionSettings,
+    tracer_advection_problems,
+)
 from cstar.roms.precheck import (
     GPU_MAX_FORCING_FILES,
     NamelistConsistencyError,
     check_gpu_array_sizes,
     check_gpu_features,
     check_gpu_record_sizes,
+    check_gpu_tracer_count,
+    check_output_streams_divide_rst,
 )
 from cstar.roms.source_coverage import (
-    SourceRecords,
-    coverage_problems,
+    READ_ORDER_REMEDY,
     date_after,
+    gap_problems,
+    order_problems,
+    span_problems,
 )
+
+_FEATURES: t.Final = "the features it switches on"
+_TRACERS: t.Final = "the number of its passive tracers"
+_RECORDS: t.Final = "the size of its output records"
+_FILES: t.Final = "the number of forcing files"
+"""What each check of the namelist is called when it could not be made."""
 
 _LAUNCH_KEYS: t.Final = {
     "grid_settings": "grdname",
@@ -116,6 +131,82 @@ def record_problems(
     return _refusals(lambda: check_gpu_record_sizes(settings, writers=writers))
 
 
+def tracer_problems(settings: _Settings, schema: type[RomsNamelistBase]) -> list[str]:
+    """Say when a run has more passive tracers than the GPU model advects.
+
+    Parameters
+    ----------
+    settings : Mapping[str, Mapping[str, Any]]
+        Every value the run's namelist will hold, by group.
+    schema : type[RomsNamelistBase]
+        The namelist schema of the pinned model release. The tracers of a release
+        that reads ``cppdefs.opt`` (v0.1.3-beta) are not counted, and pass.
+
+    Returns
+    -------
+    list[str]
+    """
+    if schema.reads_cppdefs_opt:
+        return []
+    return _refusals(lambda: check_gpu_tracer_count(settings))
+
+
+def boundary_export_problems(
+    settings: _Settings, schema: type[RomsNamelistBase]
+) -> list[str]:
+    """Say when the boundary export (the ``_uscl`` files) does not fit the restarts.
+
+    Parameters
+    ----------
+    settings : Mapping[str, Mapping[str, Any]]
+        Every value the run's namelist will hold, by group.
+    schema : type[RomsNamelistBase]
+        The namelist schema of the pinned model release.
+
+    Returns
+    -------
+    list[str]
+    """
+    streams = {
+        group: settings.get(group) or {}
+        for group in ("basic_output_settings", "upscale_settings")
+    }
+    # the model writes it in every build, given MARBL or CDR-LiTE tracers
+    # (`feature_problems` asks for those)
+    built = {"upscaling": True, "marbl": True}
+    return _refusals(
+        lambda: check_output_streams_divide_rst(streams, built, schema=schema)
+    )
+
+
+def namelist_problems(
+    settings: _Settings, schema: type[RomsNamelistBase], *, writers: int
+) -> list[str]:
+    """Name every limit that a run's whole namelist breaks.
+
+    Parameters
+    ----------
+    settings : Mapping[str, Mapping[str, Any]]
+        Every value the run's namelist will hold, by group.
+    schema : type[RomsNamelistBase]
+        The namelist schema of the pinned model release.
+    writers : int
+        The run's writer ranks.
+
+    Returns
+    -------
+    list[str]
+    """
+    problems = (
+        feature_problems(settings, schema)
+        + boundary_export_problems(settings, schema)
+        + tracer_problems(settings, schema)
+        + record_problems(settings, schema, writers=writers)
+    )
+    # one limit can stop two checks: the tracer count stops MPDATA too
+    return list(dict.fromkeys(problems))
+
+
 def _cdr_lite_tracers(settings: _Settings) -> int:
     """Count the CDR-LiTE tracers a namelist asks for."""
     param = settings.get("param_settings") or {}
@@ -167,21 +258,66 @@ def blueprint_findings(blueprint: UclaRomsGpuBlueprint) -> tuple[list[str], list
     """
     try:
         settings = blueprint_settings(blueprint)
+    except InvalidNamelistError as err:
+        return [str(err)], []
     except PlanUnknownError as err:
-        what = "the features it switches on; the size of its output records"
+        what = f"{_FEATURES}; {_TRACERS}; {_RECORDS}"
         return [], [_unchecked(what, err)]
     schema = blueprint.namelist_schema
     writers = blueprint.tiling.layout.writers
-    return (
-        feature_problems(settings, schema)
-        + record_problems(settings, schema, writers=writers),
-        settings_warnings(settings),
-    )
+    warnings = settings_warnings(settings)
+    if schema.reads_cppdefs_opt:
+        why = (
+            f"roms-marbl-gpu {blueprint.code.roms.checkout_target} can set its tracers "
+            "in groups C-Star does not read"
+        )
+        warnings.append(_unchecked(f"{_TRACERS}; {_RECORDS}", why))
+    return namelist_problems(settings, schema, writers=writers), warnings
 
 
 def _unchecked(what: str, why: object) -> str:
     """Word the warning for a limit that could not be checked."""
     return f"Not checked against the GPU model's limits: {what} ({why})."
+
+
+def _deferred_feature_problems(run: PlannedRun) -> list[str]:
+    """Check the features of a step whose blueprint is yet to be written.
+
+    `blueprint_settings` validates a whole namelist, and with it the rules between
+    groups; the settings of a deferred step are not whole, so the tracer advection
+    rules are asked for here.
+    """
+    settings = run.settings
+    if run.uncounted_tracers:
+        # the zeros the counts stand at are not the run's
+        param = settings.get("param_settings", {}).items()
+        counts = ("nt_cdr_oae", "nt_cdr_dor")
+        settings = settings | {
+            "param_settings": {k: v for k, v in param if k not in counts}
+        }
+    problems = feature_problems(settings, run.schema)
+    problems += boundary_export_problems(settings, run.schema)
+    if advection := run.group("tracer_advection_settings"):
+        numerics = run.group("numerics_settings")
+        problems += tracer_advection_problems(
+            TracerAdvectionSettings.model_validate(advection),
+            parabolic_splines=bool(numerics.get("parabolic_splines")),
+            adv_isoneutral=bool(numerics.get("adv_isoneutral")),
+            diag_trc=bool(run.group("diagnostics_settings").get("diag_trc")),
+            do_upscale=bool(run.group("upscale_settings").get("do_upscale")),
+            n_cdr_lite_tracers=_cdr_lite_tracers(run.settings)
+            or int(bool(run.uncounted_tracers)),
+        )
+    return problems
+
+
+def _deferred_tracer_problems(run: PlannedRun) -> list[str]:
+    """Check the tracer count of a step whose blueprint is yet to be written."""
+    # what is counted is a lower bound, so more than the limit is already a problem
+    problems = tracer_problems(run.settings, run.schema)
+    if not problems and run.uncounted_tracers:
+        raise PlanUnknownError(run.uncounted_tracers)
+    return problems
 
 
 def _deferred_record_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
@@ -217,26 +353,30 @@ def emitted_run_warnings(emitted: EmittedRun) -> list[str]:
     -------
     list[str]
     """
-    warnings: list[str] = []
+    settings, schema = emitted.settings, emitted.namelist_schema
+    problems = tracer_problems(settings, schema)
     if (tiling := emitted.blueprint.get("tiling")) and not emitted.uncounted_tracers:
         writers = TilingParameterSet.model_validate(tiling).layout.writers
-        warnings += [
-            f"A step must override this to run the blueprint: {problem}"
-            for problem in record_problems(
-                emitted.settings, emitted.namelist_schema, writers=writers
-            )
-        ]
-    start, end = (
-        coerce_datetime(emitted.blueprint["runtime_params"][key])
-        for key in ("start_date", "end_date")
-    )
+        problems += record_problems(settings, schema, writers=writers)
+    warnings = [
+        f"A step must override this to run the blueprint: {problem}"
+        for problem in problems
+    ]
+    if emitted.uncounted_tracers:
+        what = f"{_TRACERS}; {_RECORDS}"
+        warnings.append(_unchecked(what, emitted.uncounted_tracers))
+    dates = emitted.blueprint["runtime_params"]
+    try:
+        start, end = (planned_date(dates[key]) for key in ("start_date", "end_date"))
+    except PlanUnknownError as err:
+        return [*warnings, _unchecked(_FILES, err)]
     files = sum(generated_files(emitted, kind, start, end)[0] for kind in FORCING_KINDS)
     if files > GPU_MAX_FORCING_FILES:
         warnings.append(
-            f"It generates at least {files} forcing files for {start} to {end}. The "
-            f"GPU model reads at most {GPU_MAX_FORCING_FILES} in one run, and Forge "
-            "refuses the whole list when it configures the build, after generating "
-            "it: split the window over several Forge steps."
+            f"It generates at least {files} forcing files for {start} to {end}, and "
+            f"the GPU model reads at most {GPU_MAX_FORCING_FILES} in one run: split "
+            "the window over several model steps, each of which reads only the files "
+            "of its own dates."
         )
     return warnings
 
@@ -274,7 +414,7 @@ def forcing_file_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     )
     window = f"{run.start} to {run.end}"
     remedy = (
-        "Shorten the step, or put more records in each file (for `nest-from`, raise "
+        "Shorten the run, or put more records in each file (for `nest-from`, raise "
         "extract_data_settings nrpf_extract in the parent; for "
         "`carbonate-sensitivity-from`, cdr_gas_exch_output_settings nrpf_cdr_gas in "
         "the source)."
@@ -282,30 +422,14 @@ def forcing_file_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     if least > GPU_MAX_FORCING_FILES:
         return [
             f"The GPU model reads at most {GPU_MAX_FORCING_FILES} forcing files in "
-            f"one run, and this step's window ({window}) needs {least}: {listing}. "
+            f"one run, and this run ({window}) needs {least}: {listing}. "
             f"{remedy}"
         ], []
     return [], [
-        f"This step's window ({window}) may need up to {most} forcing files "
+        f"This run ({window}) may need up to {most} forcing files "
         f"({listing}), and the GPU model reads at most {GPU_MAX_FORCING_FILES} in "
         f"one run. {remedy}"
     ]
-
-
-def _records_read(sources: Sequence[SourceRecords]) -> list[SourceRecords]:
-    """The records the GPU model keeps of files it is given in this order.
-
-    It skips a record that is not later than the last one it kept (``bind_series``
-    in ``src/host/frc_io.F90``), so an earlier period listed later is lost.
-    """
-    kept: list[SourceRecords] = []
-    last = -math.inf
-    for source in sources:
-        later = source.later_than(last)
-        if later.times:
-            kept.append(later)
-            last = max(later.times)
-    return kept
 
 
 def _reads_sensitivities(run: PlannedRun) -> bool:
@@ -317,7 +441,13 @@ def _reads_sensitivities(run: PlannedRun) -> bool:
     return has_tracers and not online
 
 
-def sensitivity_problems(run: PlannedRun) -> list[str]:
+def _first(problems: list[str]) -> str:
+    """Name the first problem and count the others: a file can have a gap a day."""
+    more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
+    return problems[0] + more
+
+
+def sensitivity_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     """Check that a CDR-LiTE step's carbonate sensitivities span its run.
 
     Parameters
@@ -327,7 +457,10 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
 
     Returns
     -------
-    list[str]
+    tuple[list[str], list[str]]
+        The problems, and a warning for a gap in files the blueprint lists itself:
+        the model runs across it, and the launch refuses a gap only in what a
+        directive gathers.
 
     Raises
     ------
@@ -338,19 +471,19 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
         needed = _reads_sensitivities(run)
     except PlanUnknownError:
         # a step that is handed sensitivities is taken to read them
-        if not run.takes_sensitivities_from_steps:
+        if not run.has_sensitivity_directive:
             raise
         needed = True
     if not needed:
-        return []
+        return [], []
     if silent := run.silent_sensitivity_sources:
         names = ", ".join(repr(name) for name in silent)
         return [
             f"It takes its carbonate sensitivities from {names}, which writes none: "
             "set cdr_gas_exch_output_settings do_cdr_gas_exch_output: true there."
-        ]
+        ], []
     if (sources := run.sensitivity_sources) is None:
-        return []
+        return [], []
     if not sources:
         if run.lists_forcing:
             msg = "its forcing files may hold them; they are looked for at launch"
@@ -360,7 +493,7 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
             "Add a `carbonate-sensitivity-from` directive naming the runs that write "
             "them, list them under forcing.carbonate_sensitivity, or set "
             "cdr_lite_settings cdr_online_carbonate_sensitivity: true."
-        ]
+        ], []
     # C-Star gives the run only the sources with records its window needs
     spans = [
         FileTimes(
@@ -376,29 +509,28 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
         source for source, needed in zip(sources, in_window, strict=True) if needed
     ]
     start, end = ((time - EPOCH) / timedelta(days=1) for time in (run.start, run.end))
-
-    def gaps_in(records: Sequence[SourceRecords]) -> list[str]:
-        return coverage_problems(
-            records, start, end, when=lambda days: date_after(EPOCH, days)
+    when = partial(date_after, EPOCH)
+    gaps = gap_problems(given, start, end, when=when)
+    warnings = []
+    if gaps and not run.has_sensitivity_directive:
+        warnings.append(
+            f"The carbonate sensitivity files it lists have {_first(gaps)}. The model "
+            "interpolates across a gap: check that no file or record is missing."
         )
-
-    if not (gaps := gaps_in(_records_read(given))):
-        return []
-    if not gaps_in(given):
-        remedy = (
-            "The sources cover the run, but not in the order listed, and the GPU "
-            "model skips a record earlier than one it has read: list them in time "
-            "order."
-        )
-    else:
-        remedy = (
-            "Add the source runs that hold the missing time, or change the step's "
-            "window."
-        )
+        gaps = []
+    remedy = (
+        "Add the source runs that hold the missing time, or change the step's window."
+    )
+    problems = gaps + span_problems(given, start, end, when=when)
+    if not problems:
+        problems = order_problems(given, start, end, when=when)
+        remedy = READ_ORDER_REMEDY
+    if not problems:
+        return [], warnings
     return [
         f"The carbonate sensitivities do not cover its run ({run.start} to "
-        f"{run.end}): {'; '.join(gaps)}. {remedy}"
-    ]
+        f"{run.end}): {_first(problems)}. {remedy}"
+    ], warnings
 
 
 def workplan_findings(workplan: LiveWorkplan) -> list[StepFindings]:
@@ -431,22 +563,20 @@ def workplan_findings(workplan: LiveWorkplan) -> list[StepFindings]:
         checks: list[
             tuple[str, t.Callable[[PlannedRun], tuple[list[str], list[str]]]]
         ] = [
-            ("the number of forcing files", forcing_file_findings),
-            (
-                "the period of its carbonate sensitivities",
-                lambda planned: (sensitivity_problems(planned), []),
-            ),
+            (_FILES, forcing_file_findings),
+            ("the period of its carbonate sensitivities", sensitivity_findings),
         ]
         if isinstance(step.blueprint_path, DeferredBlueprintRef):
             checks += [
                 (
-                    "the features it switches on",
-                    lambda planned: (
-                        feature_problems(planned.settings, planned.schema),
-                        [],
-                    ),
+                    _FEATURES,
+                    lambda planned: (_deferred_feature_problems(planned), []),
                 ),
-                ("the size of its output records", _deferred_record_findings),
+                (
+                    _TRACERS,
+                    lambda planned: (_deferred_tracer_problems(planned), []),
+                ),
+                (_RECORDS, _deferred_record_findings),
             ]
         for what, check in checks:
             try:
@@ -463,5 +593,7 @@ def workplan_findings(workplan: LiveWorkplan) -> list[StepFindings]:
                 )
             )
         if problems or warnings:
-            findings.append(StepFindings(step.name, tuple(problems), tuple(warnings)))
+            # one limit can stop two checks: the tracer count stops MPDATA too
+            unique = tuple(dict.fromkeys(problems))
+            findings.append(StepFindings(step.name, unique, tuple(warnings)))
     return findings
