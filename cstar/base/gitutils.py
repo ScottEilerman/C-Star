@@ -262,15 +262,113 @@ def _resolve_local_target(local_repo: Path, checkout_target: str) -> str:
         f"refs/tags/{checkout_target}",
         checkout_target,
     ):
-        try:
-            return _run_cmd(
-                cmd=f"git rev-parse --verify --quiet {shlex.quote(ref + '^{commit}')}",
-                cwd=local_repo,
-                raise_on_error=True,
-            )
-        except RuntimeError:
-            continue
+        if commit := _find_commit(local_repo, ref):
+            return commit
     return ""
+
+
+def _find_commit(local_repo: Path, revision: str) -> str:
+    """Return the hash of the commit `revision` names in the clone at `local_repo`.
+
+    Returns
+    -------
+    str
+        The commit hash, or an empty string if the clone holds no such commit.
+    """
+    try:
+        return _run_cmd(
+            cmd=f"git rev-parse --verify --quiet {shlex.quote(revision + '^{commit}')}",
+            cwd=local_repo,
+            raise_on_error=True,
+        )
+    except RuntimeError:
+        return ""
+
+
+def _resolve_pinned_target(local_repo: Path, checkout_target: str) -> str:
+    """Resolve a tag or commit hash to a commit inside the clone at `local_repo`.
+
+    Unlike `_resolve_local_target`, this never resolves a branch, neither a local
+    one nor one of the remote: the remote's branch can have moved since the clone
+    was last refreshed.
+
+    Returns
+    -------
+    str
+        The commit hash, or an empty string if `checkout_target` is a branch, or
+        not a tag or commit that the clone holds.
+    """
+    for branch in (
+        f"refs/heads/{checkout_target}",
+        f"refs/remotes/origin/{checkout_target}",
+    ):
+        if _find_commit(local_repo, branch):
+            return ""
+
+    commit = _find_commit(local_repo, f"refs/tags/{checkout_target}")
+    if not commit and re.fullmatch(r"[0-9a-f]{7,40}", checkout_target):
+        commit = _find_commit(local_repo, checkout_target)
+    return commit
+
+
+def _local_repo_damage(local_repo: Path) -> str:
+    """Explain why the clone in `local_repo` cannot be trusted.
+
+    Reads the clone only, without the network. `git pull` can succeed in a damaged
+    clone, for one when the remote has nothing new.
+
+    Parameters
+    ----------
+    local_repo : Path
+        The path to a local directory where a git repository is cloned.
+
+    Returns
+    -------
+    str
+        A one-clause reason, or an empty string if the clone is sound.
+    """
+    try:
+        # git reads an enclosing repository when `local_repo` is not one itself
+        git_dir = _run_cmd(
+            cmd="git rev-parse --git-dir", cwd=local_repo, raise_on_error=True
+        )
+        if git_dir != ".git":
+            return "it is not a git repository"
+        # of the lock files an interrupted git command leaves, these stop a checkout
+        for name in ("index.lock", "HEAD.lock"):
+            if (lock := local_repo / ".git" / name).exists():
+                return f"an interrupted git command left {lock}"
+        if _has_local_modifications(local_repo):
+            return "it has modified files"
+    except RuntimeError as ex:
+        return f"git cannot read it: {ex}"
+
+    # The exit status adds up flags: 1 for a malformed or damaged object, 2 for a
+    # missing one, 4 for a damaged pack, and 8 to 32 for refs and indexes, which some
+    # versions of git report for a leftover lock file. From 64 up, git could not run.
+    fsck = "git fsck --no-dangling --no-progress >/dev/null 2>&1; echo $?"
+    status = int(_run_cmd(cmd=fsck, cwd=local_repo))
+    damaged = status >= 64 or bool(status & (2 | 4))
+    if status & 1 and not damaged:
+        # old repositories hold malformed objects, and a new clone would too; only
+        # `verify-pack` tells them from the damaged objects in a pack
+        verify = "find .git/objects/pack -name '*.idx' -exec git verify-pack {} +"
+        try:
+            _run_cmd(cmd=verify, cwd=local_repo, raise_on_error=True)
+        except RuntimeError:
+            damaged = True
+    return "`git fsck` finds missing or damaged objects in it" if damaged else ""
+
+
+def _remote_answers(source_repo: str) -> bool:
+    """Return `True` if git reaches the repository at the address `source_repo`."""
+    try:
+        _run_cmd(
+            cmd=f"git ls-remote {shlex.quote(source_repo)} HEAD", raise_on_error=True
+        )
+    except RuntimeError:
+        return False
+    return True
 
 
 def _local_repo_mismatch(local_repo: str | Path, checkout_target: str) -> str:
