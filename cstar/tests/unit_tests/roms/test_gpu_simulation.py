@@ -46,6 +46,7 @@ from cstar.roms.gpu_simulation import (
     gpu_make_command,
 )
 from cstar.roms.input_dataset import (
+    ROMSCarbonateSensitivity,
     ROMSForcingCorrections,
     ROMSInitialConditions,
     ROMSModelGrid,
@@ -1331,6 +1332,68 @@ class TestCdrLiteEnabled:
 
         sim.namelist_overrides = {}
         sim._validate_carbonate_sensitivity_inputs()  # CDR_LITE is off: nothing to check
+
+
+class TestSensitivityOrder:
+    """The GPU model skips a sensitivity record not later than the last it kept."""
+
+    @pytest.fixture
+    def check(self, make_simulation: SimulationFactory, tmp_path: Path) -> Any:
+        """Check a run of 2012-01-01 given files of half-day records, each over
+        `(first, last)` days after its start.
+        """
+
+        def _check(
+            *spans: tuple[int, int],
+            date: str = "2012-01-01",
+            cycle: float | None = None,
+            **lite: bool,
+        ) -> None:
+            files = []
+            for i, (first, last) in enumerate(spans):
+                path = tmp_path / f"output_cdrgas.2012010{i + 1}000000.nc"
+                times = np.arange(first, last + 0.5, 0.5)
+                attrs = {"cycle_length": cycle} if cycle else {}
+                xr.Dataset(
+                    {"ddic_dco2_time": ("time", times, attrs)},
+                    attrs={"model_reference_date": date} if date else {},
+                ).to_netcdf(path)
+                files.append(ROMSCarbonateSensitivity(location=str(path)))
+                files[-1].get(tmp_path / "staged")
+            make_simulation(
+                release=GPU_NEW_RELEASE,
+                namelist_text=V0_17_0_NAMELIST.read_text(),
+                carbonate_sensitivity=files,
+                namelist_overrides={
+                    "param_settings": {"nt_cdr_oae": 1},
+                    "cdr_lite_settings": lite,
+                },
+            )._validate_forcing_coverage()
+
+        return _check
+
+    def test_an_order_that_loses_needed_records_is_refused(self, check: Any) -> None:
+        with pytest.raises(ValueError, match=r"first record is at .*in time\s+order"):
+            check((1, 2), (0, 1))
+
+    @pytest.mark.parametrize("spans", [[(0, 1), (1, 2)], [(0, 2), (-2, 0)]])
+    def test_an_order_that_loses_nothing_needed_passes(
+        self, check: Any, spans: list[tuple[int, int]]
+    ) -> None:
+        check(*spans)
+
+    def test_a_run_that_computes_its_sensitivities_passes(self, check: Any) -> None:
+        check((1, 2), (0, 1), cdr_online_carbonate_sensitivity=True)
+
+    def test_files_without_a_reference_date_are_said_to_be_unchecked(
+        self, check: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        check((1, 2), (0, 1), date="")
+
+        assert "20120101000000.nc does not say when its records are" in caplog.text
+
+    def test_a_climatology_has_no_order(self, check: Any) -> None:
+        check((1, 2), (0, 1), cycle=365.25)
 
 
 # ---------------------------------------------------------------------------

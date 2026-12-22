@@ -26,6 +26,8 @@ import math
 import os
 import shlex
 from dataclasses import dataclass
+from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -72,8 +74,13 @@ from cstar.roms.gpu_layout import (
     suggested_writers_per_node,
     writers_per_file,
 )
-from cstar.roms.input_dataset import ROMSNestingInfo, netcdf_variable_names
+from cstar.roms.input_dataset import (
+    ROMSNestingInfo,
+    netcdf_variable_names,
+    read_time_axis,
+)
 from cstar.roms.namelist import gpu_namelist_schema_for_ref
+from cstar.roms.outputs import CarbonateSensitivityFile
 from cstar.roms.precheck import (
     check_gpu_array_sizes,
     check_gpu_features,
@@ -81,6 +88,12 @@ from cstar.roms.precheck import (
     check_gpu_tracer_count,
 )
 from cstar.roms.simulation import IOLayout, ROMSSimulation
+from cstar.roms.source_coverage import (
+    READ_ORDER_REMEDY,
+    SourceRecords,
+    date_after,
+    order_problems,
+)
 from cstar.system.manager import get_sysmgr
 
 if TYPE_CHECKING:
@@ -848,6 +861,48 @@ class ROMSGpuSimulation(ROMSSimulation):
             No warnings.
         """
         return []
+
+    def _validate_forcing_coverage(self) -> None:
+        """Refuse forcing that does not cover the run, or carbonate sensitivities
+        listed in an order that makes the GPU model skip records the run needs.
+
+        Raises
+        ------
+        ValueError
+            As the base class does, or for the order (`order_problems`).
+        """
+        super()._validate_forcing_coverage()
+        nml = self._composed_namelist()
+        if self.start_date is None or not self._reads_carbonate_sensitivity_files(nml):
+            return
+        origin, day = self.start_date, timedelta(days=1)
+        sources = []
+        for dataset in self.carbonate_sensitivity:
+            for path in dataset._working_copy_files():
+                axis = read_time_axis(path, CarbonateSensitivityFile.TIME_VARIABLE)
+                if axis is None or axis.reference is None or not axis.values:
+                    self.log.warning(
+                        f"{path.name} does not say when its records are, so the order "
+                        "of the carbonate sensitivity files was not checked"
+                    )
+                    return
+                if axis.reference.cyclic:
+                    return
+                sources.append(
+                    SourceRecords.placed(path.name, axis, axis.reference.date, origin)
+                )
+        if not sources:
+            return
+        self._derive_ntimes(nml)
+        start = ((self._roms_start() or self.start_date) - origin) / day
+        end = start + nml.time_stepping.ntimes * nml.time_stepping.dt / 86400
+        if gaps := order_problems(
+            sources, start, end, when=partial(date_after, origin)
+        ):
+            raise ValueError(
+                f"The GPU model would not read every carbonate sensitivity record this "
+                f"run needs: {'; '.join(gaps)}. {READ_ORDER_REMEDY}"
+            )
 
     def _cdr_lite_enabled(self) -> bool:
         """Whether the run has CDR_LITE tracers.
