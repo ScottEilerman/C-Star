@@ -763,6 +763,30 @@ def _stream_of(name: str) -> str | None:
     return match["stream"] if match else None
 
 
+def recorded_files(directory: Path) -> list[Path]:
+    """List the files the record beside a step's directory says it holds.
+
+    Parameters
+    ----------
+    directory : Path
+        A directory of a step, such as its `output` or `input_data`.
+
+    Returns
+    -------
+    list[Path]
+        The files, which may be missing; empty for a directory without a record.
+
+    Raises
+    ------
+    CstarError
+        If the record cannot be read.
+    """
+    step_root = directory.parent
+    record = read_step_record(step_root)
+    paths = (step_root / product.path for product in record.products) if record else ()
+    return [path for path in paths if path.parent == directory]
+
+
 def segment_stream_files(source: Path, stream: str) -> list[Path]:
     """Locate the files of one ROMS output stream in one source.
 
@@ -801,17 +825,7 @@ def segment_stream_files(source: Path, stream: str) -> list[Path]:
         raise FileNotFoundError(msg)
 
     step_root = source.parent
-    record = read_step_record(step_root)
-    listed = (
-        [
-            path
-            for path in (step_root / product.path for product in record.products)
-            if path.parent == source
-        ]
-        if record
-        else []
-    )
-    if listed:
+    if listed := recorded_files(source):
         files = sorted(path for path in listed if _stream_of(path.name) == stream)
         if not files:
             streams = sorted(
@@ -1389,6 +1403,10 @@ class OceanMetricsRunner(BlueprintRunner[OceanMetricsBlueprint]):
                 )
         else:
             restarts = find_restarts(bp.outputs) if bp.suite == MID_RUN_CHECK else []
+            if bp.gate and bp.inputs is not None:
+                # a lost file is not one the domain does without
+                folder = Path(bp.inputs.location).expanduser().resolve()
+                require_recorded_files(folder.parent, recorded_files(folder))
             argv = suite_new_argv(
                 bp,
                 name=self.request.step or bp.name,

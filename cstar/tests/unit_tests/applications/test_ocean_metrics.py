@@ -933,6 +933,30 @@ class TestTemplateSetup:
         assert argv[-2:] == ["--inputs", str(tmp_path / "inputs")]
         assert "--files" not in argv
 
+    async def test_a_recorded_input_missing_on_disk_fails_a_gating_step(
+        self, tmp_path: Path, install_om: Callable[..., FakeOceanMetrics]
+    ) -> None:
+        """Verify a gating `input-check` refuses a folder that lost a file its step
+        recorded, and one that does not gate takes it.
+        """
+        om = install_om(checks=True)
+        folder = tmp_path.resolve() / "forge" / "input_data"
+        lost = folder / "d_river.nc"
+        _write_record(folder.parent, _touch(folder / "d_grid.nc"), lost)
+        values = {"suite": "input-check", "outputs": {}, "inputs": _loc(folder)}
+        gating = _make_bp(tmp_path, gate=True, **values)
+
+        with pytest.raises(CstarError, match=r"lists d_river\.nc, which is missing"):
+            await _make_runner(gating).run()
+
+        assert om.argvs == []
+
+        await _make_runner(_make_bp(tmp_path, **values)).run()
+        _touch(lost)
+        await _make_runner(gating).run()
+
+        assert len(om.argvs) == 2
+
     async def test_the_suite_is_pointed_at_the_step(
         self, tmp_path: Path, om: FakeOceanMetrics
     ) -> None:

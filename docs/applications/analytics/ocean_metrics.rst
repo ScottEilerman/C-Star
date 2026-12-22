@@ -154,7 +154,12 @@ An input check after Forge
 
 The ``input-check`` suite reads the files Forge wrote, not model output, and it
 does not use ``outputs-from``. Put it in series and gated, so that a bad input
-stops the run before any compute is spent on it:
+stops the run before any compute is spent on it. It stops on any NetCDF file in the
+folder that is empty or cut short, and on a missing one that Forge's step recorded. A
+folder with no river file, no dated BGC boundary file or no surface physics file may be
+right for the domain, so the check reports it as not evaluated: it stops the run only
+with ``stop_on_unevaluated: true``. For a domain that has none of one kind, leave that
+setting off, or keep a suite file of your own.
 
 .. literalinclude:: ocean_metrics/input_check.yaml
    :language: yaml
