@@ -638,8 +638,8 @@ def test_cached_stager_names_the_damage_if_the_target_is_unknown(
 def test_cached_stager_completes_an_interrupted_swap(
     tmp_path: Path, upstream: Path, remote_repo_uri: str, cached_clone: Path
 ) -> None:
-    """Verify that the new clone that a killed step left aside is used, but neither an
-    old one that was replaced nor a new one that may be incomplete.
+    """Verify that the new clone that a killed step left aside is used, but not an old
+    one that was replaced.
 
     Parameters
     ----------
@@ -652,11 +652,11 @@ def test_cached_stager_completes_an_interrupted_swap(
     cached_clone : Path
         The cached clone
     """
-    # what `_replace_cache` leaves when it is killed while it clones, between its two
-    # renames, and after them
+    # what `_replace_cache` leaves when it is killed between its two renames, and after
+    # them
     complete = _contents(cached_clone)
     workspace = cached_clone.with_name(f"{cached_clone.name}.new-")
-    for killed in ("cloning/new", "swapping/old", "swapped/old"):
+    for killed in ("swapping/old", "swapped/old"):
         Path(f"{workspace}{killed}").mkdir(parents=True)
     cached_clone.rename(Path(f"{workspace}swapping/new"))
     _go_offline(upstream)
@@ -665,6 +665,32 @@ def test_cached_stager_completes_an_interrupted_swap(
 
     assert (staged.path / "README.md").read_text() == "upstream\n"
     assert _contents(cached_clone) == complete
+
+
+def test_cached_stager_leaves_an_interrupted_clone_aside(
+    tmp_path: Path, remote_repo_uri: str, cached_clone: Path
+) -> None:
+    """Verify that a new clone without an old one beside it, which may be incomplete, is
+    not used.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        A temporary path to stage the repository into
+    remote_repo_uri : str
+        URI of the repository to stage
+    cached_clone : Path
+        The cached clone
+    """
+    # what `_replace_cache` leaves when it is killed while it clones
+    interrupted = cached_clone.with_name(f"{cached_clone.name}.new-cloning") / "new"
+    interrupted.parent.mkdir()
+    cached_clone.rename(interrupted)
+
+    SourceData(remote_repo_uri, identifier="v1").stage(tmp_path / "step")
+
+    assert (interrupted / ".git").exists()
+    assert (cached_clone / ".git").exists()
 
 
 def test_cached_stager_puts_the_old_clone_back(

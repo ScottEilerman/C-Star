@@ -528,6 +528,26 @@ class TestLocalRepoDamage:
         assert not _has_local_modifications(tmp_path)
         assert "missing or damaged objects" in _local_repo_damage(tmp_path)
 
+    def test_truncated_branch_head(self, tmp_path):
+        """A damaged commit that makes `git fsck` give up, instead of reporting it with
+        one of its flags, is found.
+        """
+        _make_repo(tmp_path)
+        _git(tmp_path, "checkout", "-q", "-b", "other")
+        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "other")
+        commit = _git(tmp_path, "rev-parse", "HEAD")
+        _git(tmp_path, "checkout", "-q", "main")
+        path = tmp_path / ".git" / "objects" / commit[:2] / commit[2:]
+        content = path.read_bytes()
+        path.chmod(0o644)
+        path.write_bytes(content[: len(content) // 2])
+
+        with pytest.raises(subprocess.CalledProcessError) as fsck:
+            _git(tmp_path, "fsck", "--no-dangling")
+        assert fsck.value.returncode == 128
+        assert not _has_local_modifications(tmp_path)
+        assert "missing or damaged objects" in _local_repo_damage(tmp_path)
+
     def test_malformed_commit(self, tmp_path):
         """A commit that `git fsck` finds fault with, but that is whole, is sound."""
         head = _make_repo(tmp_path)
@@ -565,7 +585,7 @@ class TestLocalRepoDamage:
         (tmp_path / ".git" / name).touch()
         assert _local_repo_damage(tmp_path) == ""
 
-    def test_damaged_index_file(self, tmp_path):
+    def test_damaged_commit_graph(self, tmp_path):
         """Damage to a file that git can do without is not damage to the clone,
         although `git fsck` fails on it.
         """
