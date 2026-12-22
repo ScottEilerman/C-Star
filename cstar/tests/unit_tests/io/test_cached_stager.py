@@ -22,6 +22,7 @@ from cstar.io import retriever
 from cstar.io.source_data import SourceData
 from cstar.io.staged_data import StagedRepository
 from cstar.roms.external_codebase import ROMSExternalCodeBase
+from cstar.tests.unit_tests.git_repository import git
 
 if t.TYPE_CHECKING:
     from cstar.io.stager import CachedRemoteRepositoryStager as CRRS
@@ -73,18 +74,6 @@ def held_cache_lock(
         yield holder
 
 
-def _git(repo: Path, *args: str) -> str:
-    """Run git in `repo` as a test user, and return what it prints."""
-    identity = ("user.name=test", "user.email=test@example.com", "commit.gpgsign=false")
-    options = [arg for item in identity for arg in ("-c", item)]
-    return subprocess.run(
-        ["git", "-C", str(repo), *options, *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
 @pytest.fixture
 def upstream(tmp_path: Path) -> Path:
     """Return a git repository with one commit, on the branch `main`.
@@ -95,9 +84,9 @@ def upstream(tmp_path: Path) -> Path:
     repo = tmp_path / "upstream" / "c-star.git"
     repo.mkdir(parents=True)
     (repo / "README.md").write_text("upstream\n")
-    _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-q", "-m", "init")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-q", "-m", "init")
     return repo
 
 
@@ -120,7 +109,7 @@ def cached_clone(
     The clone's first commit is tagged `v1`, and its second one is the head of
     `main`. The upstream has moved on to a third since. Clones are retried at once.
     """
-    _git(upstream, "tag", "v1")
+    git(upstream, "tag", "v1")
     _commit_readme(upstream, "second\n")
     source_data = SourceData(remote_repo_uri)
     source_data.stage(tmp_path / "earlier-step")
@@ -149,7 +138,7 @@ def pull_rebase(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
 def _commit_readme(repo: Path, text: str) -> None:
     """Commit a new `README.md` to `repo`."""
     (repo / "README.md").write_text(text)
-    _git(repo, "commit", "-q", "-a", "-m", text.strip())
+    git(repo, "commit", "-q", "-a", "-m", text.strip())
 
 
 def _go_offline(upstream: Path) -> None:
@@ -306,7 +295,7 @@ def test_cached_stager_offline_uses_the_cached_clone(
     target : str
         The tag to stage, or which form of the tagged commit's hash
     """
-    commit = _git(upstream, "rev-parse", "v1")
+    commit = git(upstream, "rev-parse", "v1")
     before = _contents(cached_clone)
     _go_offline(upstream)
 
@@ -339,7 +328,7 @@ def test_codebase_setup_offline_uses_the_cached_clone(
     cached_clone : Path
         The cached clone
     """
-    commit = _git(upstream, "rev-parse", "v1")
+    commit = git(upstream, "rev-parse", "v1")
     _go_offline(upstream)
     codebase = ROMSExternalCodeBase(source_repo=remote_repo_uri, checkout_target="v1")
 
@@ -411,8 +400,8 @@ def _modify_file(clone: Path) -> None:
 def _corrupt_tagged_file(clone: Path) -> None:
     """Change a byte of the `README.md` of `v1`, which `git pull` does not read."""
     [pack] = (clone / ".git" / "objects" / "pack").glob("*.pack")
-    blob = _git(clone, "rev-parse", "v1:README.md")
-    objects = _git(clone, "verify-pack", "-v", str(pack.with_suffix(".idx")))
+    blob = git(clone, "rev-parse", "v1:README.md")
+    objects = git(clone, "verify-pack", "-v", str(pack.with_suffix(".idx")))
     [entry] = [line for line in objects.splitlines() if line.startswith(blob)]
     size, offset = (int(field) for field in entry.split()[3:5])
 
@@ -470,7 +459,7 @@ def test_cached_stager_replaces_a_damaged_clone(
         `git pull` succeeds in most of the damaged clones.
     """
     if not moved_on:
-        _git(upstream, "reset", "-q", "--hard", "HEAD~1")
+        git(upstream, "reset", "-q", "--hard", "HEAD~1")
     mode = stat.S_IMODE(cached_clone.stat().st_mode)
     damage(cached_clone)
 
@@ -550,9 +539,9 @@ def test_cached_stager_replaces_a_clone_that_cannot_be_refreshed(
     cached_clone : Path
         The cached clone
     """
-    _git(upstream, "reset", "-q", "--hard", "v1")
+    git(upstream, "reset", "-q", "--hard", "v1")
     _commit_readme(upstream, "rewritten\n")
-    _git(upstream, "tag", "-f", "v1")
+    git(upstream, "tag", "-f", "v1")
 
     staged = SourceData(remote_repo_uri, identifier="v1").stage(tmp_path / "step")
 
@@ -586,17 +575,17 @@ def test_cached_stager_stages_a_rewritten_branch_as_the_remote_has_it(
     new_commit : bool
         Whether the remote's branch has a new commit in place of those it dropped
     """
-    _git(upstream, "reset", "-q", "--hard", "v1")
+    git(upstream, "reset", "-q", "--hard", "v1")
     if new_commit:
         (upstream / "other.txt").write_text("merges without a conflict\n")
-        _git(upstream, "add", "other.txt")
-        _git(upstream, "commit", "-q", "-m", "rewritten")
+        git(upstream, "add", "other.txt")
+        git(upstream, "commit", "-q", "-m", "rewritten")
 
     staged = SourceData(remote_repo_uri, identifier="main").stage(tmp_path / "step")
 
-    head = _git(upstream, "rev-parse", "HEAD")
-    assert _git(staged.path, "rev-parse", "HEAD") == head
-    assert _git(cached_clone, "rev-parse", "HEAD") == head
+    head = git(upstream, "rev-parse", "HEAD")
+    assert git(staged.path, "rev-parse", "HEAD") == head
+    assert git(cached_clone, "rev-parse", "HEAD") == head
 
 
 @pytest.mark.usefixtures("pull_rebase")
@@ -618,8 +607,8 @@ def test_cached_stager_keeps_a_commit_that_the_remote_has_dropped(
     cached_clone : Path
         The cached clone
     """
-    commit = _git(cached_clone, "rev-parse", "HEAD")
-    _git(upstream, "reset", "-q", "--hard", "v1")
+    commit = git(cached_clone, "rev-parse", "HEAD")
+    git(upstream, "reset", "-q", "--hard", "v1")
     _commit_readme(upstream, "rewritten\n")
     before = _contents(cached_clone)
 
@@ -804,7 +793,7 @@ def test_cached_stager_fills_an_empty_cache_directory(
     source_data = SourceData(remote_repo_uri, identifier="main")
     cache_path = t.cast("CRRS", source_data.stager)._get_cache_path()
     cache_path.mkdir(parents=True)
-    _git(cache_home, "init", "-q")
+    git(cache_home, "init", "-q")
 
     with mock.patch("cstar.io.retriever._pull") as mock_pull:
         staged = source_data.stage(tmp_path / "step")

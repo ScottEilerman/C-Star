@@ -24,6 +24,7 @@ from cstar.base.gitutils import (
     require_codebase_url,
     require_git,
 )
+from cstar.tests.unit_tests.git_repository import git
 
 
 def _make_repo(path: Path) -> str:
@@ -443,17 +444,6 @@ class TestLocalRepoMismatch:
         assert not list(tmp_path.glob("pwned*"))
 
 
-def _git(repo: Path, *args: str) -> str:
-    """Run git in `repo` as a test user, and return what it prints."""
-    return subprocess.run(
-        ["git", "-c", "user.email=test@example.com", "-c", "user.name=Test", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
 class TestResolvePinnedTarget:
     """Tests for `_resolve_pinned_target` against a real clone in `tmp_path`."""
 
@@ -463,11 +453,11 @@ class TestResolvePinnedTarget:
         upstream = tmp_path / "upstream"
         upstream.mkdir()
         _make_repo(upstream)
-        _git(upstream, "tag", "v1")
-        _git(upstream, "tag", "-a", "v2", "-m", "msg")
-        _git(upstream, "tag", "other")
-        _git(upstream, "branch", "other")
-        _git(tmp_path, "clone", "-q", str(upstream), "clone")
+        git(upstream, "tag", "v1")
+        git(upstream, "tag", "-a", "v2", "-m", "msg")
+        git(upstream, "tag", "other")
+        git(upstream, "branch", "other")
+        git(tmp_path, "clone", "-q", str(upstream), "clone")
         return tmp_path / "clone"
 
     @pytest.mark.parametrize("tag", ["v1", "v2"])
@@ -512,7 +502,7 @@ class TestLocalRepoDamage:
     def test_missing_object(self, tmp_path):
         """A missing file version is found, though git reports a clean checkout."""
         _make_repo(tmp_path)
-        blob = _git(tmp_path, "rev-parse", "HEAD:file.txt")
+        blob = git(tmp_path, "rev-parse", "HEAD:file.txt")
         (tmp_path / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
         assert not _has_local_modifications(tmp_path)
         assert "missing or damaged objects" in _local_repo_damage(tmp_path)
@@ -520,7 +510,7 @@ class TestLocalRepoDamage:
     def test_truncated_object(self, tmp_path):
         """A file version that was not written in full is found."""
         _make_repo(tmp_path)
-        blob = _git(tmp_path, "rev-parse", "HEAD:file.txt")
+        blob = git(tmp_path, "rev-parse", "HEAD:file.txt")
         path = tmp_path / ".git" / "objects" / blob[:2] / blob[2:]
         content = path.read_bytes()
         path.chmod(0o644)
@@ -533,17 +523,17 @@ class TestLocalRepoDamage:
         one of its flags, is found.
         """
         _make_repo(tmp_path)
-        _git(tmp_path, "checkout", "-q", "-b", "other")
-        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "other")
-        commit = _git(tmp_path, "rev-parse", "HEAD")
-        _git(tmp_path, "checkout", "-q", "main")
+        git(tmp_path, "checkout", "-q", "-b", "other")
+        git(tmp_path, "commit", "-q", "--allow-empty", "-m", "other")
+        commit = git(tmp_path, "rev-parse", "HEAD")
+        git(tmp_path, "checkout", "-q", "main")
         path = tmp_path / ".git" / "objects" / commit[:2] / commit[2:]
         content = path.read_bytes()
         path.chmod(0o644)
         path.write_bytes(content[: len(content) // 2])
 
         with pytest.raises(subprocess.CalledProcessError) as fsck:
-            _git(tmp_path, "fsck", "--no-dangling")
+            git(tmp_path, "fsck", "--no-dangling")
         assert fsck.value.returncode == 128
         assert not _has_local_modifications(tmp_path)
         damage = _local_repo_damage(tmp_path)
@@ -552,16 +542,16 @@ class TestLocalRepoDamage:
     def test_malformed_commit(self, tmp_path):
         """A commit that `git fsck` finds fault with, but that is whole, is sound."""
         head = _make_repo(tmp_path)
-        commit = _git(tmp_path, "cat-file", "commit", head)
+        commit = git(tmp_path, "cat-file", "commit", head)
         zone = commit.splitlines()[1].split()[-1]
         (tmp_path / "commit").write_text(commit.replace(f" {zone}\n", " bad\n") + "\n")
-        malformed = _git(
+        malformed = git(
             tmp_path, "hash-object", "-t", "commit", "-w", "--literally", "commit"
         )
-        _git(tmp_path, "update-ref", "refs/heads/main", malformed)
+        git(tmp_path, "update-ref", "refs/heads/main", malformed)
 
         with pytest.raises(subprocess.CalledProcessError) as fsck:
-            _git(tmp_path, "fsck", "--no-dangling")
+            git(tmp_path, "fsck", "--no-dangling")
         assert fsck.value.returncode == 1
         assert _local_repo_damage(tmp_path) == ""
 
@@ -591,7 +581,7 @@ class TestLocalRepoDamage:
         although `git fsck` fails on it.
         """
         _make_repo(tmp_path)
-        _git(tmp_path, "commit-graph", "write", "--reachable")
+        git(tmp_path, "commit-graph", "write", "--reachable")
         graph = tmp_path / ".git" / "objects" / "info" / "commit-graph"
         graph.chmod(0o644)
         data = bytearray(graph.read_bytes())
@@ -599,7 +589,7 @@ class TestLocalRepoDamage:
         graph.write_bytes(data)
 
         with pytest.raises(subprocess.CalledProcessError):
-            _git(tmp_path, "fsck", "--no-dangling")
+            git(tmp_path, "fsck", "--no-dangling")
         assert _local_repo_damage(tmp_path) == ""
 
     def test_modified_file(self, tmp_path):
