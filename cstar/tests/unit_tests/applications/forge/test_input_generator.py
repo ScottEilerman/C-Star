@@ -22,6 +22,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
@@ -33,7 +34,12 @@ import xarray as xr
 import cstar.applications.ucla_roms.models as cstar_models
 from cstar.applications.forge import models as forge_models
 from cstar.applications.forge import source_datasets
-from cstar.applications.forge.blueprint import CarbonateSensitivitySpec, NestedChild
+from cstar.applications.forge.blueprint import (
+    CarbonateSensitivitySpec,
+    Forcing,
+    NestedChild,
+)
+from cstar.applications.forge.engine import sources_to_forcing_override
 from cstar.applications.forge.glorys_subchunk import (
     SubchunkUnsupportedError,
     build_ref_for_files,
@@ -2206,6 +2212,42 @@ class TestRomsInputGeneratorGeneration:
             )
             > 0
         )
+
+    @patch("cstar.applications.forge.input_generator.rt.RiverForcing")
+    def test_river_item_options_reach_roms_tools(
+        self, mock_rf_class, sample_roms_input_generator, tmp_path
+    ):
+        """An option set in a river item's ``options`` is passed to roms-tools as
+        its own argument, unchanged.
+        """
+        river_path = tmp_path / "river.nc"
+        river_path.touch()
+        mock_rf_class.return_value.save.return_value = river_path
+        mock_rf_class.return_value.ds = xr.Dataset(
+            {
+                "river_volume": (["nriver", "time"], np.ones((5, 10))),
+                "river_tracer": (["nriver", "time", "tracer"], np.ones((5, 10, 3))),
+            }
+        )
+        forcing = Forcing.model_validate(
+            {
+                "river": [
+                    {
+                        "source": {"name": "DAI"},
+                        "options": {"spread_cells": {"Amazon": 17}},
+                    }
+                ]
+            }
+        )
+        override = sources_to_forcing_override(SimpleNamespace(forcing=forcing))
+
+        sample_roms_input_generator._generate_river_forcing(
+            key="forcing.river", **override["forcing"]["river"][0]
+        )
+
+        passed = mock_rf_class.call_args.kwargs
+        assert passed["spread_cells"] == {"Amazon": 17}
+        assert "options" not in passed
 
     @patch("cstar.applications.forge.input_generator.rt.RiverForcing")
     def test_generate_river_forcing_rejects_a_ts_only_river_for_marbl(

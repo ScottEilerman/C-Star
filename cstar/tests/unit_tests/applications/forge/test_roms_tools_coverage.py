@@ -199,6 +199,10 @@ _SKIP = {
         "min_discharge_m3s",
         "convention",  # rt 5.5.0 myroms (Rutgers) output; Forge builds UCLA-ROMS only
         "myroms_point_source",  # rt 5.5.0 myroms-only river source type
+        # Number of coastal cells each named river is spread over (None = one cell).
+        # Reachable through the ``options`` passthrough; a typed field is a
+        # follow-up for the same reason as ``min_discharge_m3s``.
+        "spread_cells",
     },
     "Grid": {
         "verbose",  # debug/dev only
