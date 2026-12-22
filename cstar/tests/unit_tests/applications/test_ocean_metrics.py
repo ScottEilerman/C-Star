@@ -2749,6 +2749,17 @@ class TestStreamFiles:
         with pytest.raises(CstarError, match=r"output_avg\.20120101000000\.nc"):
             segment_stream_files(output, "avg")
 
+    def test_a_link_to_a_missing_file_is_not_left_out(self, tmp_path: Path) -> None:
+        """Verify a dangling link of the stream is listed, so that the check says that
+        its file cannot be read.
+        """
+        output = _stream_segment(tmp_path.resolve(), "seg-01", (1, 2), record=False)
+        link = output / "output_avg.20120102000000.nc"
+        link.unlink()
+        link.symlink_to(tmp_path / "gone.nc")
+
+        assert link in segment_stream_files(output.resolve(), "avg")
+
     def test_a_directory_without_a_record_is_searched_by_name(
         self, tmp_path: Path
     ) -> None:

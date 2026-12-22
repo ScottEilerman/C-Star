@@ -843,7 +843,8 @@ def segment_stream_files(source: Path, stream: str) -> list[Path]:
     files = sorted(
         path
         for path in source.iterdir()
-        if path.is_file() and _stream_of(path.name) == stream
+        # not `is_file()`: a link whose target is gone is a file that is missing
+        if not path.is_dir() and _stream_of(path.name) == stream
     )
     if not files:
         msg = f"No `{stream}` files in {source}"
