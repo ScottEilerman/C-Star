@@ -167,6 +167,20 @@ class _ConfigWithLimits(_ConfigToday):
     limits: str | None = None
 
 
+@dataclasses.dataclass
+class _RecordToday:
+    """A `CheckRecord` of a release that gives no cause."""
+
+    level: str | None = None
+
+
+@dataclasses.dataclass
+class _RecordWithCause(_RecordToday):
+    """A `CheckRecord` of a release that says why a check gave no verdict."""
+
+    cause: str | None = None
+
+
 def _flag(argv: Sequence[str], name: str) -> str:
     """Return the value following a flag in an argv."""
     return argv[argv.index(name) + 1]
@@ -253,20 +267,31 @@ def _module(name: str, *, package: bool = False) -> types.ModuleType:
 
 
 def _install(
-    monkeypatch: pytest.MonkeyPatch, *, limits: bool = False, checks: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    limits: bool = False,
+    checks: bool = False,
+    cause: bool | None = None,
 ) -> FakeOceanMetrics:
-    """Put a fake `ocean_metrics` package in `sys.modules`."""
+    """Put a fake `ocean_metrics` package in `sys.modules`.
+
+    Its check records have a `cause` when `cause` says so, by default when the
+    release returns check records at all.
+    """
     fake = FakeOceanMetrics(limits=limits, checks=checks)
     package = _module("ocean_metrics", package=True)
     suites = _module("ocean_metrics.suites", package=True)
     new = _module("ocean_metrics.suites.new")
     run = _module("ocean_metrics.suites.run")
     config = _module("ocean_metrics.config")
+    records = _module("ocean_metrics.checks")
+    has_cause = checks if cause is None else cause
+    records.CheckRecord = _RecordWithCause if has_cause else _RecordToday  # type: ignore[attr-defined]
     new.main = fake.new_main  # type: ignore[attr-defined]
     run.run_suite = fake.run_suite  # type: ignore[attr-defined]
     run.SuiteResult = _ResultWithChecks if checks else _ResultToday  # type: ignore[attr-defined]
     config.SuiteConfig = _ConfigWithLimits if limits else _ConfigToday  # type: ignore[attr-defined]
-    for module in (package, suites, new, run, config):
+    for module in (package, suites, new, run, config, records):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return fake
 
@@ -275,8 +300,10 @@ def _install(
 def install_om(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeOceanMetrics]:
     """Return a function that installs the fake package, with the API it is given."""
 
-    def install(*, limits: bool = False, checks: bool = False) -> FakeOceanMetrics:
-        return _install(monkeypatch, limits=limits, checks=checks)
+    def install(
+        *, limits: bool = False, checks: bool = False, cause: bool | None = None
+    ) -> FakeOceanMetrics:
+        return _install(monkeypatch, limits=limits, checks=checks, cause=cause)
 
     return install
 
@@ -401,9 +428,11 @@ def _write_record(step_root: Path, *paths: Path) -> None:
     write_step_record(step_root, record)
 
 
-def _check(level: Any, ident: str = "c1", message: str = "boom") -> dict[str, Any]:
+def _check(
+    level: Any, ident: str = "c1", message: str = "boom", **extra: Any
+) -> dict[str, Any]:
     """Build a check record held as a mapping."""
-    return {"id": ident, "level": level, "message": message}
+    return {"id": ident, "level": level, "message": message, **extra}
 
 
 # ----------------------------------------------------------------------------
@@ -904,6 +933,30 @@ class TestTemplateSetup:
         assert argv[-2:] == ["--inputs", str(tmp_path / "inputs")]
         assert "--files" not in argv
 
+    async def test_a_recorded_input_missing_on_disk_fails_a_gating_step(
+        self, tmp_path: Path, install_om: Callable[..., FakeOceanMetrics]
+    ) -> None:
+        """Verify a gating `input-check` refuses a folder that lost a file its step
+        recorded, and one that does not gate takes it.
+        """
+        om = install_om(checks=True)
+        folder = tmp_path.resolve() / "forge" / "input_data"
+        lost = folder / "d_river.nc"
+        _write_record(folder.parent, _touch(folder / "d_grid.nc"), lost)
+        values = {"suite": "input-check", "outputs": {}, "inputs": _loc(folder)}
+        gating = _make_bp(tmp_path, gate=True, **values)
+
+        with pytest.raises(CstarError, match=r"lists d_river\.nc, which is missing"):
+            await _make_runner(gating).run()
+
+        assert om.argvs == []
+
+        await _make_runner(_make_bp(tmp_path, **values)).run()
+        _touch(lost)
+        await _make_runner(gating).run()
+
+        assert len(om.argvs) == 2
+
     async def test_the_suite_is_pointed_at_the_step(
         self, tmp_path: Path, om: FakeOceanMetrics
     ) -> None:
@@ -1387,9 +1440,7 @@ class TestJudge:
         outcome = judge(result, gate=True, stop_on_unevaluated=True)
 
         assert outcome.failed
-        assert (
-            "0 stop-level problem(s) and 1 unevaluated record(s)" in outcome.errors[0]
-        )
+        assert "1 unevaluated record(s)" in outcome.errors[0]
         assert not judge(result, gate=True, stop_on_unevaluated=False).failed
 
     def test_the_message_names_unevaluated_only_when_there_are_some(self) -> None:
@@ -1449,23 +1500,10 @@ class TestJudge:
 
         assert outcome.warnings == ("report: {'level': 'report', 'extra': 1}",)
 
-    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
-    def test_a_gate_without_a_verdict_warns_that_it_has_no_effect(
-        self, om: FakeOceanMetrics, stop_on_unevaluated: bool
-    ) -> None:
-        """Verify a gating step under a release without check records says so, and
-        does not fail, with or without `stop_on_unevaluated`.
-        """
-        outcome = judge(
-            om.make_result(), gate=True, stop_on_unevaluated=stop_on_unevaluated
-        )
-
-        assert not outcome.failed
-        assert len(outcome.warnings) == 1
-        assert outcome.warnings[0].startswith("gate: true has no effect")
-
     def test_no_gate_without_a_verdict_says_nothing(self, om: FakeOceanMetrics) -> None:
-        """Verify a step that does not gate gets no `no effect` warning."""
+        """Verify a step that does not gate completes without a warning when the result
+        has no check records.
+        """
         assert (
             judge(om.make_result(), gate=False, stop_on_unevaluated=False).warnings
             == ()
@@ -1479,6 +1517,160 @@ class TestJudge:
 
         assert outcome.warnings[0].startswith("ocean-metrics exit code 3")
         assert outcome.warnings[-1] == "report: r: m"
+
+
+class TestJudgeCause:
+    """`judge` reads why a check gave no verdict from the record's `cause`."""
+
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    def test_a_fault_fails_the_gate_whatever_the_field_says(
+        self, stop_on_unevaluated: bool
+    ) -> None:
+        """Verify a fault fails a gating step, counted and described apart from
+        unevaluated records, with a fix that names neither the limits nor the field.
+        """
+        result = _ResultWithChecks(
+            checks=[_check("unevaluated", "f1", "empty file", cause="fault")]
+        )
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+
+        assert outcome.failed
+        assert outcome.errors == (
+            "The check found 1 check(s) that could not "
+            "be judged, and the step gates the run, so the steps that depend on it "
+            "are cancelled. To go on, fix what the records below name or set "
+            "`gate: false`, and resubmit the run.",
+            "could not be judged: f1: empty file",
+        )
+        assert outcome.warnings == ()
+
+    def test_a_fault_without_the_gate_warns(self) -> None:
+        """Verify a fault only warns when the step does not gate."""
+        result = _ResultWithChecks(
+            checks=[_check("unevaluated", "f1", "no file", cause="fault")]
+        )
+
+        outcome = judge(result, gate=False, stop_on_unevaluated=False)
+
+        assert not outcome.failed
+        assert outcome.warnings == ("could not be judged: f1: no file",)
+
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    def test_a_check_not_yet_due_never_fails_and_is_named(
+        self, stop_on_unevaluated: bool
+    ) -> None:
+        """Verify a not-due record completes a gating step and is logged with what
+        it waits for.
+        """
+        result = _ResultWithChecks(
+            checks=[_check("unevaluated", "health.step", "needs 4", cause="not_due")]
+        )
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+
+        assert not outcome.failed
+        assert outcome.warnings == ("not yet due: health.step: needs 4",)
+
+    def test_a_fault_beside_a_check_not_yet_due_fails_and_logs_both(self) -> None:
+        """Verify the not-due record is still logged by a step a fault fails."""
+        result = _ResultWithChecks(
+            checks=[
+                _check("unevaluated", "n1", "needs 4", cause="not_due"),
+                _check("unevaluated", "f1", "empty", cause="fault"),
+            ]
+        )
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=False)
+
+        assert outcome.failed
+        assert outcome.errors[1:] == ("could not be judged: f1: empty",)
+        assert outcome.warnings == ("not yet due: n1: needs 4",)
+
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    def test_a_cause_the_application_does_not_know_is_a_fault(
+        self, stop_on_unevaluated: bool
+    ) -> None:
+        """Verify a cause of a later ocean-metrics fails the gate like a fault."""
+        result = _ResultWithChecks(checks=[_check("unevaluated", cause="other")])
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+
+        assert outcome.failed
+        assert outcome.errors[1:] == ("could not be judged: c1: boom",)
+
+    @pytest.mark.parametrize("extra", [{}, {"cause": None}])
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    def test_without_a_cause_the_field_decides(
+        self, extra: dict[str, Any], stop_on_unevaluated: bool
+    ) -> None:
+        """Verify a record with no cause fails a gating step only with
+        `stop_on_unevaluated`.
+        """
+        result = _ResultWithChecks(checks=[_check("unevaluated", **extra)])
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+
+        assert outcome.failed == stop_on_unevaluated
+        lines = outcome.errors[1:] if stop_on_unevaluated else outcome.warnings
+        assert lines == ("could not evaluate: c1: boom",)
+
+    @pytest.mark.parametrize("cause", ["fault", "not_due"])
+    def test_a_stop_with_a_cause_is_a_stop(self, cause: str) -> None:
+        """Verify the cause does not change how a stop record is read."""
+        result = _ResultWithChecks(checks=[_check("stop", cause=cause)])
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=False)
+
+        assert outcome.failed
+        assert outcome.errors[1:] == ("stop: c1: boom",)
+        assert "stop-level problem(s), and the step gates the run" in outcome.errors[0]
+
+    def test_enum_causes_and_records_held_as_objects_are_read(self) -> None:
+        """Verify an enum member cause reads as its value, on an attribute record."""
+        Cause = enum.Enum("Cause", {"FAULT": "fault", "NOT_DUE": "not_due"})
+        records = [
+            types.SimpleNamespace(
+                id=ident, level="unevaluated", message="m", cause=cause
+            )
+            for ident, cause in (("f1", Cause.FAULT), ("n1", Cause.NOT_DUE))
+        ]
+
+        outcome = judge(
+            _ResultWithChecks(checks=records), gate=True, stop_on_unevaluated=False
+        )
+
+        assert outcome.errors[1:] == ("could not be judged: f1: m",)
+        assert outcome.warnings == ("not yet due: n1: m",)
+
+    def test_each_kind_is_counted_apart(self) -> None:
+        """Verify the message lists stops, faults, and unevaluated records, and how
+        to go on for each.
+        """
+        result = _ResultWithChecks(
+            checks=[
+                _check("unevaluated", "u1", "nan"),
+                _check("unevaluated", "f1", "empty", cause="fault"),
+                _check("stop", "s1", "bad"),
+            ]
+        )
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=True)
+
+        assert outcome.errors[0].startswith(
+            "The check found 1 stop-level problem(s), 1 check(s) that could not be "
+            "judged, and 1 unevaluated record(s), and the step gates the run"
+        )
+        assert (
+            "To go on, fix what the records below name, change the limits file, or "
+            "set `gate: false`, and resubmit" in outcome.errors[0]
+        )
+        assert "stop_on_unevaluated" not in outcome.errors[0]
+        assert outcome.errors[1:] == (
+            "stop: s1: bad",
+            "could not be judged: f1: empty",
+            "could not evaluate: u1: nan",
+        )
 
 
 class TestRunnerOutcome:
@@ -1526,6 +1718,30 @@ class TestRunnerOutcome:
         assert list(runner.result.errors) == []
         assert any(f"exit code {code}" in line for line in warnings_logged)
         assert any("Hovmoller" in line for line in warnings_logged)
+
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    @pytest.mark.parametrize("checks", [False, True])
+    async def test_a_gate_without_a_usable_verdict_fails_before_the_suite(
+        self,
+        tmp_path: Path,
+        install_om: Callable[..., FakeOceanMetrics],
+        checks: bool,
+        stop_on_unevaluated: bool,
+    ) -> None:
+        """Verify the step refuses a gate its release cannot serve (no check
+        records, or records without a cause) before writing or running a suite.
+        """
+        fake = install_om(checks=checks, cause=False)
+        runner = _make_runner(
+            _make_bp(tmp_path, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+        )
+
+        await runner._on_iteration()
+
+        assert runner.result.state.status == ExecutionStatus.FAILED
+        assert app.NO_VERDICT_MESSAGE in _errors(runner)
+        assert fake.argvs == []
+        assert fake.run_paths == []
 
     @pytest.mark.parametrize("code", [1, 2])
     async def test_a_suite_that_is_not_written_fails_the_step(
@@ -1639,24 +1855,18 @@ class TestRunnerOutcome:
         assert runner.result.state.status == ExecutionStatus.FAILED
         assert "1 unevaluated record(s)" in _errors(runner)
 
-    @pytest.mark.parametrize("gate", [True, False])
-    async def test_a_gate_without_a_verdict_has_no_effect(
-        self,
-        tmp_path: Path,
-        om: FakeOceanMetrics,
-        warnings_logged: list[str],
-        gate: bool,
+    async def test_no_gate_without_a_verdict_completes_in_silence(
+        self, tmp_path: Path, om: FakeOceanMetrics, warnings_logged: list[str]
     ) -> None:
-        """Verify a gating step under a release without check records completes and
-        says the gate has no effect, and a step that does not gate says nothing.
+        """Verify a step that does not gate completes under a release without check
+        records, and says nothing about a gate.
         """
-        runner = _make_runner(_make_bp(tmp_path, gate=gate))
+        runner = _make_runner(_make_bp(tmp_path))
 
         await self._run(runner)
 
         assert runner.result.state.status == ExecutionStatus.COMPLETED
-        said = [line for line in warnings_logged if "gate: true has no effect" in line]
-        assert len(said) == (1 if gate else 0)
+        assert warnings_logged == [EXPERIMENTAL_MESSAGE]
 
 
 # ----------------------------------------------------------------------------
@@ -1884,6 +2094,51 @@ class TestPackageMissing:
 
         assert len(problems) == 1
         assert problems[0].startswith("gate: true needs a verdict")
+
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    def test_a_gate_without_a_cause_is_a_problem(
+        self,
+        tmp_path: Path,
+        install_om: Callable[..., FakeOceanMetrics],
+        stop_on_unevaluated: bool,
+    ) -> None:
+        """Verify a gate is refused under a release whose records give no cause,
+        whatever `stop_on_unevaluated` says.
+        """
+        install_om(checks=True, cause=False)
+        bp = _make_bp(tmp_path, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+
+        problems = OceanMetricsApplication().blueprint_problems(bp)
+
+        assert list(problems) == [app.NO_VERDICT_MESSAGE]
+
+    def test_checks_that_do_not_import_give_no_verdict(
+        self,
+        tmp_path: Path,
+        install_om: Callable[..., FakeOceanMetrics],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a gate is refused, without a traceback, when `ocean_metrics.checks`
+        does not import.
+        """
+        install_om(checks=True)
+        monkeypatch.setitem(sys.modules, "ocean_metrics.checks", None)
+
+        problems = OceanMetricsApplication().blueprint_problems(
+            _make_bp(tmp_path, gate=True)
+        )
+
+        assert list(problems) == [app.NO_VERDICT_MESSAGE]
+
+    def test_no_gate_needs_no_cause(
+        self, tmp_path: Path, install_om: Callable[..., FakeOceanMetrics]
+    ) -> None:
+        """Verify a step that does not gate asks for no cause."""
+        install_om(checks=True, cause=False)
+
+        assert (
+            list(OceanMetricsApplication().blueprint_problems(_make_bp(tmp_path))) == []
+        )
 
     @pytest.mark.parametrize("kind", ["dataclass", "pydantic", "property"])
     def test_a_gate_with_a_verdict_is_no_problem(
@@ -2493,6 +2748,17 @@ class TestStreamFiles:
 
         with pytest.raises(CstarError, match=r"output_avg\.20120101000000\.nc"):
             segment_stream_files(output, "avg")
+
+    def test_a_link_to_a_missing_file_is_not_left_out(self, tmp_path: Path) -> None:
+        """Verify a dangling link of the stream is listed, so that the check says that
+        its file cannot be read.
+        """
+        output = _stream_segment(tmp_path.resolve(), "seg-01", (1, 2), record=False)
+        link = output / "output_avg.20120102000000.nc"
+        link.unlink()
+        link.symlink_to(tmp_path / "gone.nc")
+
+        assert link in segment_stream_files(output.resolve(), "avg")
 
     def test_a_directory_without_a_record_is_searched_by_name(
         self, tmp_path: Path
@@ -3636,7 +3902,8 @@ pages:
 """A suite file whose sources are named as the keys of `GPU_STREAMS`."""
 GPU_CHECK_MODULE = """\
 def daily_means():
-    return [{{"id": "gpu.daily_means", "level": "{level}", "message": "the means"}}]
+    return [{{"id": "gpu.daily_means", "level": "{level}", "message": "the means",
+             "cause": {cause}}}]
 """
 """A project check module: its page function returns one record of `level`."""
 
@@ -3671,12 +3938,14 @@ class TestGateOnGpuOutput:
         tmp_path: Path,
         bp_templates_dir: Path,
         install_om: Callable[..., FakeOceanMetrics],
-    ) -> Callable[[str, bool], LiveWorkplan]:
+    ) -> Callable[..., LiveWorkplan]:
         """Build a GPU month, a gated check of its `avg` and `cdr` means whose
         `check:` page returns a record of the given level, and the next month.
         """
 
-        def build(level: str, stop_on_unevaluated: bool) -> LiveWorkplan:
+        def build(
+            level: str, stop_on_unevaluated: bool, cause: str | None = None
+        ) -> LiveWorkplan:
             month = _segment(
                 tmp_path,
                 bp_templates_dir,
@@ -3687,7 +3956,7 @@ class TestGateOnGpuOutput:
                 outputs=GPU_OUTPUTS,
             )
             module = f"gpu_checks_{tmp_path.name}".replace("-", "_")
-            code = GPU_CHECK_MODULE.format(level=level)
+            code = GPU_CHECK_MODULE.format(level=level, cause=repr(cause))
             folder = _touch(tmp_path / "checks" / f"{module}.py", code).parent
             suite = _touch(tmp_path / "suite.yaml", GPU_SUITE.format(module=module))
             check = _check_step(
@@ -3764,7 +4033,7 @@ class TestGateOnGpuOutput:
 
     async def test_a_stop_in_the_gpu_means_fails_the_step_and_holds_the_next(
         self,
-        chain: Callable[[str, bool], LiveWorkplan],
+        chain: Callable[..., LiveWorkplan],
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -3787,7 +4056,7 @@ class TestGateOnGpuOutput:
 
     async def test_an_unevaluated_check_passes_the_gate_without_the_field(
         self,
-        chain: Callable[[str, bool], LiveWorkplan],
+        chain: Callable[..., LiveWorkplan],
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -3803,7 +4072,7 @@ class TestGateOnGpuOutput:
 
     async def test_an_unevaluated_check_fails_the_gate_with_the_field(
         self,
-        chain: Callable[[str, bool], LiveWorkplan],
+        chain: Callable[..., LiveWorkplan],
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -3815,7 +4084,40 @@ class TestGateOnGpuOutput:
         )
 
         assert runner.outcome == ExecutionStatus.FAILED
-        assert "0 stop-level problem(s) and 1 unevaluated record(s)" in _errors(runner)
+        assert "1 unevaluated record(s)" in _errors(runner)
         assert not next_ran
         sentinel = StateRepository.sentinel_path("month-02")
         assert f"status: {Status.Failed.value}" in sentinel.read_text()
+
+    async def test_a_fault_fails_the_gate_without_the_field(
+        self,
+        chain: Callable[..., LiveWorkplan],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a fault fails the check, and the next month is aborted, without
+        `stop_on_unevaluated`.
+        """
+        runner, next_ran = await self._drive(
+            chain("unevaluated", False, "fault"), tmp_path, monkeypatch
+        )
+
+        assert runner.outcome == ExecutionStatus.FAILED
+        assert "1 check(s) that could not be judged" in _errors(runner)
+        assert not next_ran
+
+    async def test_a_check_not_yet_due_passes_the_gate_with_the_field(
+        self,
+        chain: Callable[..., LiveWorkplan],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify a not-due record completes the check, and the next month runs,
+        with `stop_on_unevaluated`.
+        """
+        runner, next_ran = await self._drive(
+            chain("unevaluated", True, "not_due"), tmp_path, monkeypatch
+        )
+
+        assert runner.outcome == ExecutionStatus.COMPLETED
+        assert next_ran

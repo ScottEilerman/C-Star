@@ -15,14 +15,19 @@ segment's restarts. seg-B waits for the check, so the check can hold the chain.
   ``context`` and is judged by the limits; edited after a stop, the new code runs.
 - ``suite: mid-run-check`` writes its suite with ``ocean-metrics-suite new`` and runs
   every page of the shipped template.
+- A check that is not yet due (too few restarts) lets seg-B run, even with
+  ``stop_on_unevaluated``, and the log names it.
+- A check whose restarts are empty or missing fails with ``gate: true``, with or
+  without ``stop_on_unevaluated``, and also when it is run again after a passing run
+  left its catalog behind.
 
 The segments are stand-ins, so the restarts are read from a directory the test
 writes, not from a step's record (``outputs`` is a static path). A real segment's
 record lookup, and averaged output, are covered by runs of ROMS, not here.
 
 The module skips where ocean-metrics is not installed, or where the installed release
-reports no verdict or reads no limits file, which ocean-metrics 0.2.0 adds (CI installs
-the release C-Star's ``ocean-metrics`` extra names).
+reports no verdict with the ``cause`` of a check record, or reads no limits file (CI
+installs the release C-Star's ``ocean-metrics`` extra names).
 The ``mid-run-check`` case also needs a checkout of ocean-metrics, whose test fixture
 builds the observation catalogs the template's pages read: name it with
 ``CSTAR_IT_OCEAN_METRICS_SRC``.
@@ -70,8 +75,8 @@ except CstarError as ex:
     pytest.skip(str(ex), allow_module_level=True)
 if not (_OM.gives_verdict and _OM.reads_limits):
     pytest.skip(
-        "the installed ocean-metrics reports no verdict or reads no limits file; "
-        "these tests need ocean-metrics 0.2.0",
+        "the installed ocean-metrics reads no limits file, or reports no verdict "
+        "with a cause on each check record",
         allow_module_level=True,
     )
 
@@ -816,6 +821,261 @@ def test_a_project_check_reads_context_and_its_fix_runs(
         assert checks["verdict"] == "pass", checks
     finally:
         run.kill()
+
+
+# ---------------------------------------------------------------------------------
+# A check without a verdict: not yet due, or files that cannot be read
+# ---------------------------------------------------------------------------------
+
+
+def write_segment(root: Path, grid: Path, *, good: int, empty: int = 0) -> Segment:
+    """Write a segment of its own: `good` restarts, then `empty` files of 0 bytes."""
+    restarts = root / "segment" / "output"
+    restarts.mkdir(parents=True)
+    for index, day in enumerate(DAYS[: good + empty]):
+        path = restarts / f"output_rst.{day}000000.nc"
+        if index < good:
+            write_restart(path, day, index)
+        else:
+            path.touch()
+    return Segment(restarts=restarts, grid=grid)
+
+
+def run_gated_check(
+    root: Path,
+    shim: Path,
+    run_id: str,
+    segment: Segment,
+    *,
+    stop_on_unevaluated: bool,
+) -> tuple[CheckRun, str]:
+    """Submit a gating run-health check of `segment` and wait for the run to end."""
+    suite = write_suite(root / "segment-check.yaml", hook=False)
+    limits = write_limits(root / "limits.yaml", LIMITS_PASS)
+    overrides = check_overrides(
+        segment,
+        suite,
+        limits,
+        gate=True,
+        stop_on_unevaluated=stop_on_unevaluated,
+    )
+    run = new_run(root, shim, run_id, overrides)
+    try:
+        return run, run.submit()
+    finally:
+        run.kill()
+
+
+def test_a_check_not_yet_due_lets_the_chain_finish(
+    run_root: Path, cstar_shim: Path, segment: Segment
+) -> None:
+    """Two restarts are too few to judge a sudden step: the check completes, even
+    with ``stop_on_unevaluated``, names what it waits for, and seg-B runs.
+    """
+    two = write_segment(run_root, segment.grid, good=2)
+
+    run, output = run_gated_check(
+        run_root, cstar_shim, "om-not-due", two, stop_on_unevaluated=True
+    )
+
+    assert run.statuses() == dict.fromkeys(STEPS, DONE), output
+    assert f"{app.NOT_DUE}: health.step" in run.log_text(CHECK), output
+    assert "Hello, seg-B" in run.log_text(SEG_B), output
+    causes = {c["cause"] for c in run.checks()["checks"] if c["id"] == "health.step"}
+    assert causes == {app.NOT_DUE_CAUSE}, output
+
+
+@pytest.mark.parametrize(
+    ("good", "empty", "stop_on_unevaluated"),
+    [(0, 5, False), (0, 5, True), (4, 1, False)],
+    ids=["all-empty", "all-empty-strict", "one-of-five-empty"],
+)
+def test_empty_restarts_fail_the_gate_and_hold_the_chain(
+    run_root: Path,
+    cstar_shim: Path,
+    segment: Segment,
+    good: int,
+    empty: int,
+    stop_on_unevaluated: bool,
+) -> None:
+    """A check that cannot read restarts fails, naming the files left out, and seg-B
+    never starts.
+    """
+    broken = write_segment(run_root, segment.grid, good=good, empty=empty)
+
+    run, output = run_gated_check(
+        run_root,
+        cstar_shim,
+        "om-empty",
+        broken,
+        stop_on_unevaluated=stop_on_unevaluated,
+    )
+
+    assert run.statuses() == {SEG_A: DONE, CHECK: FAILED, SEG_B: FAILED}, output
+    log = run.log_text(CHECK)
+    assert f"check(s) that {app.FAULT}" in log, output
+    assert f"{app.FAULT}: refresh.files" in log, output
+    assert f"{empty} of {good + empty} file(s)" in log, output
+    assert "Hello, seg-B" not in run.log_text(SEG_B), output
+
+
+@pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+def test_missing_restarts_fail_the_check(
+    run_root: Path, cstar_shim: Path, segment: Segment, stop_on_unevaluated: bool
+) -> None:
+    """A segment that left no restarts fails the check before any suite runs, and
+    seg-B never starts.
+    """
+    nothing = write_segment(run_root, segment.grid, good=0)
+
+    run, output = run_gated_check(
+        run_root,
+        cstar_shim,
+        "om-missing",
+        nothing,
+        stop_on_unevaluated=stop_on_unevaluated,
+    )
+
+    assert run.statuses() == {SEG_A: DONE, CHECK: FAILED, SEG_B: FAILED}, output
+    assert "No restart files in" in run.log_text(CHECK), output
+    assert "Hello, seg-B" not in run.log_text(SEG_B), output
+
+
+def test_a_check_run_again_does_not_judge_the_earlier_catalog(
+    run_root: Path, cstar_shim: Path, segment: Segment
+) -> None:
+    """A check run again in its working directory, after its restarts were emptied,
+    fails, though the passing run's catalog entry is still there.
+    """
+    own = write_segment(run_root, segment.grid, good=len(DAYS))
+    step = run_root / "check"
+    blueprint = run_root / "check.yaml"
+    blueprint.write_text(
+        yaml.safe_dump(
+            {
+                "name": "check run again",
+                "description": "a check run twice in one working directory",
+                "application": "ocean_metrics",
+                "working_dir": str(step),
+                **check_overrides(
+                    own,
+                    write_suite(run_root / "segment-check.yaml", hook=False),
+                    write_limits(run_root / "limits.yaml", LIMITS_PASS),
+                    gate=True,
+                ),
+            },
+            sort_keys=False,
+        )
+    )
+    env = make_cli_env(run_root, cstar_shim)
+
+    first = run_cstar(env, "blueprint", "run", str(blueprint))
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    catalog = step / "output" / app.CATALOG_DIRNAME / "segment.yaml"
+    assert catalog.is_file(), first.stdout + first.stderr
+    for restart in own.restarts.iterdir():
+        restart.write_bytes(b"")
+
+    second = run_cstar(env, "blueprint", "run", str(blueprint))
+
+    output = second.stdout + second.stderr
+    assert second.returncode != 0, output
+    assert f"{app.FAULT}: refresh.files" in output, output
+    # the entry the passing run made was there to be read
+    assert "segment" in yaml.safe_load(catalog.read_text())["entries"], output
+
+
+def write_refresh_suite(
+    path: Path,
+    pages: list[dict[str, t.Any]],
+    **source: t.Any,
+) -> Path:
+    """Write the segment suite with `pages`, and `source` set on its one source."""
+    suite = yaml.safe_load(write_suite(path, hook=False).read_text())
+    suite["pages"] = pages
+    suite["refresh"]["sources"][0].update(source)
+    path.write_text(yaml.safe_dump(suite, sort_keys=False))
+    return path
+
+
+@pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+def test_empty_restarts_of_a_suite_of_plots_fail_the_gate(
+    run_root: Path, cstar_shim: Path, segment: Segment, stop_on_unevaluated: bool
+) -> None:
+    """A suite with no check page still fails when its restarts cannot be read."""
+    broken = write_segment(run_root, segment.grid, good=0, empty=len(DAYS))
+    page = {
+        "title": "Surface temperature",
+        "field": {
+            "source": "segment",
+            "variables": ["temp"],
+            "select": {"depth": "surface", "time": "latest"},
+        },
+    }
+    suite = write_refresh_suite(run_root / "plots.yaml", [page])
+    limits = write_limits(run_root / "limits.yaml", LIMITS_PASS)
+    run = new_run(
+        run_root,
+        cstar_shim,
+        "om-plots",
+        check_overrides(
+            broken,
+            suite,
+            limits,
+            gate=True,
+            stop_on_unevaluated=stop_on_unevaluated,
+        ),
+    )
+    try:
+        output = run.submit()
+    finally:
+        run.kill()
+
+    assert run.statuses() == {SEG_A: DONE, CHECK: FAILED, SEG_B: FAILED}, output
+    assert f"{app.FAULT}: refresh.files" in run.log_text(CHECK), output
+
+
+@pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+def test_a_glob_that_matches_nothing_fails_the_gate(
+    run_root: Path, cstar_shim: Path, segment: Segment, stop_on_unevaluated: bool
+) -> None:
+    """A source listing two globs, of which one matches nothing, fails the check,
+    though the other's restarts are all readable.
+    """
+    own = write_segment(run_root, segment.grid, good=len(DAYS))
+    missing = str(run_root / "nowhere" / "output_rst.*.nc")
+    # the suite names its own files, so the blueprint gives no outputs or grid; the
+    # paths are absolute, as the step reads relative ones from its own directory
+    suite = write_refresh_suite(
+        run_root / "globs.yaml",
+        [{"title": "Run health", "health": {"draw": "summary"}}],
+        files=[str(own.restarts / "output_rst.*.nc"), missing],
+        grid=str(own.grid),
+        ref=str(run_root / "refs" / "segment.parquet"),
+    )
+    raw = yaml.safe_load(suite.read_text())
+    raw["refresh"]["catalog"] = str(run_root / "catalogs" / "segment.yaml")
+    suite.write_text(yaml.safe_dump(raw, sort_keys=False))
+    run = new_run(
+        run_root,
+        cstar_shim,
+        "om-glob",
+        {
+            "suite_file": {"location": str(suite)},
+            "gate": True,
+            "stop_on_unevaluated": stop_on_unevaluated,
+        },
+    )
+    try:
+        output = run.submit()
+    finally:
+        run.kill()
+
+    assert run.statuses() == {SEG_A: DONE, CHECK: FAILED, SEG_B: FAILED}, output
+    log = run.log_text(CHECK)
+    assert f"{app.FAULT}: refresh.files" in log, output
+    assert missing in log, output
 
 
 # ---------------------------------------------------------------------------------

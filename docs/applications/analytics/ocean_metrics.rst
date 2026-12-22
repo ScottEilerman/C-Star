@@ -105,14 +105,34 @@ Use advisory checks by default. Put a check in series only when it is cheap (the
 run-health pages, with no comparison with observations) and only every few
 segments. An input check after Forge is the other case worth putting in series.
 
-``gate`` decides one thing: whether a ``stop`` verdict fails the step. With
-``gate: true``, a ``stop`` fails the check, so a check in series stops the run
-there. To go on, change the limits file, or set ``gate: false``, and submit the
+``gate`` decides whether what the checks find can fail the step. With ``gate: true``,
+two things do: a ``stop`` verdict, and a check that could not be judged because files
+are missing, empty, or unreadable, or because the check itself failed. A check in
+series then stops the run there. To go on, fix what the log names (or,
+for a ``stop``, change the limits file), or set ``gate: false``, and submit the
 workplan again with ``cstar workplan submit --run-id <run-id>``: the check runs
-again, and the segments that finished are not run again. A check that could not
-be evaluated (a page that failed or was skipped, a value that is NaN, a check
-with no limit) is only logged; add ``stop_on_unevaluated: true`` to
-``gate: true`` to fail the step on those too, and on a run that judged nothing.
+again, and the segments that finished are not run again.
+
+The files are those of every source and forcing entry under the suite's ``refresh:``,
+and those its checks read by path. So name only output that exists by the time the
+check runs: a later segment's directory, with nothing in it yet, fails a gated check.
+A page that only draws is not a check: if the observations it compares with are
+missing, or the data in its files cannot be read, the page is skipped with a warning
+and the step goes on.
+
+``gate: true`` needs an ocean-metrics release that reports verdicts and says why
+a check gave none. With an older one, ``cstar workplan check`` and the step both
+refuse it.
+
+A check that is **not yet due**, because it needs more records, segments, or time
+than exist so far, never stops the run. The log names each one and what it waits
+for. A check that reads only its own segment may never have enough restarts, so
+list enough segments under ``outputs-from``.
+
+Any other check without a verdict (a value that is NaN, a check with no limit, a
+log cut short, a file that some runs do not have) is only logged; add
+``stop_on_unevaluated: true`` to ``gate: true`` to fail the step on those too, and on
+a run that judged nothing.
 
 For a check in series, write a suite file with only the run-health pages, which
 download no observations. ``outputs-from`` fills its one ``refresh:`` source
@@ -134,7 +154,12 @@ An input check after Forge
 
 The ``input-check`` suite reads the files Forge wrote, not model output, and it
 does not use ``outputs-from``. Put it in series and gated, so that a bad input
-stops the run before any compute is spent on it:
+stops the run before any compute is spent on it. It stops on any NetCDF file in the
+folder that is empty or cut short, and on a missing one that Forge's step recorded. A
+folder with no river file, no dated BGC boundary file or no surface physics file may be
+right for the domain, so the check reports it as not evaluated: it stops the run only
+with ``stop_on_unevaluated: true``. For a domain that has none of one kind, leave that
+setting off, or keep a suite file of your own.
 
 .. literalinclude:: ocean_metrics/input_check.yaml
    :language: yaml
@@ -222,11 +247,13 @@ takes:
    A limits file of your site, which decides what counts as ``report`` and
    what as ``stop``.
 ``gate``
-   Whether a ``stop`` verdict fails the step. The default is ``false``.
+   Whether a ``stop`` verdict, or a check that could not read its files or
+   failed, fails the step. The default is ``false``.
 ``stop_on_unevaluated``
    With ``gate: true``, whether a check that could not be evaluated, or a run
-   that judged nothing, also fails the step; see above. The default is
-   ``false``; ``true`` without ``gate: true`` is refused.
+   that judged nothing, also fails the step. A check that is not yet due never
+   does; see above. The default is ``false``; ``true`` without ``gate: true`` is
+   refused.
 ``catalogs``, ``check_paths``, ``context``
    Observation catalogs, project check modules, and named paths, each a
    mapping from a label of your choosing to a ``location``.

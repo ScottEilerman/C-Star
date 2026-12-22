@@ -11,7 +11,8 @@ steps:
     application: forge
     blueprint: ./forge_blueprint.yaml  # your own Forge blueprint
 
-  # In series and gated: the segment does not run if the inputs get a "stop".
+  # In series and gated: the segment does not run if the inputs get a "stop" or
+  # cannot be read.
   - name: input-check
     application: ocean_metrics
     blueprint: inline

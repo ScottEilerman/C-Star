@@ -14,9 +14,9 @@
 #   series, so check-02 runs run health only, with no observation pages. If the
 #   check fails, for any reason (ocean-metrics missing, a path that does not
 #   exist, an error in a page), segment-03 and every step after it do not run.
-#   `gate` decides only whether a `stop` verdict also fails the check. With
-#   `gate: true`, to go on after a stop, change the limits file or set
-#   `gate: false`, and resubmit the run.
+#   `gate` decides whether a `stop` verdict, or a check that could not read its
+#   files or failed, also fails the check. With `gate: true`, to go on after a
+#   stop, change the limits file or set `gate: false`, and resubmit the run.
 #   To make check-02 advisory, remove it from segment-03's depends_on.
 # - final-report waits for every segment, not for the checks.
 #
@@ -34,9 +34,10 @@
 # - The other checks name the segments they read with the `outputs-from`
 #   directive, which fills `outputs` and `grid` when the step starts: each named
 #   segment's output directory, in order, and the grid the first one ran on.
-# - `gate: true` needs an ocean-metrics release that reports verdicts. A check
-#   also takes `limits` (a limits file, `location:` as for `grid`), which needs a
-#   release that reads one. `cstar workplan check` refuses either until then.
+# - `gate: true` needs an ocean-metrics release that reports verdicts and says
+#   why a check gave none. A check also takes `limits` (a limits file,
+#   `location:` as for `grid`), which needs a release that reads one. `cstar
+#   workplan check` refuses either until then.
 # - A check asks for 16 CPUs on one node. To change that, give the step
 #   `compute_overrides: {scheduler: {num_cpus: ...}}`.
 # - Paths of your own files under `blueprint_overrides` are absolute.
@@ -130,7 +131,7 @@ steps:
     blueprint_overrides:
       suite_file:
         location: /path/to/your/health-check.yaml  # yours
-      gate: false  # true: a stop verdict fails this check, so segment-03 does not run
+      gate: false  # true: a stop or unreadable files fail it, and segment-03 does not run
 
   - name: segment-03
     application: ucla_roms

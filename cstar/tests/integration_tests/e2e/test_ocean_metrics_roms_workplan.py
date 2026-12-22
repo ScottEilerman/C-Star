@@ -21,9 +21,9 @@ ocean-metrics ships.
   ``streams`` name the output stream each source of its suite file reads.
 
 It compiles ROMS twice, so it takes a few minutes. The module skips where
-ocean-metrics is not installed, or where the installed release reports no verdict or
-reads no limits file, which ocean-metrics 0.2.0 adds (CI installs the release C-Star's
-``ocean-metrics`` extra names).
+ocean-metrics is not installed, or where the installed release reports no verdict with
+the ``cause`` of a check record, or reads no limits file (CI installs the release
+C-Star's ``ocean-metrics`` extra names).
 """
 
 import glob
@@ -73,8 +73,8 @@ except CstarError as ex:
     pytest.skip(str(ex), allow_module_level=True)
 if not (_OM.gives_verdict and _OM.reads_limits):
     pytest.skip(
-        "the installed ocean-metrics reports no verdict or reads no limits file; "
-        "these tests need ocean-metrics 0.2.0",
+        "the installed ocean-metrics reads no limits file, or reports no verdict "
+        "with a cause on each check record",
         allow_module_level=True,
     )
 
