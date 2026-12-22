@@ -113,6 +113,16 @@ the run (one step later before 0.17), and a monthly restart counts when ROMS
 writes a restart it can start from, which takes both of its records (one step
 later before 0.17).
 
+Rule L -- :func:`check_gpu_record_sizes`: roms-marbl-gpu writes output records
+through a server that holds at most :data:`GPU_MAX_RECORD_VARIABLES` variables
+each (``MAXV`` in ``src/host/io_server.F90``, the same in 0.2.0, 0.3.0, and 0.3.1),
+and stops the run when it writes the first larger one. The restart, history,
+average, CDR_LITE, and random-output records grow with the tracer counts;
+:func:`gpu_records` counts their variables from the namelist. A run with no writer
+ranks writes its restart serially, without that limit. The rule is for the 0.17.0
+vocabulary onward (roms-marbl-gpu 0.2.0+); v0.1.3-beta's records differ, and the
+caller leaves the rule out for it.
+
 All are plain functions, not Pydantic ``model_validator``s -- they must not
 run on every model construction (old blueprints/tests would break), and Rules
 A and C need an explicit, caller-supplied set of active cppdefs to know which
@@ -213,13 +223,14 @@ class NamelistConsistencyError(ValueError):
     exists. ``rule`` names which check raised (``"output_streams_divide_rst"``,
     ``"restart_period_divisible_by_dt"``, ``"averages_end_on_marbl_step"``,
     ``"file_name_lengths"``, ``"forcing_file_count"``, ``"gpu_features"``,
-    ``"gpu_array_sizes"``, ``"output_periods_divisible_by_dt"``,
-    ``"marbl_step_ceiling"`` or ``"output_written_in_window"``).
+    ``"gpu_array_sizes"``, ``"gpu_record_sizes"``,
+    ``"output_periods_divisible_by_dt"``, ``"marbl_step_ceiling"``, or
+    ``"output_written_in_window"``).
     ``"file_name_lengths"`` reports every offending key in one error, so its
     ``section`` may join several group names with ``", "`` and its ``keys`` may
-    span those groups; ``"gpu_features"`` and ``"gpu_array_sizes"`` also report
-    every offender in one error, but their ``section`` and ``keys`` name the
-    first of them only.
+    span those groups; ``"gpu_features"``, ``"gpu_array_sizes"``, and
+    ``"gpu_record_sizes"`` also report every offender in one error, but their
+    ``section`` and ``keys`` name the first of them only.
     """
 
     def __init__(
@@ -2093,11 +2104,15 @@ def check_gpu_features(
         )
 
 
+GPU_MAX_FORCING_FILES: Final = 64
+"""Most forcing files roms-marbl-gpu reads in one run (``max_frc``,
+``src/host/frc_io.F90:31``)."""
+
 _GPU_ARRAY_SIZES: tuple[tuple[str, str, int, str], ...] = (
     (
         "forcing_files",
         "frcfiles",
-        64,
+        GPU_MAX_FORCING_FILES,
         "Use fewer, larger forcing files (for nest-from boundary files, a larger "
         "nrpf_extract in the parent run).",
     ),
@@ -2146,4 +2161,358 @@ def check_gpu_array_sizes(settings: RomsNamelistBase | Mapping[str, Any]) -> Non
             rule="gpu_array_sizes",
             section=oversized[0][0],
             keys=(oversized[0][1],),
+        )
+
+
+GPU_MAX_RECORD_VARIABLES: Final = 256
+"""Most variables roms-marbl-gpu stages in one output record (``MAXV``,
+``src/host/io_server.F90:66``; ``add_var`` stops the run beyond it)."""
+
+_GPU_OCEAN_FIELDS: Final = (
+    *("z", "ub", "vb", "u", "v", "r", "o", "w"),
+    *("akv", "akt", "aks", "hbls", "hbbl"),
+)
+"""The ocean fields ``&basic_output_settings`` switches one by one, as ``wrt_<field>``
+in history files and ``wrt_avg_<field>`` in average files."""
+
+_GPU_HIS_FIELD_KEYS: Final = tuple(f"wrt_{field}" for field in _GPU_OCEAN_FIELDS)
+_GPU_AVG_FIELD_KEYS: Final = tuple(f"wrt_avg_{field}" for field in _GPU_OCEAN_FIELDS)
+
+_GPU_ON_BY_DEFAULT: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        *(
+            ("basic_output_settings", key)
+            for key in _GPU_HIS_FIELD_KEYS + _GPU_AVG_FIELD_KEYS
+        ),
+        *(
+            ("ts_output_settings", key)
+            for key in (
+                *("wrt_temp", "wrt_salt", "wrt_avg_temp", "wrt_avg_salt"),
+                "wrt_passive",
+            )
+        ),
+        ("cdr_lite_output_settings", "wrt_alk"),
+        ("cdr_lite_output_settings", "wrt_dic"),
+    }
+)
+"""The ``(group, key)`` values Rule L reads that roms-marbl-gpu takes as true when
+the namelist leaves them out (``read_output_namelist`` in ``src/host/his_io.F90``,
+``read_avg_namelist`` in ``src/host/avg_out.F90``, and the module defaults of
+``src/host/cdr_lite_out.F90``). Every other switch it reads is off, and every count
+0."""
+
+
+def _gpu_value(
+    settings: RomsNamelistBase | Mapping[str, Any], group: str, key: str
+) -> Any:
+    """``group``.``key`` of ``settings``, or the GPU model's default when it is
+    left out (:data:`_GPU_ON_BY_DEFAULT`; ``False``, which counts as 0, otherwise).
+    """
+    value = _section(_section(settings, group), key)
+    return (group, key) in _GPU_ON_BY_DEFAULT if value is None else value
+
+
+@dataclass(frozen=True)
+class GpuRecord:
+    """One output record roms-marbl-gpu writes through its server (Rule L).
+
+    Parameters
+    ----------
+    stream
+        The file-name suffix of the stream, e.g. ``"_cdrtrc"``.
+    parts
+        ``(what, count)`` for every nonzero contribution to the record, naming the
+        switch or the tracers.
+    group
+        ``RomsNamelistBase`` group field name an error's ``section`` names.
+    keys
+        Namelist keys of ``group`` an error's ``keys`` name.
+    remedy
+        What to change when the record is too large.
+    """
+
+    stream: str
+    parts: tuple[tuple[str, int], ...]
+    group: str
+    keys: tuple[str, ...]
+    remedy: str
+
+    @property
+    def variables(self) -> int:
+        """Variables in the record."""
+        return sum(count for _, count in self.parts)
+
+
+def _gpu_record(
+    stream: str,
+    parts: list[tuple[str, int]],
+    group: str,
+    keys: tuple[str, ...],
+    remedy: str,
+) -> GpuRecord:
+    """A :class:`GpuRecord` of the nonzero ``parts``."""
+    return GpuRecord(
+        stream, tuple(part for part in parts if part[1]), group, keys, remedy
+    )
+
+
+def _gpu_averaged_tracers(
+    settings: RomsNamelistBase | Mapping[str, Any], passive: int, oae: int, dor: int
+) -> list[tuple[str, int]]:
+    """The tracer contributions to the ``_avg`` record (``select_tracers`` in
+    ``src/host/avg_out.F90``). Temperature and salinity follow ``wrt_avg_temp`` and
+    ``wrt_avg_salt``. With MARBL on, ``marbl_tracers_to_write`` adds those it names,
+    and the passive and CDR_LITE tracers it names, or every one when it is empty;
+    the MARBL tracers go to the BGC files.
+
+    A list that names none of these is taken to name MARBL tracers, whose names the
+    namelist does not give. The model averages every tracer if it names nothing in
+    the run, so this can count too few, never too many.
+    """
+    temp = bool(_gpu_value(settings, "ts_output_settings", "wrt_avg_temp"))
+    salt = bool(_gpu_value(settings, "ts_output_settings", "wrt_avg_salt"))
+    tracers = 0
+    if _gpu_value(settings, "marbl_biogeochemistry_settings", "use_marbl"):
+        raw = _gpu_value(
+            settings, "marbl_biogeochemistry_settings", "marbl_tracers_to_write"
+        )
+        names: list[str] = []
+        for entry in [raw] if isinstance(raw, str) else raw or []:
+            if not entry.strip():
+                break
+            names.append(entry.strip())
+        run_tracers = [
+            *(f"passive_tracer{m}" for m in range(1, passive + 1)),
+            *(
+                f"CDR_OAE_{kind}{m}"
+                for m in range(1, oae + 1)
+                for kind in ("ALK", "DIC")
+            ),
+            *(f"CDR_DOR_DIC{m}" for m in range(1, dor + 1)),
+        ]
+        if names:
+            temp = temp or "temp" in names
+            salt = salt or "salt" in names
+            tracers = len(set(names).intersection(run_tracers))
+        else:
+            temp = salt = True
+            tracers = len(run_tracers)
+    return [
+        ("temp", int(temp)),
+        ("salt", int(salt)),
+        ("passive and CDR_LITE tracers", tracers),
+    ]
+
+
+def gpu_records(
+    settings: RomsNamelistBase | Mapping[str, Any], *, writers: int
+) -> tuple[GpuRecord, ...]:
+    """The output records the run writes through roms-marbl-gpu's server whose size
+    depends on the namelist's tracers or switches (Rule L in the module docstring):
+    ``_cdrtrc``, ``_rst``, ``_his``, ``_avg``, and ``_rnd``. The BGC, CDR, and CDR
+    gas-exchange records cannot reach the limit (of the tracers, they grow only with
+    MARBL's own, whose number ``nt_bgc`` must equal), and are left out.
+
+    The counts are those of the 0.17.0 vocabulary onward. v0.1.3-beta's records differ
+    (``reads_cppdefs_opt``); the caller decides, and does not apply the rule to it.
+
+    Parameters
+    ----------
+    settings
+        A complete namelist view: a ``RomsNamelistBase``, or a mapping of group
+        name to group mapping that leaves out only the groups and keys the GPU
+        model defaults. A missing key takes that default. It must not be a
+        blueprint's bare namelist overrides, whose missing keys take the template's
+        values, and would be counted too low.
+    writers
+        Writer ranks of the job. With none, the restart is written serially, without
+        the server, and is left out.
+
+    Returns
+    -------
+    tuple of GpuRecord
+        One per stream the namelist switches on.
+    """
+
+    def on(group: str, key: str) -> bool:
+        return bool(_gpu_value(settings, group, key))
+
+    def count(group: str, key: str) -> int:
+        return int(_gpu_value(settings, group, key))
+
+    marbl = on("marbl_biogeochemistry_settings", "use_marbl")
+    bgc = count("param_settings", "nt_bgc") if marbl else 0
+    passive = max(count("param_settings", "nt_passive"), 0)
+    oae = count("param_settings", "nt_cdr_oae")
+    dor = count("param_settings", "nt_cdr_dor")
+    records: list[GpuRecord] = []
+
+    cdr_lite = "cdr_lite_output_settings"
+    if on(cdr_lite, "do_cdr_lite_output"):
+        alk = oae if on(cdr_lite, "wrt_alk") else 0
+        dic = oae + dor if on(cdr_lite, "wrt_dic") else 0
+        fields = alk + dic
+        averaged = on(cdr_lite, "wrt_cdr_lite_avg")
+        sources = gas = 0
+        if on("cdr_frc_settings", "cdr_source") and on(cdr_lite, "wrt_sources"):
+            sources = alk + (dor if on(cdr_lite, "wrt_dic") else 0)
+        if on(cdr_lite, "wrt_gas_exchange") and on(cdr_lite, "wrt_dic"):
+            gas = oae + dor
+        switched = {
+            "wrt_tracers": fields if on(cdr_lite, "wrt_tracers") else 0,
+            "wrt_thickness_weighted": (
+                fields * (2 if averaged else 1)
+                if on(cdr_lite, "wrt_thickness_weighted")
+                else 0
+            ),
+            "wrt_vertical_integrals": (
+                fields if on(cdr_lite, "wrt_vertical_integrals") else 0
+            ),
+            "wrt_sources": sources,
+            "wrt_gas_exchange": gas,
+        }
+        records.append(
+            _gpu_record(
+                "_cdrtrc",
+                list(switched.items()),
+                cdr_lite,
+                tuple(key for key, number in switched.items() if number),
+                "For _cdrtrc, switch off parts of &cdr_lite_output_settings "
+                "(wrt_tracers, wrt_thickness_weighted, wrt_vertical_integrals, "
+                "wrt_sources, wrt_gas_exchange, wrt_alk, or wrt_dic), or run fewer "
+                "CDR_LITE tracers.",
+            )
+        )
+
+    if writers > 0 and on("basic_output_settings", "wrt_file_rst"):
+        # The multigrid restart fields (fs_mg_lag > 1) are left out: the schema
+        # does not model fs_mg_lag, so the model's 1 applies.
+        implicit = _gpu_value(settings, "implicit_fs", "fs_mode") == "implicit"
+        records.append(
+            _gpu_record(
+                "_rst",
+                [
+                    ("zeta, ubar, vbar, u, v, temp, and salt", 7),
+                    ("MARBL tracers (nt_bgc)", bgc),
+                    ("passive tracers (nt_passive)", passive),
+                    ("CDR_LITE OAE tracers (2 x nt_cdr_oae)", 2 * oae),
+                    ("CDR_LITE DOR tracers (nt_cdr_dor)", dor),
+                    ("hbls and hbbl", 2),
+                    ("MARBL pH (use_marbl)", 4 if marbl else 0),
+                    ("DU and DV averages", 6),
+                    ("implicit free surface (fs_mode)", 7 if implicit else 0),
+                    ("rufrc and rvfrc", 2),
+                    (
+                        "river masks (river_source)",
+                        2 if on("river_frc_settings", "river_source") else 0,
+                    ),
+                    (
+                        "pressure fluxes (calc_pflx)",
+                        3 if on("calc_pflx_settings", "calc_pflx") else 0,
+                    ),
+                    (
+                        "sponge tuning (apply_sponge_tune)",
+                        4 if on("sponge_tune_settings", "apply_sponge_tune") else 0,
+                    ),
+                ],
+                "param_settings",
+                ("nt_passive", "nt_cdr_oae", "nt_cdr_dor"),
+                "For _rst, run fewer tracers (split the releases over several runs).",
+            )
+        )
+
+    if on("basic_output_settings", "wrt_file_his"):
+        parts = [
+            (key, int(on("basic_output_settings", key))) for key in _GPU_HIS_FIELD_KEYS
+        ]
+        parts += [
+            (key, int(on("ts_output_settings", key)))
+            for key in ("wrt_temp", "wrt_salt")
+        ]
+        if on("ts_output_settings", "wrt_passive"):
+            parts.append(("wrt_passive", passive + 2 * oae + dor))
+        records.append(
+            _gpu_record(
+                "_his",
+                parts,
+                "ts_output_settings",
+                ("wrt_passive",),
+                "For _his, set ts_output_settings wrt_passive = .false.",
+            )
+        )
+
+    if on("basic_output_settings", "wrt_file_avg"):
+        parts = [
+            (key, int(on("basic_output_settings", key))) for key in _GPU_AVG_FIELD_KEYS
+        ]
+        records.append(
+            _gpu_record(
+                "_avg",
+                parts + _gpu_averaged_tracers(settings, passive, oae, dor),
+                "marbl_biogeochemistry_settings",
+                ("marbl_tracers_to_write",),
+                "For _avg, name in marbl_tracers_to_write only the tracers to "
+                "average, set basic_output_settings wrt_file_avg = .false., or run "
+                "fewer tracers.",
+            )
+        )
+
+    if on("random_output_settings", "do_random"):
+        # random_out.F90 stages the surface of each generic passive tracer
+        records.append(
+            _gpu_record(
+                "_rnd",
+                [("passive tracers (nt_passive)", passive)],
+                "random_output_settings",
+                ("do_random",),
+                "For _rnd, set random_output_settings do_random = .false., or run "
+                "fewer passive tracers.",
+            )
+        )
+    return tuple(records)
+
+
+def check_gpu_record_sizes(
+    settings: RomsNamelistBase | Mapping[str, Any], *, writers: int
+) -> None:
+    """Raise ``NamelistConsistencyError`` if an output record would hold more
+    variables than roms-marbl-gpu writes (Rule L in the module docstring).
+
+    The rule is for the 0.17.0 vocabulary onward. The caller decides: it must not call
+    this for a schema that ``reads_cppdefs_opt`` (v0.1.3-beta).
+
+    Parameters
+    ----------
+    settings
+        A complete namelist view, as for :func:`gpu_records`; not a blueprint's
+        bare namelist overrides.
+    writers
+        Writer ranks of the job, as for :func:`gpu_records`.
+
+    Raises
+    ------
+    NamelistConsistencyError
+        If any record exceeds :data:`GPU_MAX_RECORD_VARIABLES`. One error lists
+        them all, with each one's contributions; its ``section`` and ``keys`` name
+        the first.
+    """
+    oversized = [
+        record
+        for record in gpu_records(settings, writers=writers)
+        if record.variables > GPU_MAX_RECORD_VARIABLES
+    ]
+    if oversized:
+        raise NamelistConsistencyError(
+            f"The GPU model writes at most {GPU_MAX_RECORD_VARIABLES} variables in "
+            "one output record, and stops when it writes the first larger one:\n  "
+            + "\n  ".join(
+                f"{record.stream}: {record.variables} variables = "
+                + " + ".join(f"{number} {what}" for what, number in record.parts)
+                for record in oversized
+            )
+            + "\n"
+            + "\n".join(record.remedy for record in oversized),
+            rule="gpu_record_sizes",
+            section=oversized[0].group,
+            keys=oversized[0].keys,
         )

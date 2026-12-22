@@ -1,5 +1,5 @@
-"""Tests for Rules F and G, `cstar.roms.precheck.check_gpu_features` and
-`check_gpu_array_sizes`.
+"""Tests for Rules F, G, and L, `cstar.roms.precheck.check_gpu_features`,
+`check_gpu_array_sizes`, and `check_gpu_record_sizes`.
 
 Rule F mirrors the GPU model's start-up checks of the namelist, one guard per era:
 v0.1.3-beta's ``src/host/feature_guard.F90`` (sixteen switches stop the run, five
@@ -29,10 +29,13 @@ from cstar.roms.precheck import (
     _GPU_VALUE_STOPS_V0_2_0,
     _GPU_VALUE_STOPS_V0_3_1,
     _GPU_WARN_SWITCHES_V0_1_3,
+    GPU_MAX_RECORD_VARIABLES,
     NamelistConsistencyError,
     _gpu_guard,
     check_gpu_array_sizes,
     check_gpu_features,
+    check_gpu_record_sizes,
+    gpu_records,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -930,3 +933,351 @@ def test_a_live_namelist_with_too_many_forcing_files_raises(v0_11_0_namelist):
     v0_11_0_namelist.forcing_files.frcfiles = [f"f{i}.nc" for i in range(65)]
     with pytest.raises(NamelistConsistencyError, match="frcfiles: 65 values"):
         check_gpu_array_sizes(v0_11_0_namelist)
+
+
+# Rule L: the variables roms-marbl-gpu holds in one output record (MAXV = 256,
+# src/host/io_server.F90:66).
+
+CDRTRC = "cdr_lite_output_settings"
+
+
+def _merge(*mappings: dict) -> dict:
+    merged: dict = {}
+    for mapping in mappings:
+        for group, values in mapping.items():
+            merged.setdefault(group, {}).update(values)
+    return merged
+
+
+def _variables(settings, stream: str, writers: int = 1) -> int:
+    records = {r.stream: r for r in gpu_records(settings, writers=writers)}
+    return records[stream].variables
+
+
+def _cdrtrc(oae: int = 3, dor: int = 5, **switches) -> dict:
+    return {
+        "param_settings": {"nt_cdr_oae": oae, "nt_cdr_dor": dor},
+        CDRTRC: {"do_cdr_lite_output": True, **switches},
+    }
+
+
+def _rst(**param) -> dict:
+    return {
+        "basic_output_settings": {"wrt_file_rst": True},
+        "param_settings": param,
+    }
+
+
+def _his(**param) -> dict:
+    return {
+        "basic_output_settings": {"wrt_file_his": True},
+        "param_settings": param,
+    }
+
+
+def _avg(names, *, use_marbl=True, ts=None, **param) -> dict:
+    return {
+        "basic_output_settings": {"wrt_file_avg": True},
+        "ts_output_settings": ts or {},
+        "param_settings": param,
+        "marbl_biogeochemistry_settings": {
+            "use_marbl": use_marbl,
+            "marbl_tracers_to_write": names,
+        },
+    }
+
+
+def _rnd(nt_passive: int) -> dict:
+    return {
+        "random_output_settings": {"do_random": True},
+        "param_settings": {"nt_passive": nt_passive},
+    }
+
+
+def test_the_record_limit_is_the_server_size():
+    assert GPU_MAX_RECORD_VARIABLES == 256
+
+
+@pytest.mark.parametrize(
+    "stream, at_limit, over, keys, remedy",
+    [
+        (
+            "_cdrtrc",
+            _cdrtrc(0, 256, wrt_tracers=True),
+            _cdrtrc(0, 257, wrt_tracers=True),
+            ("wrt_tracers",),
+            "switch off parts of &cdr_lite_output_settings",
+        ),
+        (
+            "_rst",
+            _rst(nt_passive=239),
+            _rst(nt_passive=240),
+            ("nt_passive", "nt_cdr_oae", "nt_cdr_dor"),
+            "split the releases over several runs",
+        ),
+        (
+            "_his",
+            _his(nt_passive=241),
+            _his(nt_passive=242),
+            ("wrt_passive",),
+            "set ts_output_settings wrt_passive = .false.",
+        ),
+        (
+            "_avg",
+            _avg("", nt_passive=241),
+            _avg("", nt_passive=242),
+            ("marbl_tracers_to_write",),
+            "name in marbl_tracers_to_write only the tracers to average",
+        ),
+        (
+            "_rnd",
+            _rnd(256),
+            _rnd(257),
+            ("do_random",),
+            "set random_output_settings do_random = .false.",
+        ),
+    ],
+)
+def test_a_record_of_256_passes_and_one_of_257_raises(
+    stream, at_limit, over, keys, remedy
+):
+    assert _variables(at_limit, stream) == 256
+    check_gpu_record_sizes(at_limit, writers=1)
+
+    with pytest.raises(NamelistConsistencyError) as raised:
+        check_gpu_record_sizes(over, writers=1)
+
+    assert raised.value.rule == "gpu_record_sizes"
+    assert raised.value.keys == keys
+    message = str(raised.value)
+    assert "at most 256 variables" in message
+    assert f"{stream}: 257 variables = " in message
+    assert remedy in message
+
+
+@pytest.mark.parametrize(
+    "switches, cdr_source, expected",
+    [
+        ({}, True, 0),
+        ({"wrt_tracers": True}, False, 11),
+        ({"wrt_tracers": True, "wrt_alk": False}, False, 8),
+        ({"wrt_tracers": True, "wrt_dic": False}, False, 3),
+        ({"wrt_thickness_weighted": True}, False, 11),
+        ({"wrt_thickness_weighted": True, "wrt_cdr_lite_avg": True}, False, 22),
+        ({"wrt_vertical_integrals": True}, False, 11),
+        ({"wrt_sources": True}, True, 8),
+        ({"wrt_sources": True, "wrt_alk": False}, True, 5),
+        ({"wrt_sources": True, "wrt_dic": False}, True, 3),
+        ({"wrt_sources": True}, False, 0),
+        ({"wrt_gas_exchange": True}, False, 8),
+        ({"wrt_gas_exchange": True, "wrt_dic": False}, False, 0),
+        (
+            {
+                "wrt_tracers": True,
+                "wrt_thickness_weighted": True,
+                "wrt_cdr_lite_avg": True,
+                "wrt_vertical_integrals": True,
+                "wrt_sources": True,
+                "wrt_gas_exchange": True,
+            },
+            True,
+            60,
+        ),
+    ],
+)
+def test_each_cdr_lite_switch_counts(switches, cdr_source, expected):
+    settings = _merge(
+        _cdrtrc(**switches), {"cdr_frc_settings": {"cdr_source": cdr_source}}
+    )
+    assert _variables(settings, "_cdrtrc") == expected
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({}, 17),
+        ({"param_settings": {"nt_passive": 3}}, 20),
+        ({"param_settings": {"nt_passive": -4}}, 17),
+        ({"param_settings": {"nt_cdr_oae": 2}}, 21),
+        ({"param_settings": {"nt_cdr_dor": 5}}, 22),
+        ({"param_settings": {"nt_bgc": 32}}, 17),
+        (
+            {
+                "param_settings": {"nt_bgc": 32},
+                "marbl_biogeochemistry_settings": {"use_marbl": True},
+            },
+            53,
+        ),
+        ({"implicit_fs": {"fs_mode": "implicit"}}, 24),
+        ({"implicit_fs": {"fs_mode": "split"}}, 17),
+        ({"river_frc_settings": {"river_source": True}}, 19),
+        ({"calc_pflx_settings": {"calc_pflx": True}}, 20),
+        ({"sponge_tune_settings": {"apply_sponge_tune": True}}, 21),
+    ],
+)
+def test_each_restart_contribution_counts(extra, expected):
+    assert _variables(_merge(_rst(), extra), "_rst") == expected
+
+
+@pytest.mark.parametrize(
+    "group, key",
+    [
+        *(
+            ("basic_output_settings", f"wrt_{field}")
+            for field in [
+                "z",
+                "ub",
+                "vb",
+                "u",
+                "v",
+                "r",
+                "o",
+                "w",
+                "akv",
+                "akt",
+                "aks",
+                "hbls",
+                "hbbl",
+            ]
+        ),
+        ("ts_output_settings", "wrt_temp"),
+        ("ts_output_settings", "wrt_salt"),
+    ],
+)
+def test_each_history_switch_counts_one(group, key):
+    assert _variables(_his(), "_his") == 15
+    assert _variables(_merge(_his(), {group: {key: False}}), "_his") == 14
+
+
+def test_history_tracers_follow_wrt_passive_and_leave_out_marbl():
+    settings = _merge(
+        _his(nt_passive=3, nt_cdr_oae=2, nt_cdr_dor=5, nt_bgc=32),
+        {"marbl_biogeochemistry_settings": {"use_marbl": True}},
+    )
+    assert _variables(settings, "_his") == 27
+    settings["ts_output_settings"] = {"wrt_passive": False}
+    assert _variables(settings, "_his") == 15
+
+
+@pytest.mark.parametrize(
+    "names, use_marbl, averaged_ts, expected",
+    [
+        ("", True, True, 20),
+        ([], True, False, 20),
+        (["ALK", "DIC"], True, True, 15),
+        (["ALK"], True, False, 13),
+        (["temp"], True, False, 14),
+        (["salt", "temp"], True, False, 15),
+        ("passive_tracer1", True, False, 14),
+        (["CDR_OAE_ALK1", "passive_tracer2", "CDR_DOR_DIC9"], True, False, 15),
+        (["CDR_OAE_DIC1", "", "passive_tracer1"], True, False, 14),
+        ("", False, True, 15),
+        ("", False, False, 13),
+    ],
+)
+def test_averaged_tracers_follow_the_marbl_list(
+    names, use_marbl, averaged_ts, expected
+):
+    settings = _avg(
+        names,
+        use_marbl=use_marbl,
+        ts={"wrt_avg_temp": averaged_ts, "wrt_avg_salt": averaged_ts},
+        nt_passive=3,
+        nt_cdr_oae=1,
+    )
+    assert _variables(settings, "_avg") == expected
+
+
+def test_each_average_field_switch_counts_one():
+    settings = _merge(
+        _avg("", use_marbl=False), {"basic_output_settings": {"wrt_avg_w": False}}
+    )
+    assert _variables(settings, "_avg") == 14
+
+
+def test_a_namelist_with_no_output_switched_on_has_no_records():
+    assert gpu_records({}, writers=1) == ()
+
+
+def test_left_out_switches_take_the_gpu_model_defaults():
+    """The model's CDR_LITE field switches default off, its tracer selectors on."""
+    assert _variables(_cdrtrc(3, 4), "_cdrtrc") == 0
+    assert _variables(_cdrtrc(3, 0, wrt_tracers=True), "_cdrtrc") == 6
+
+
+def test_parts_name_the_switches_and_sum_to_the_total():
+    settings = _cdrtrc(
+        55,
+        0,
+        wrt_tracers=True,
+        wrt_thickness_weighted=True,
+        wrt_vertical_integrals=True,
+    )
+    (record,) = gpu_records(settings, writers=1)
+    assert record.parts == (
+        ("wrt_tracers", 110),
+        ("wrt_thickness_weighted", 110),
+        ("wrt_vertical_integrals", 110),
+    )
+    with pytest.raises(NamelistConsistencyError) as raised:
+        check_gpu_record_sizes(settings, writers=1)
+    assert (
+        "_cdrtrc: 330 variables = 110 wrt_tracers + 110 wrt_thickness_weighted "
+        "+ 110 wrt_vertical_integrals"
+    ) in str(raised.value)
+    assert raised.value.section == "cdr_lite_output_settings"
+
+
+def test_without_writer_ranks_only_the_restart_is_unlimited():
+    settings = _merge(_rst(nt_passive=300), _his(), _rnd(300))
+
+    assert [r.stream for r in gpu_records(settings, writers=0)] == ["_his", "_rnd"]
+    check_gpu_record_sizes(_rst(nt_passive=300), writers=0)
+    with pytest.raises(NamelistConsistencyError) as raised:
+        check_gpu_record_sizes(settings, writers=0)
+    assert "_rst" not in str(raised.value)
+    assert "_his: 315 variables" in str(raised.value)
+
+
+def test_one_error_lists_every_oversized_record_and_names_the_first():
+    settings = _merge(_rst(nt_passive=300), _his(), _rnd(300))
+
+    with pytest.raises(NamelistConsistencyError) as raised:
+        check_gpu_record_sizes(settings, writers=1)
+
+    message = str(raised.value)
+    for stream in ("_rst: 317", "_his: 315", "_rnd: 300"):
+        assert f"{stream} variables" in message
+    assert raised.value.section == "param_settings"
+
+
+def test_a_live_namelist_counts_like_its_mapping():
+    nml = RomsNamelistV0_18_0.read(V0_17_0_NAMELIST)
+    nml.param_settings.nt_passive = 3
+    nml.param_settings.nt_cdr_oae = 2
+    nml.param_settings.nt_cdr_dor = 1
+    nml.basic_output_settings.wrt_file_his = True
+    nml.basic_output_settings.wrt_file_rst = True
+    nml.basic_output_settings.wrt_file_avg = True
+    nml.cdr_frc_settings.cdr_forcing_type = "parameterized"
+    nml.cdr_frc_settings.cdr_source = True
+    nml.cdr_lite_output_settings.do_cdr_lite_output = True
+    nml.cdr_lite_output_settings.wrt_tracers = True
+    nml.cdr_lite_output_settings.wrt_sources = True
+    nml.river_frc_settings.river_source = True
+    nml.calc_pflx_settings.pflx_timescale = 86400.0
+    nml.calc_pflx_settings.calc_pflx = True
+    nml.sponge_tune_settings.apply_sponge_tune = True
+    nml.implicit_fs.fs_mode = "implicit"
+    nml.random_output_settings.do_random = True
+
+    records = gpu_records(nml, writers=1)
+
+    assert {r.stream: r.variables for r in records} == {
+        "_cdrtrc": 8,
+        "_rst": 41,
+        "_his": 23,
+        "_avg": 15,
+        "_rnd": 3,
+    }
+    assert gpu_records(nml.model_dump(), writers=1) == records

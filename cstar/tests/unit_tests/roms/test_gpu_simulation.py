@@ -994,6 +994,84 @@ class TestRuntimeSettings:
 
         assert raised.value.rule == "gpu_array_sizes"
 
+    def test_an_output_record_too_large_for_the_gpu_is_refused(
+        self, make_simulation: SimulationFactory
+    ) -> None:
+        """A history record of 315 variables, over the GPU's 256, is refused until
+        the passive tracers are left out of it (Rule L).
+        """
+        oversized: dict[str, dict[str, Any]] = {
+            "param_settings": {"nt_passive": 300},
+            "basic_output_settings": {
+                "wrt_file_his": True,
+                "output_period_his": 3600.0,
+                "nrpf_his": 24,
+                "output_period_rst": 86400.0,
+            },
+        }
+        namelist_text = V0_17_0_NAMELIST.read_text()
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=namelist_text,
+            namelist_overrides=oversized,
+        )
+
+        with pytest.raises(
+            NamelistConsistencyError, match="_his: 315 variables"
+        ) as raised:
+            _ = sim.roms_runtime_settings
+
+        assert raised.value.rule == "gpu_record_sizes"
+
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=namelist_text,
+            namelist_overrides={
+                **oversized,
+                "ts_output_settings": {"wrt_passive": False},
+            },
+        )
+
+        _ = sim.roms_runtime_settings
+
+    @pytest.mark.parametrize("writers_per_node, refused", [(1, True), (0, False)])
+    def test_the_restart_record_is_limited_only_with_writer_ranks(
+        self,
+        make_simulation: SimulationFactory,
+        writers_per_node: int,
+        refused: bool,
+    ) -> None:
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=V0_17_0_NAMELIST.read_text(),
+            writers_per_node=writers_per_node,
+            namelist_overrides={
+                "param_settings": {"nt_passive": 300},
+                "basic_output_settings": {
+                    "wrt_file_rst": True,
+                    "output_period_rst": 86400.0,
+                },
+            },
+        )
+
+        if refused:
+            with pytest.raises(NamelistConsistencyError, match="_rst: 317 variables"):
+                _ = sim.roms_runtime_settings
+        else:
+            _ = sim.roms_runtime_settings
+
+    def test_the_record_limit_is_not_applied_to_v0_1_3(
+        self, make_simulation: SimulationFactory
+    ) -> None:
+        sim = make_simulation(
+            namelist_overrides={
+                "param_settings": {"nt_passive": 300},
+                "random_output_settings": {"do_random": True, "nrpf_random": 24},
+            }
+        )
+
+        _ = sim.roms_runtime_settings
+
     def test_more_staged_forcing_files_than_the_gpu_reads_are_refused(
         self, make_simulation: SimulationFactory
     ) -> None:

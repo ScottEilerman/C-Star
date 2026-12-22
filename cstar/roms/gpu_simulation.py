@@ -74,7 +74,11 @@ from cstar.roms.gpu_layout import (
 )
 from cstar.roms.input_dataset import ROMSNestingInfo, netcdf_variable_names
 from cstar.roms.namelist import gpu_namelist_schema_for_ref
-from cstar.roms.precheck import check_gpu_array_sizes, check_gpu_features
+from cstar.roms.precheck import (
+    check_gpu_array_sizes,
+    check_gpu_features,
+    check_gpu_record_sizes,
+)
 from cstar.roms.simulation import IOLayout, ROMSSimulation
 from cstar.system.manager import get_sysmgr
 
@@ -755,9 +759,10 @@ class ROMSGpuSimulation(ROMSSimulation):
     def _check_runtime_settings(self, nml: RomsNamelistBase) -> None:
         """Check the composed namelist against what roms-marbl-gpu needs.
 
-        Rule F, the GPU model's start-up feature guard, and Rule G, the arrays
-        it declares smaller than ucla-roms (also checked before the build), then
-        the base class's rules. Of those, rule D (file names too long to read)
+        Rule F, the GPU model's start-up feature guard, Rule G, the arrays
+        it declares smaller than ucla-roms (also checked before the build),
+        and, from the 0.17 vocabulary on, Rule L, the variables one output record
+        holds, then the base class's rules. Of those, rule D (file names too long to read)
         mirrors the model, with ucla-roms' shorter name buffers; rule E (forcing
         files) allows ucla-roms' limit for the namelist's vocabulary (360 for
         0.11.0, 10000 for 0.17), more than the GPU's 64, which Rule G checks
@@ -790,12 +795,15 @@ class ROMSGpuSimulation(ROMSSimulation):
         ------
         NamelistConsistencyError
             If the namelist switches on a feature the GPU model does not have,
-            gives a GPU-model array more values than the model reads, has an
+            gives a GPU-model array more values than the model reads, asks for an
+            output record with more variables than it writes, has an
             output stream whose rollover does not divide the restart period, or
             names a file too long for the model to read.
         """
         check_gpu_features(nml, type(nml))
         check_gpu_array_sizes(nml)
+        if not type(nml).reads_cppdefs_opt:
+            check_gpu_record_sizes(nml, writers=self.rank_layout.writers)
         super()._check_runtime_settings(nml)
 
         layout = self.rank_layout
