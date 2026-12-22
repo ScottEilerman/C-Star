@@ -30,7 +30,8 @@ from cstar.roms.gpu_external_codebase import CODEBASE_KEY
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from cstar.applications.core import ArtifactSpec
+    from cstar.applications.core import ArtifactSpec, StepFindings
+    from cstar.orchestration.orchestration import LiveWorkplan
     from cstar.roms.simulation import ROMSSimulation
 
 _APP_NAME_LONG: t.Literal["UCLA-ROMS GPU simulation runner"] = (
@@ -88,6 +89,64 @@ class UclaRomsGpuApplication(
             The step's `output/` directory.
         """
         return (RomsFileSystemManager(root).output_dir,)
+
+    @override
+    def blueprint_problems(self, blueprint: UclaRomsGpuBlueprint) -> "Sequence[str]":
+        """Name what in the blueprint's namelist the GPU model stops on.
+
+        Parameters
+        ----------
+        blueprint : UclaRomsGpuBlueprint
+            The blueprint to check.
+
+        Returns
+        -------
+        Sequence[str]
+            One message per limit broken; empty when the namelist is not a file on
+            this machine, which `blueprint_warnings` says.
+        """
+        # deferred: the checks read the namelist and other steps' files
+        from cstar.applications.ucla_roms_gpu.workplan_check import blueprint_findings
+
+        return blueprint_findings(blueprint)[0]
+
+    @override
+    def blueprint_warnings(self, blueprint: UclaRomsGpuBlueprint) -> "Sequence[str]":
+        """Name what in the blueprint's namelist is legal and probably unintended.
+
+        Parameters
+        ----------
+        blueprint : UclaRomsGpuBlueprint
+            A blueprint without problems.
+
+        Returns
+        -------
+        Sequence[str]
+            One message per warning, one of them for a namelist that could not be
+            checked.
+        """
+        from cstar.applications.ucla_roms_gpu.workplan_check import blueprint_findings
+
+        return blueprint_findings(blueprint)[1]
+
+    @override
+    def workplan_findings(self, workplan: "LiveWorkplan") -> "Sequence[StepFindings]":
+        """Check the GPU steps' forcing files, carbonate sensitivities, and deferred
+        blueprints against the GPU model's limits.
+
+        Parameters
+        ----------
+        workplan : LiveWorkplan
+            The transformed workplan.
+
+        Returns
+        -------
+        Sequence[StepFindings]
+            One entry per GPU step with a problem or a warning.
+        """
+        from cstar.applications.ucla_roms_gpu.workplan_check import workplan_findings
+
+        return workplan_findings(workplan)
 
     @override
     def artifacts(self, blueprint: UclaRomsGpuBlueprint) -> "Sequence[ArtifactSpec]":

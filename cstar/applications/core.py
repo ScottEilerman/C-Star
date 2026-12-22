@@ -2,7 +2,7 @@ import enum
 import importlib
 import importlib.util
 import typing as t
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
@@ -30,7 +30,9 @@ from cstar.orchestration.serialization import (
 
 if t.TYPE_CHECKING:
     from cstar.entrypoint.config import ServiceConfiguration
+    from cstar.orchestration.orchestration import LiveWorkplan
     from cstar.orchestration.transforms import Directive
+    from cstar.roms.namelist import RomsNamelistBase
     from cstar.system.toolchain import ToolchainName
 
 JOBFILE_DATE_FORMAT: t.Final[str] = "%Y%m%d_%H%M%S"
@@ -478,6 +480,49 @@ class EmittedBlueprint(ConfiguredBaseModel):
         return self.compute_needs.single_node
 
 
+@dataclass(frozen=True)
+class GeneratedForcing:
+    """The files a producing step will write for one forcing source of the
+    blueprint it emits.
+    """
+
+    kind: str
+    """The forcing kind the files are listed under, e.g. ``"boundary"``."""
+    monthly: bool | None
+    """Whether the source is written as one file per calendar month (`True`) or as
+    one file (`False`); `None` when that is only known once the data is read."""
+
+
+@dataclass(frozen=True)
+class EmittedRun:
+    """What is known of the run of an emitted blueprint before its producer has run."""
+
+    blueprint: Mapping[str, t.Any]
+    """The parts of the emitted blueprint its producer fixes in advance, by
+    blueprint field."""
+    settings: Mapping[str, Mapping[str, t.Any]]
+    """The emitted namelist's values, by group: every value that decides what the run
+    writes. A value the producer sets only while it runs is at its default."""
+    namelist_schema: "type[RomsNamelistBase]"
+    """The namelist schema of the model release the emitted blueprint pins."""
+    forcing: tuple[GeneratedForcing, ...] = ()
+    """The forcing sources the producer writes files for."""
+    uncounted_tracers: str = ""
+    """Why `settings` cannot give the CDR tracer counts yet; empty when it does."""
+
+
+@dataclass(frozen=True)
+class StepFindings:
+    """What an application finds in one step of a workplan before any job is queued."""
+
+    step: str
+    """The name of the step."""
+    problems: tuple[str, ...] = ()
+    """One message per reason the step cannot run."""
+    warnings: tuple[str, ...] = ()
+    """One message per thing the user should see that does not stop the step."""
+
+
 class ArtifactSpec(ConfiguredBaseModel):
     """Declares a pattern an application's run leaves products at, so the step
     record can list them without the application walking its working directory.
@@ -581,6 +626,50 @@ class ApplicationDefinition(t.Protocol, t.Generic[TBlueprint, TRunner]):
         """
         return None
 
+    def emitted_run(self, blueprint: TBlueprint) -> EmittedRun | None:
+        """Describe the run of the blueprint this application publishes, as far as
+        `blueprint` fixes it.
+
+        Asked while a workplan is scheduled, to check a deferred downstream step
+        whose own blueprint does not exist yet. Reads no source data and
+        generates nothing.
+
+        Parameters
+        ----------
+        blueprint : TBlueprint
+            The blueprint of the producing step.
+
+        Returns
+        -------
+        EmittedRun | None
+            The settings, window and forcing of the emitted run, or `None` when
+            the application cannot tell.
+        """
+        return None
+
+    def workplan_findings(self, workplan: "LiveWorkplan") -> Sequence[StepFindings]:
+        """Check this application's steps against the workplan they belong to.
+
+        For what a step's own blueprint does not decide: the content of a
+        deferred blueprint, the window a directive gives the step, and what the
+        steps it reads from will have written. Called once per application when a
+        workplan is scheduled or checked, after every step passed
+        `blueprint_problems` and with overrides already packaged into directives;
+        a step with problems stops the submission, and warnings are logged. A
+        fact that cannot be established is a warning, never a problem.
+
+        Parameters
+        ----------
+        workplan : LiveWorkplan
+            The transformed workplan, holding steps of any application.
+
+        Returns
+        -------
+        Sequence[StepFindings]
+            One entry per step with something to report.
+        """
+        return ()
+
     def build_ahead(
         self,
         blueprint: TBlueprint,
@@ -632,7 +721,7 @@ class ApplicationDefinition(t.Protocol, t.Generic[TBlueprint, TRunner]):
         scheduling a workplan (`cstar workplan submit`, `cstar blueprint submit`,
         `cstar workplan check`) refuses a step whose merged blueprint has any,
         before a job is queued. A deferred step's blueprint does not exist until
-        its producer runs, so it is not checked at schedule time. Check what the
+        its producer runs, so only `workplan_findings` can check it. Check what the
         blueprint decides and what this machine must provide for it (a library
         location the build reads, for example); no data is staged or generated.
         Both callers also ask `unfilled_problems`, for fields a directive may fill.

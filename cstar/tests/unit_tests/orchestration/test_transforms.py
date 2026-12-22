@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 from pydantic import ValidationError
 
-from cstar.applications.core import ArtifactKind, get_application
+from cstar.applications.core import ArtifactKind, StepFindings, get_application
 from cstar.applications.hello_world import HelloWorldBlueprint
 from cstar.applications.ucla_roms.models import UclaRomsBlueprint
 from cstar.applications.ucla_roms.transforms import (
@@ -9644,3 +9644,68 @@ async def test_external_runs_pinned_directory_without_a_manifest_falls_back_to_t
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert [w for w in warnings if str(pinned_dir) in w and fab.uuid in w]
     assert registry.pinned()["spinup"].path == ""
+
+
+def _findings_workplan(tmp_path: Path, blueprint: Path) -> LiveWorkplan:
+    """Three steps of two applications."""
+    return LiveWorkplan(
+        name="findings",
+        description="findings",
+        steps=[
+            LiveStep(
+                name=name,
+                application=application,
+                blueprint=blueprint.as_posix(),
+                working_dir=tmp_path / name,
+            )
+            for name, application in (
+                ("first", "hello_world"),
+                ("second", "hello_world"),
+                ("third", "ucla_roms_gpu"),
+            )
+        ],
+    )
+
+
+def test_workplan_findings_ask_each_application_once(
+    tmp_path: Path, hello_world_bp_path: Path
+) -> None:
+    """Each application's `workplan_findings` is called once per workplan."""
+    workplan = _findings_workplan(tmp_path, hello_world_bp_path)
+    hooks = []
+    for name in ("hello_world", "ucla_roms_gpu"):
+        hooks.append(
+            mock.patch.object(
+                type(get_application(name)), "workplan_findings", return_value=()
+            )
+        )
+
+    with hooks[0] as hello, hooks[1] as gpu:
+        transforms.check_workplan_findings(workplan)
+
+    assert (hello.call_count, gpu.call_count) == (1, 1)
+
+
+def test_workplan_findings_refuse_every_step_and_log_warnings(
+    deferred_workplan: Workplan, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The transformer raises once, listing every step's problems, and logs each
+    warning under its step's name.
+    """
+    found = [
+        StepFindings("producer", problems=("too big", "too many"), warnings=("odd",)),
+        StepFindings("consumer", problems=("not covered",)),
+    ]
+    app = type(get_application("hello_world"))
+
+    with (
+        mock.patch.object(app, "workplan_findings", return_value=found),
+        caplog.at_level(logging.WARNING, logger=transforms.log.name),
+        pytest.raises(ValueError) as excinfo,
+    ):
+        WorkplanTransformer(deferred_workplan).apply()
+
+    message = str(excinfo.value)
+    assert "Step 'producer' cannot run:\n- too big\n- too many" in message
+    assert "Step 'consumer' cannot run:\n- not covered" in message
+    assert "Step 'producer': odd" in caplog.messages

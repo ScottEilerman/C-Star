@@ -1,0 +1,730 @@
+"""Work out what a ROMS step of a workplan will run with, before anything runs.
+
+A step's blueprint alone does not say it: a deferred blueprint does not exist yet,
+`continue-from` sets the start date from a restart another step will write, and
+`nest-from` and `carbonate-sensitivity-from` list files other steps will write.
+:class:`PlannedRuns` follows those references through the workplan (and through the
+external runs it names) and gives each step's namelist settings, run window and
+forcing files, the last as the time span each file will hold.
+
+Nothing is guessed: a fact the workplan does not decide raises
+:class:`PlanUnknownError`, whose message says why.
+"""
+
+import math
+import statistics
+import typing as t
+import warnings
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from functools import cached_property
+from itertools import pairwise
+from pathlib import Path
+
+from cstar.applications.core import EmittedRun, get_application
+from cstar.applications.ucla_roms.transforms import (
+    SOURCE_DELIMITER,
+    SOURCE_KEY_PATH,
+    CarbonateSensitivityDirective,
+    ContinuanceDirective,
+    NestingDirective,
+    _split_sources,
+)
+from cstar.base.exceptions import CstarError, CstarExpectationFailed
+from cstar.base.utils import coerce_datetime, deep_merge
+from cstar.orchestration.models import DeferredBlueprintRef, StepRef
+from cstar.orchestration.orchestration import LiveStep, LiveWorkplan
+from cstar.orchestration.transforms import (
+    ApplyOverridesDirective,
+    ExternalRuns,
+    effective_blueprint,
+)
+from cstar.roms.forcing_window import FileTimes, files_in_window, read_file_times
+from cstar.roms.input_dataset import read_time_axis
+from cstar.roms.namelist import (
+    RomsNamelistBase,
+    gpu_namelist_schema_for_ref,
+    namelist_schema_for_ref,
+)
+from cstar.roms.outputs import (
+    BoundaryFile,
+    CarbonateSensitivityFile,
+    RestartFile,
+    TimestampedOutputFile,
+)
+
+FORCING_KINDS: t.Final = (
+    "tidal",
+    "river",
+    "surface",
+    "boundary",
+    "corrections",
+    "carbonate_sensitivity",
+)
+"""The blueprint's forcing fields whose files ROMS reads through ``frcfiles``."""
+
+_BOUNDARY: t.Final = "boundary"
+_SENSITIVITY: t.Final = "carbonate_sensitivity"
+
+_EPOCH: t.Final = datetime(2000, 1, 1)
+"""The reference date of the time spans made up here; any date serves."""
+
+_ROUNDING: t.Final = 1e-6
+"""Slack when counting whole periods in a window."""
+
+
+_UNREADABLE: t.Final = (CstarError, CstarExpectationFailed, ValueError, OSError)
+"""What loading a blueprint, or asking an application about one, may raise."""
+
+
+class PlanUnknownError(CstarError):
+    """A fact about a planned run that its workplan does not decide."""
+
+
+@dataclass(frozen=True)
+class RecordSpan:
+    """Consecutive forcing records from one source."""
+
+    source: str
+    """What supplies the records, for messages."""
+    first: datetime
+    last: datetime
+    spacing: timedelta | None
+    """The time between records; `None` for a single record."""
+
+
+@dataclass(frozen=True)
+class ForcingCount:
+    """How many files of one forcing kind a run reads."""
+
+    kind: str
+    least: int
+    """The files the run is certain to read."""
+    most: int
+    """The files the run may read."""
+
+
+def _file_times(variable: str, first: datetime, last: datetime) -> FileTimes:
+    """Describe a file that does not exist yet by the span of its records."""
+    day = timedelta(days=1)
+    return FileTimes(
+        variables=frozenset({variable}),
+        raw_spans={"time": ((first - _EPOCH) / day, (last - _EPOCH) / day)},
+        reference=_EPOCH,
+        cyclic=False,
+    )
+
+
+def _months(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """Every calendar month that `start` to `end` touches, as its first moment and
+    the next month's.
+    """
+    months = []
+    first = datetime(start.year, start.month, 1)
+    while first <= end:
+        after = datetime(first.year + first.month // 12, first.month % 12 + 1, 1)
+        months.append((first, after))
+        first = after
+    return months
+
+
+def _positive(settings: Mapping[str, t.Any], key: str, what: str) -> float:
+    """Return a setting that must be positive for its stream to be written."""
+    value = settings.get(key)
+    if not value or value <= 0:
+        msg = f"{what} has no positive {key}"
+        raise PlanUnknownError(msg)
+    return float(value)
+
+
+def namelist_schema(
+    application: str, blueprint: Mapping[str, t.Any]
+) -> type[RomsNamelistBase]:
+    """Select the namelist schema of the model release a blueprint pins.
+
+    Parameters
+    ----------
+    application : str
+        The application the blueprint belongs to (``ucla_roms`` or ``ucla_roms_gpu``).
+    blueprint : Mapping[str, Any]
+        The blueprint's content.
+
+    Returns
+    -------
+    type[RomsNamelistBase]
+    """
+    # Deferred: the GPU application package imports this one.
+    from cstar.applications.ucla_roms_gpu.models import APP_NAME as GPU_APP_NAME
+
+    roms = blueprint["code"]["roms"]
+    ref = roms.get("commit") or roms.get("branch")
+    select = (
+        gpu_namelist_schema_for_ref
+        if application == GPU_APP_NAME
+        else namelist_schema_for_ref
+    )
+    with warnings.catch_warnings():
+        # a ref that is not a release tag warns when it selects the schema
+        warnings.simplefilter("ignore", UserWarning)
+        return select(ref)
+
+
+def blueprint_settings(
+    application: str, blueprint: Mapping[str, t.Any]
+) -> dict[str, dict[str, t.Any]]:
+    """Read the namelist a blueprint lists, with its `namelist_overrides` applied.
+
+    Parameters
+    ----------
+    application : str
+        The application the blueprint belongs to.
+    blueprint : Mapping[str, Any]
+        The blueprint's content.
+
+    Returns
+    -------
+    dict[str, dict[str, Any]]
+        The value of every key of the namelist, by group. Paths and other values
+        C-Star sets when it launches the model are still the file's.
+
+    Raises
+    ------
+    PlanUnknownError
+        If the namelist is not a file on this machine, or cannot be read.
+    """
+    run_time = blueprint["code"]["run_time"]
+    listed = run_time.get("filter") or {}
+    names = [f for f in listed.get("files") or () if str(f).endswith(".nml")]
+    folder = Path(str(run_time["location"]).removeprefix("file://")).expanduser()
+    path = folder / (listed.get("directory") or "") / (names[0] if names else "")
+    if len(names) != 1 or not path.is_file():
+        msg = f"its namelist is not a file on this machine ({run_time['location']})"
+        raise PlanUnknownError(msg)
+    try:
+        nml = namelist_schema(application, blueprint).read(path)
+    except (ValueError, OSError) as err:
+        msg = f"its namelist {path} cannot be read: {err}"
+        raise PlanUnknownError(msg) from err
+    return deep_merge(
+        nml.model_dump(),
+        dict(blueprint.get("namelist_overrides") or {}),
+        replace_lists=True,
+    )
+
+
+class PlannedRuns:
+    """The ROMS runs of a workplan, looked up by step name.
+
+    Each run is worked out once, however many steps refer to it.
+    """
+
+    def __init__(self, workplan: LiveWorkplan) -> None:
+        """Initialize the lookup.
+
+        Parameters
+        ----------
+        workplan : LiveWorkplan
+            A transformed workplan: its steps carry their overrides in the
+            `apply-overrides` directive.
+        """
+        self._steps = {step.name: step for step in workplan.steps}
+        self._external = ExternalRuns(workplan.runs)
+        self._elsewhere: dict[str, PlannedRuns] = {}
+        self._runs: dict[str, PlannedRun] = {}
+        self._emitted: dict[str, EmittedRun] = {}
+
+    def _workplan_of(self, ref: StepRef) -> "PlannedRuns":
+        """Return the lookup of the workplan a step reference points into."""
+        if not ref.is_external:
+            return self
+        if ref.run not in self._elsewhere:
+            try:
+                workplan = self._external.workplan(ref.run)
+            except CstarError as err:
+                raise PlanUnknownError(str(err)) from err
+            self._elsewhere[ref.run] = PlannedRuns(workplan)
+        return self._elsewhere[ref.run]
+
+    def _step(self, name: str) -> LiveStep:
+        """Return a step of this workplan."""
+        if name not in self._steps:
+            msg = f"there is no step {name!r}"
+            raise PlanUnknownError(msg)
+        return self._steps[name]
+
+    def get(self, token: str) -> "PlannedRun":
+        """Return the planned run of a step.
+
+        Parameters
+        ----------
+        token : str
+            A step name, or `<step>@<alias>` for a step of an external run.
+
+        Returns
+        -------
+        PlannedRun
+
+        Raises
+        ------
+        PlanUnknownError
+            If the external run cannot be found, or the step does not exist.
+        """
+        ref = StepRef.parse(token)
+        if ref.is_external:
+            return self._workplan_of(ref).get(ref.step)
+        if ref.step not in self._runs:
+            self._runs[ref.step] = PlannedRun(self._step(ref.step), self)
+        return self._runs[ref.step]
+
+    def emitted(self, token: str) -> EmittedRun:
+        """Return what a producing step will emit for a deferred step.
+
+        Parameters
+        ----------
+        token : str
+            The producing step, as `get` takes it.
+
+        Returns
+        -------
+        EmittedRun
+
+        Raises
+        ------
+        PlanUnknownError
+            If the producer's blueprint cannot be read, or its application
+            cannot tell what it will emit.
+        """
+        ref = StepRef.parse(token)
+        if ref.is_external:
+            return self._workplan_of(ref).emitted(ref.step)
+        if ref.step not in self._emitted:
+            producer = self._step(ref.step)
+            try:
+                emitted = get_application(producer.application).emitted_run(
+                    effective_blueprint(producer)
+                )
+            except _UNREADABLE as err:
+                msg = f"what step {ref.step!r} will emit cannot be told: {err}"
+                raise PlanUnknownError(msg) from err
+            if emitted is None:
+                msg = f"what step {ref.step!r} will emit is only known once it has run"
+                raise PlanUnknownError(msg)
+            self._emitted[ref.step] = emitted
+        return self._emitted[ref.step]
+
+
+class PlannedRun:
+    """What one ROMS step will run with. Every property may raise `PlanUnknownError`."""
+
+    def __init__(self, step: LiveStep, runs: PlannedRuns) -> None:
+        """Initialize the run.
+
+        Parameters
+        ----------
+        step : LiveStep
+            The transformed step.
+        runs : PlannedRuns
+            The runs of the workplan the step belongs to.
+        """
+        self._step = step
+        self._runs = runs
+
+    @property
+    def name(self) -> str:
+        """The name of the step."""
+        return self._step.name
+
+    def _directive(self, key: str) -> Mapping[str, t.Any] | None:
+        """Return the configuration of one of the step's directives, if it has it."""
+        config = self._step.directives.get(key)
+        return config if isinstance(config, Mapping) else None
+
+    @cached_property
+    def emitted(self) -> EmittedRun | None:
+        """What the producer of a deferred step emits; `None` for any other step."""
+        ref = self._step.blueprint_path
+        if not isinstance(ref, DeferredBlueprintRef):
+            return None
+        return self._runs.emitted(ref.from_step)
+
+    @cached_property
+    def blueprint(self) -> dict[str, t.Any]:
+        """The step's blueprint with its overrides applied; for a deferred step, the
+        parts its producer fixes in advance.
+        """
+        if self.emitted is None:
+            try:
+                return effective_blueprint(self._step).model_dump()
+            except _UNREADABLE as err:
+                msg = f"the blueprint of step {self.name!r} cannot be read: {err}"
+                raise PlanUnknownError(msg) from err
+        packaged = self._directive(ApplyOverridesDirective.key()) or {}
+        overrides = packaged.get(ApplyOverridesDirective.KEY_OVERRIDES) or {}
+        return deep_merge(dict(self.emitted.blueprint), dict(overrides))
+
+    @cached_property
+    def schema(self) -> type[RomsNamelistBase]:
+        """The namelist schema of the model release the step runs."""
+        if self.emitted is not None:
+            return self.emitted.namelist_schema
+        return namelist_schema(self._step.application, self.blueprint)
+
+    @cached_property
+    def settings(self) -> dict[str, dict[str, t.Any]]:
+        """The namelist values the step runs with, its overrides applied, by group."""
+        if self.emitted is None:
+            return blueprint_settings(self._step.application, self.blueprint)
+        return deep_merge(
+            {group: dict(values) for group, values in self.emitted.settings.items()},
+            dict(self.blueprint.get("namelist_overrides") or {}),
+            replace_lists=True,
+        )
+
+    @property
+    def uncounted_tracers(self) -> str:
+        """Why the CDR-LiTE tracer counts in `settings` are not the run's; empty when
+        they are. A run whose producer cannot count its tracers has some.
+        """
+        overrides = self.blueprint.get("namelist_overrides") or {}
+        if self.emitted is None or {"nt_cdr_oae", "nt_cdr_dor"} <= set(
+            overrides.get("param_settings") or {}
+        ):
+            return ""
+        return self.emitted.uncounted_tracers
+
+    def group(self, name: str) -> Mapping[str, t.Any]:
+        """Return one namelist group of `settings`, empty if there is none.
+
+        Parameters
+        ----------
+        name : str
+            The group's name.
+
+        Returns
+        -------
+        Mapping[str, Any]
+        """
+        return self.settings.get(name) or {}
+
+    @cached_property
+    def end(self) -> datetime:
+        """The end of the run."""
+        return coerce_datetime(self.blueprint["runtime_params"]["end_date"])
+
+    @cached_property
+    def start(self) -> datetime:
+        """The start of the run: the restart `continue-from` selects, else the
+        blueprint's start date.
+        """
+        config = self._directive(ContinuanceDirective.key())
+        if config is None:
+            return coerce_datetime(self.blueprint["runtime_params"]["start_date"])
+        if ContinuanceDirective.KEY_TIMESTAMP in config:
+            return ContinuanceDirective._parse_timestamp(
+                config[ContinuanceDirective.KEY_TIMESTAMP]
+            )
+        if sources := ContinuanceDirective.referenced_steps(config):
+            return self._runs.get(sources[0]).last_restart
+        path = Path(str(config.get(ContinuanceDirective.KEY_PATH)))
+        try:
+            restart = RestartFile.find(path)
+        except (ValueError, OSError):
+            restart = None
+        if restart is None:
+            msg = f"the restart it continues from is not on this machine ({path})"
+            raise PlanUnknownError(msg)
+        return restart.timestamp
+
+    @cached_property
+    def last_restart(self) -> datetime:
+        """The time of the last restart the run writes."""
+        output = self.group("basic_output_settings")
+        what = f"the restart output of step {self.name!r}"
+        if not output.get("wrt_file_rst") or output.get("monthly_restarts"):
+            msg = f"{what} is off, or written once a month"
+            raise PlanUnknownError(msg)
+        period = _positive(output, "output_period_rst", what)
+        count = self._periods(period)
+        if count < 1:
+            msg = f"step {self.name!r} is shorter than its restart period"
+            raise PlanUnknownError(msg)
+        return self.start + timedelta(seconds=count * period)
+
+    def _periods(self, period: float) -> int:
+        """How many whole periods of `period` seconds the run holds."""
+        return math.floor((self.end - self.start).total_seconds() / period + _ROUNDING)
+
+    @cached_property
+    def boundary_output(self) -> tuple[FileTimes, ...]:
+        """The boundary files the run extracts for a nested child, by their records.
+
+        ROMS writes a record every period from one period after the start, and
+        starts a file every ``nrpf_extract`` records.
+        """
+        extract = self.group("extract_data_settings")
+        what = f"the boundary extraction of step {self.name!r}"
+        if not extract.get("do_extract"):
+            msg = f"{what} is off"
+            raise PlanUnknownError(msg)
+        period = _positive(extract, "output_period_extract", what)
+        per_file = int(_positive(extract, "nrpf_extract", what))
+        count = self._periods(period)
+
+        def at(record: int) -> datetime:
+            return self.start + timedelta(seconds=record * period)
+
+        return tuple(
+            _file_times(_BOUNDARY, at(done + 1), at(min(done + per_file, count)))
+            for done in range(0, count, per_file)
+        )
+
+    @property
+    def writes_sensitivities(self) -> bool:
+        """Whether the run writes the carbonate sensitivities a CDR-LiTE run reads."""
+        gas = self.group("cdr_gas_exch_output_settings")
+        return bool(gas.get("do_cdr_gas_exch_output"))
+
+    @cached_property
+    def silent_sensitivity_sources(self) -> tuple[str, ...]:
+        """The steps `carbonate-sensitivity-from` names that write no sensitivities."""
+        config = self._directive(CarbonateSensitivityDirective.key())
+        if config is None:
+            return ()
+        return tuple(
+            token
+            for token in CarbonateSensitivityDirective.referenced_steps(config)
+            if not self._runs.get(token).writes_sensitivities
+        )
+
+    @property
+    def takes_sensitivities_from_steps(self) -> bool:
+        """Whether the step has a `carbonate-sensitivity-from` directive."""
+        return self._directive(CarbonateSensitivityDirective.key()) is not None
+
+    @property
+    def lists_forcing(self) -> bool:
+        """Whether the blueprint names forcing files, of any kind."""
+        return any(self._listed(kind) for kind in FORCING_KINDS)
+
+    @cached_property
+    def sensitivity_output(self) -> tuple[FileTimes, ...]:
+        """The ``_cdrgas`` files the run writes, by their records.
+
+        ROMS writes one extra record at the start and one at the end of the run,
+        which do not count toward ``nrpf_cdr_gas``, so together the files span
+        the whole run.
+        """
+        gas = self.group("cdr_gas_exch_output_settings")
+        what = f"the CDR gas-exchange output of step {self.name!r}"
+        period = _positive(gas, "output_period_cdr_gas", what)
+        per_file = int(_positive(gas, "nrpf_cdr_gas", what))
+        count = self._periods(period)
+        files = max(1, math.ceil(count / per_file))
+
+        def at(record: int) -> datetime:
+            return self.start + timedelta(seconds=record * period)
+
+        return tuple(
+            _file_times(
+                _SENSITIVITY,
+                self.start if i == 0 else at(i * per_file + 1),
+                self.end if i == files - 1 else at((i + 1) * per_file),
+            )
+            for i in range(files)
+        )
+
+    @cached_property
+    def sensitivity_sources(self) -> tuple[RecordSpan, ...]:
+        """The carbonate sensitivities the run is given, in the order ROMS reads
+        them; empty when it is given none.
+
+        A source step that writes none is left out. Files of a climatology, which
+        ROMS repeats, span any run.
+        """
+        config = self._directive(CarbonateSensitivityDirective.key())
+        if config is None:
+            return self._spans_of_files(self._listed(_SENSITIVITY))
+        spans = []
+        for token in CarbonateSensitivityDirective.referenced_steps(config):
+            source = self._runs.get(token)
+            if not source.writes_sensitivities:
+                continue
+            gas = source.group("cdr_gas_exch_output_settings")
+            period = _positive(gas, "output_period_cdr_gas", f"step {token!r}")
+            spans.append(
+                RecordSpan(
+                    f"step {token!r}",
+                    source.start,
+                    source.end,
+                    timedelta(seconds=period),
+                )
+            )
+        if CarbonateSensitivityDirective.KEY_PATH in config:
+            paths = self._source_files(CarbonateSensitivityFile, config)
+            spans.extend(self._spans_of_files(paths))
+        return tuple(spans)
+
+    @staticmethod
+    def _spans_of_files(paths: Sequence[Path]) -> tuple[RecordSpan, ...]:
+        """Read the carbonate sensitivity records of files on this machine."""
+        spans = []
+        for path in paths:
+            if not path.is_file():
+                msg = f"{path} is not on this machine"
+                raise PlanUnknownError(msg)
+            try:
+                axis = read_time_axis(path, CarbonateSensitivityFile.TIME_VARIABLE)
+            except Exception as err:
+                msg = f"{path} cannot be read: {err}"
+                raise PlanUnknownError(msg) from err
+            if axis is None or not axis.values or axis.reference is None:
+                msg = f"{path} does not say when its records are"
+                raise PlanUnknownError(msg)
+            origin = axis.reference.date
+            if axis.reference.cyclic:
+                spans.append(RecordSpan(str(path), datetime.min, datetime.max, None))
+                continue
+            # one span per record: the caller judges the gaps between them
+            times = [origin + timedelta(days=value) for value in axis.values]
+            steps = [b - a for a, b in pairwise(times)]
+            spacing = statistics.median_low(steps) if steps else None
+            spans.extend(RecordSpan(str(path), at, at, spacing) for at in times)
+        return tuple(spans)
+
+    def _listed(self, kind: str) -> list[Path]:
+        """The files the blueprint lists for a forcing kind."""
+        dataset = (self.blueprint.get("forcing") or {}).get(kind) or {}
+        return [Path(str(r["location"])) for r in dataset.get("data") or ()]
+
+    @staticmethod
+    def _source_files(
+        file_cls: type[TimestampedOutputFile], config: Mapping[str, t.Any]
+    ) -> list[Path]:
+        """The files under a directive's `path` sources, which must be on this machine."""
+        found: list[Path] = []
+        for token in _split_sources(config[SOURCE_KEY_PATH], SOURCE_DELIMITER):
+            try:
+                files = file_cls.find(Path(token))
+            except (ValueError, OSError):
+                files = None
+            if not files:
+                msg = f"{token} holds no {file_cls.LABEL} files on this machine"
+                raise PlanUnknownError(msg)
+            if any(file.is_partitioned for file in files):
+                msg = f"the {file_cls.LABEL} files under {token} are not joined"
+                raise PlanUnknownError(msg)
+            found.extend(file.path for file in files)
+        return found
+
+    def forcing_counts(self, *, read_files: bool) -> tuple[ForcingCount, ...]:
+        """Count the forcing files the run reads, by kind.
+
+        C-Star gives ROMS only the files that hold records the run's window
+        needs (:func:`~cstar.roms.forcing_window.files_in_window`), so files are
+        counted against the step's own window, not the producer's.
+
+        Parameters
+        ----------
+        read_files : bool
+            Open the files that exist to see which the window needs. Without it,
+            every listed file counts as one the run may read.
+
+        Returns
+        -------
+        tuple[ForcingCount, ...]
+            One entry per kind with files.
+        """
+        counts = []
+        for kind in FORCING_KINDS:
+            least, most = self._count(kind, read_files=read_files)
+            if most:
+                counts.append(ForcingCount(kind, least, most))
+        return tuple(counts)
+
+    def _count(self, kind: str, *, read_files: bool) -> tuple[int, int]:
+        """Count the files of one forcing kind: the fewest and the most."""
+        directives: dict[
+            str, type[NestingDirective] | type[CarbonateSensitivityDirective]
+        ] = {
+            _BOUNDARY: NestingDirective,
+            _SENSITIVITY: CarbonateSensitivityDirective,
+        }
+        directive = directives.get(kind)
+        config = self._directive(directive.key()) if directive else None
+        if directive is None or config is None:
+            if paths := self._listed(kind):
+                return self._count_files(paths, read_files=read_files)
+            return self._count_generated(kind)
+
+        planned: list[FileTimes] = []
+        if directive.KEY_PATH in config:
+            file_cls = BoundaryFile if kind == _BOUNDARY else CarbonateSensitivityFile
+            paths = self._source_files(file_cls, config)
+            return self._count_files(paths, read_files=read_files)
+        for token in directive.referenced_steps(config):
+            source = self._runs.get(token)
+            planned += (
+                source.boundary_output
+                if kind == _BOUNDARY
+                else source.sensitivity_output
+            )
+        needed = sum(files_in_window(planned, self.start, self.end))
+        return needed, needed
+
+    def _count_files(
+        self, paths: Sequence[Path], *, read_files: bool
+    ) -> tuple[int, int]:
+        """Count the listed files the window needs; a file that is not here may be."""
+        if not read_files:
+            return 0, len(paths)
+        here = [path for path in paths if path.is_file()]
+        times = [read_file_times(path) for path in here]
+        needed = sum(files_in_window(times, self.start, self.end))
+        return needed, needed + len(paths) - len(here)
+
+    def _count_generated(self, kind: str) -> tuple[int, int]:
+        """Count the files the producer of a deferred step will write for a kind."""
+        if self.emitted is None:
+            return 0, 0
+        return generated_files(self.emitted, kind, self.start, self.end)
+
+
+def generated_files(
+    emitted: EmittedRun, kind: str, start: datetime, end: datetime
+) -> tuple[int, int]:
+    """Count the files a producer writes for a forcing kind that a window needs.
+
+    Parameters
+    ----------
+    emitted : EmittedRun
+        The run the producer emits; its dates are the window the files cover.
+    kind : str
+        The forcing kind, one of `FORCING_KINDS`.
+    start : datetime
+        The start of the window.
+    end : datetime
+        The end of the window.
+
+    Returns
+    -------
+    tuple[int, int]
+        The fewest and the most files. They differ for a source that is grouped
+        into files only once its data is read.
+    """
+    produced = emitted.blueprint["runtime_params"]
+    first, last = (coerce_datetime(produced[key]) for key in ("start_date", "end_date"))
+    months = _months(first, last)
+    by_month = [
+        _file_times(kind, max(first, month), min(last, after - timedelta(hours=1)))
+        for month, after in months
+    ]
+    needed = max(1, sum(files_in_window(by_month, start, end)))
+    within = max(1, sum(month < end and start < after for month, after in months))
+    least = most = 0
+    for source in emitted.forcing:
+        if source.kind != kind:
+            continue
+        least += within if source.monthly else 1
+        most += 1 if source.monthly is False else needed
+    return least, most
