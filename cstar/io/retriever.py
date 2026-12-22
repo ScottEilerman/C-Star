@@ -364,9 +364,11 @@ class RemoteRepositoryRetriever(Retriever):
         """
         try:
             _pull(local_path=target_dir)
-        except Exception:
-            msg = f"An error occurred while refreshing {self.source.location}"
-            self.log.exception(msg)
+        except Exception as ex:
+            # not an error yet: the caller decides what the failure means
+            self.log.info(
+                f"An error occurred while refreshing {self.source.location}: {ex}"
+            )
         else:
             return True
 
