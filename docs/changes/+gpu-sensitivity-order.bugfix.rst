@@ -1,1 +1,1 @@
-A ``ucla_roms_gpu`` run is refused at launch when its carbonate sensitivity files are listed in an order that makes the GPU model skip records the run needs and interpolate across the gap without a message.
+A ``ucla_roms_gpu`` run is refused at launch when the order of its carbonate sensitivity files makes the GPU model skip records without a message and start before the first one left, or read across a gap of more than twice their spacing.
