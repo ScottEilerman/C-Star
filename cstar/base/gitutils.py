@@ -118,14 +118,31 @@ def _pull(local_path: str | Path) -> None:
     `git maintenance run --auto` in the background, which goes on writing into the
     repository (e.g. a commit-graph) after `pull` returns. The repository cache is
     copied right after it is pulled, and a file renamed under the copy fails it.
+
+    Only a fast-forward is accepted, whatever `pull.rebase` says. If the remote has
+    rewritten its history, this fails instead of making a commit of its own here, or of
+    keeping commits that the remote's branch no longer has.
+
+    Raises
+    ------
+    RuntimeError
+        If the pull fails, or leaves the branch with commits the remote's does not have.
     """
+    git = f"git -C {shlex.quote(str(local_path))}"
     _run_cmd(
-        f"git -C {shlex.quote(str(local_path))} -c maintenance.auto=false -c gc.auto=0 pull",
+        f"{git} -c maintenance.auto=false -c gc.auto=0 pull --ff-only",
         msg_pre=f"Pulling latest to `{local_path}`",
         msg_post=f"Pulled latest in {local_path}",
         msg_err=f"Error when pulling latest changes to {local_path}",
         raise_on_error=True,
     )
+    # to git, a branch that the remote has only moved back is "already up to date"
+    ahead = _run_cmd(
+        f"{git} rev-list --count '@{{upstream}}..HEAD'", raise_on_error=True
+    )
+    if int(ahead):
+        msg = f"{local_path} has {ahead} commit(s) that the remote's branch does not"
+        raise RuntimeError(msg)
 
 
 def _checkout(source_repo: str, local_path: str | Path, checkout_target: str) -> None:
@@ -348,7 +365,9 @@ def _local_repo_damage(local_repo: Path) -> str:
     # versions of git report for a leftover lock file. From 64 up, git could not run.
     fsck = "git fsck --no-dangling --no-progress >/dev/null 2>&1; echo $?"
     status = int(_run_cmd(cmd=fsck, cwd=local_repo))
-    damaged = status >= 64 or bool(status & (2 | 4))
+    if status >= 64:
+        return f"`git fsck` could not check it (exit status {status})"
+    damaged = bool(status & (2 | 4))
     if status & 1 and not damaged:
         # old repositories hold malformed objects, and a new clone would too; only
         # `verify-pack` tells them from the damaged objects in a pack

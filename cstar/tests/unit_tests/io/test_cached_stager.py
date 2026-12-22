@@ -129,6 +129,23 @@ def cached_clone(
         yield t.cast("CRRS", source_data.stager)._get_cache_path()
 
 
+@pytest.fixture(params=["unset", "false", "true"])
+def pull_rebase(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Set git's `pull.rebase` as users can in their own settings, and return it.
+
+    With `false` a plain `git pull` merges a history that has diverged, and with `true`
+    it rebases onto it. Either can commit, so git needs the name of a user.
+    """
+    settings = {"user.name": "test", "user.email": "test@example.com"}
+    if request.param != "unset":
+        settings["pull.rebase"] = request.param
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
+    for i, (key, value) in enumerate(settings.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+    return request.param
+
+
 def _commit_readme(repo: Path, text: str) -> None:
     """Commit a new `README.md` to `repo`."""
     (repo / "README.md").write_text(text)
@@ -544,11 +561,51 @@ def test_cached_stager_replaces_a_clone_that_cannot_be_refreshed(
     assert _directories(cache_home) == [cached_clone]
 
 
+@pytest.mark.usefixtures("pull_rebase")
+@pytest.mark.parametrize("new_commit", [True, False], ids=["replaced", "moved-back"])
+def test_cached_stager_stages_a_rewritten_branch_as_the_remote_has_it(
+    tmp_path: Path,
+    upstream: Path,
+    remote_repo_uri: str,
+    cached_clone: Path,
+    new_commit: bool,
+) -> None:
+    """Verify that a branch whose history the remote has rewritten is staged at the
+    remote's own commit, whatever the user has git do with diverged histories.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        A temporary path to stage the repository into
+    upstream : Path
+        The repository behind `remote_repo_uri`
+    remote_repo_uri : str
+        URI of the repository to stage
+    cached_clone : Path
+        The cached clone
+    new_commit : bool
+        Whether the remote's branch has a new commit in place of those it dropped
+    """
+    _git(upstream, "reset", "-q", "--hard", "v1")
+    if new_commit:
+        (upstream / "other.txt").write_text("merges without a conflict\n")
+        _git(upstream, "add", "other.txt")
+        _git(upstream, "commit", "-q", "-m", "rewritten")
+
+    staged = SourceData(remote_repo_uri, identifier="main").stage(tmp_path / "step")
+
+    head = _git(upstream, "rev-parse", "HEAD")
+    assert _git(staged.path, "rev-parse", "HEAD") == head
+    assert _git(cached_clone, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.usefixtures("pull_rebase")
 def test_cached_stager_keeps_a_commit_that_the_remote_has_dropped(
     tmp_path: Path, upstream: Path, remote_repo_uri: str, cached_clone: Path
 ) -> None:
     """Verify that a commit is staged from the cached clone if `git pull` fails because
-    the remote has rewritten its history: a new clone would lack that commit.
+    the remote has rewritten its history: a new clone would lack that commit. The two
+    histories conflict, so a merge would stop halfway.
 
     Parameters
     ----------
@@ -607,7 +664,7 @@ def test_cached_stager_uses_the_cached_clone_if_cloning_fails(
     assert (staged.path / "README.md").read_text() == "upstream\n"
     [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert "was not checked against the remote" in warning.getMessage()
-    assert "nor cloned again: All 3 clone attempts have failed" in warning.getMessage()
+    assert "nor replaced by a new clone: All 3 clone" in warning.getMessage()
     assert _contents(cached_clone) == before
     assert _directories(cache_home) == [cached_clone]
 
@@ -719,7 +776,9 @@ def test_cached_stager_puts_the_old_clone_back(
 
     with (
         mock.patch.object(Path, "rename", autospec=True, side_effect=refuse_new_clone),
-        pytest.raises(CstarError, match="was not replaced.*Simulated failure"),
+        pytest.raises(
+            CstarError, match="made or put in its place: .*Simulated failure"
+        ),
     ):
         SourceData(remote_repo_uri, identifier="v1").stage(tmp_path / "step")
 

@@ -546,7 +546,8 @@ class TestLocalRepoDamage:
             _git(tmp_path, "fsck", "--no-dangling")
         assert fsck.value.returncode == 128
         assert not _has_local_modifications(tmp_path)
-        assert "missing or damaged objects" in _local_repo_damage(tmp_path)
+        damage = _local_repo_damage(tmp_path)
+        assert damage == "`git fsck` could not check it (exit status 128)"
 
     def test_malformed_commit(self, tmp_path):
         """A commit that `git fsck` finds fault with, but that is whole, is sound."""

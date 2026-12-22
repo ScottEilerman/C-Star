@@ -195,9 +195,11 @@ class CachedRemoteRepositoryStager(Stager):
         Store the result in a local repository cache for re-use. Refreshing the
         cache and copying it to `target_dir` hold an exclusive lock on a file
         beside the cache, so steps staging the same repository at once take turns.
-        A new clone replaces a cache that is damaged or cannot be refreshed. If the
-        remote cannot be reached or cloned, a sound cache that holds the tag or
-        commit asked for is used as it is, with a warning that names the commit.
+        A new clone replaces a cache that is damaged, and one that cannot be refreshed
+        unless it holds the commit asked for. If no new clone can be had, a sound cache
+        that holds the tag asked for is used too, and any other fails the step and stays
+        as it was. Using a cache that was not refreshed logs a warning that names the
+        commit.
         A step still refused the lock after `CACHE_LOCK_TIMEOUT` seconds clones the
         repository straight into `target_dir` and leaves the cache alone. On a file
         system without `flock` support the cache is used without the lock, with a
@@ -320,11 +322,11 @@ class CachedRemoteRepositoryStager(Stager):
                 if not commit:
                     msg = (
                         f"Unable to stage {location}: its cached clone {cache_path} "
-                        f"cannot be used ({reason}), and was not replaced, because "
-                        f"cloning the repository again failed: {ex}"
+                        f"cannot be used ({reason}), and was not replaced, because a "
+                        f"new clone could not be made or put in its place: {ex}"
                     )
                     raise CstarError(msg) from ex
-                reason = f"it could not be refreshed, nor cloned again: {ex}"
+                reason = f"it could not be refreshed, nor replaced by a new clone: {ex}"
 
         log.warning(
             "Staging the cached clone of %s, using its commit %s for %r, which was not "
