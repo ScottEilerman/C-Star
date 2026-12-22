@@ -208,6 +208,8 @@ _SKIP = {
         # named boxes turned to land: reached through `domain.grid_kwargs`, which is
         # passed on as it is; no wizard field yet
         "closed_areas",
+        # named straits that keep a least depth: reached the same way
+        "passages",
         "verbose",  # debug/dev only
         "filename",  # for loading an existing grid file, not generating
         # rt 5.5.0 myroms only; UCLA-ROMS uses only Vtransform 2, Vstretching 4
