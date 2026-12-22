@@ -26,6 +26,8 @@ import math
 import os
 import shlex
 from dataclasses import dataclass
+from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -72,10 +74,26 @@ from cstar.roms.gpu_layout import (
     suggested_writers_per_node,
     writers_per_file,
 )
-from cstar.roms.input_dataset import ROMSNestingInfo, netcdf_variable_names
+from cstar.roms.input_dataset import (
+    ROMSNestingInfo,
+    netcdf_variable_names,
+    read_time_axis,
+)
 from cstar.roms.namelist import gpu_namelist_schema_for_ref
-from cstar.roms.precheck import check_gpu_array_sizes, check_gpu_features
+from cstar.roms.outputs import CarbonateSensitivityFile
+from cstar.roms.precheck import (
+    check_gpu_array_sizes,
+    check_gpu_features,
+    check_gpu_record_sizes,
+    check_gpu_tracer_count,
+)
 from cstar.roms.simulation import IOLayout, ROMSSimulation
+from cstar.roms.source_coverage import (
+    READ_ORDER_REMEDY,
+    SourceRecords,
+    date_after,
+    order_problems,
+)
 from cstar.system.manager import get_sysmgr
 
 if TYPE_CHECKING:
@@ -755,13 +773,14 @@ class ROMSGpuSimulation(ROMSSimulation):
     def _check_runtime_settings(self, nml: RomsNamelistBase) -> None:
         """Check the composed namelist against what roms-marbl-gpu needs.
 
-        Rule F, the GPU model's start-up feature guard, and Rule G, the arrays
-        it declares smaller than ucla-roms (also checked before the build), then
-        the base class's rules. Of those, rule D (file names too long to read)
-        mirrors the model, with ucla-roms' shorter name buffers; rule E (forcing
-        files) allows ucla-roms' limit for the namelist's vocabulary (360 for
-        0.11.0, 10000 for 0.17), more than the GPU's 64, which Rule G checks
-        first;
+        Rule F, the GPU model's start-up feature guard, Rule G, the arrays
+        it declares smaller than ucla-roms (also checked before the build),
+        and, from the 0.17 vocabulary on, Rule M, the passive tracers it advects,
+        and Rule L, the variables one output record holds, then the base class's
+        rules. Of those, rule D (file names too long to read) mirrors the model,
+        with ucla-roms' shorter name buffers; rule E (forcing files) allows
+        ucla-roms' limit for the namelist's vocabulary (360 for 0.11.0, 10000 for
+        0.17), more than the GPU's 64, which Rule G checks first;
         rule A (every output stream's rollover divides the restart period) the
         GPU model does not check, but it names and splits files as ucla-roms
         does, so a rollover that does not divide the restart period leaves a
@@ -790,12 +809,17 @@ class ROMSGpuSimulation(ROMSSimulation):
         ------
         NamelistConsistencyError
             If the namelist switches on a feature the GPU model does not have,
-            gives a GPU-model array more values than the model reads, has an
-            output stream whose rollover does not divide the restart period, or
-            names a file too long for the model to read.
+            gives a GPU-model array more values than the model reads, has more
+            passive tracers than it advects, asks for an output record with more
+            variables than it writes, has an output stream whose rollover does
+            not divide the restart period, or names a file too long for the model
+            to read.
         """
         check_gpu_features(nml, type(nml))
         check_gpu_array_sizes(nml)
+        if not type(nml).reads_cppdefs_opt:
+            check_gpu_tracer_count(nml)
+            check_gpu_record_sizes(nml, writers=self.rank_layout.writers)
         super()._check_runtime_settings(nml)
 
         layout = self.rank_layout
@@ -837,6 +861,48 @@ class ROMSGpuSimulation(ROMSSimulation):
             No warnings.
         """
         return []
+
+    def _validate_forcing_coverage(self) -> None:
+        """Refuse forcing that does not cover the run, or carbonate sensitivities
+        listed in an order that makes the GPU model skip records the run needs.
+
+        Raises
+        ------
+        ValueError
+            As the base class does, or for the order (`order_problems`).
+        """
+        super()._validate_forcing_coverage()
+        nml = self._composed_namelist()
+        if self.start_date is None or not self._reads_carbonate_sensitivity_files(nml):
+            return
+        origin, day = self.start_date, timedelta(days=1)
+        sources = []
+        for dataset in self.carbonate_sensitivity:
+            for path in dataset._working_copy_files():
+                axis = read_time_axis(path, CarbonateSensitivityFile.TIME_VARIABLE)
+                if axis is None or axis.reference is None or not axis.values:
+                    self.log.warning(
+                        f"{path.name} does not say when its records are, so the order "
+                        "of the carbonate sensitivity files was not checked"
+                    )
+                    return
+                if axis.reference.cyclic:
+                    return
+                sources.append(
+                    SourceRecords.placed(path.name, axis, axis.reference.date, origin)
+                )
+        if not sources:
+            return
+        self._derive_ntimes(nml)
+        start = ((self._roms_start() or self.start_date) - origin) / day
+        end = start + nml.time_stepping.ntimes * nml.time_stepping.dt / 86400
+        if gaps := order_problems(
+            sources, start, end, when=partial(date_after, origin)
+        ):
+            raise ValueError(
+                f"The GPU model would not read every carbonate sensitivity record this "
+                f"run needs: {'; '.join(gaps)}. {READ_ORDER_REMEDY}"
+            )
 
     def _cdr_lite_enabled(self) -> bool:
         """Whether the run has CDR_LITE tracers.
@@ -996,10 +1062,11 @@ class ROMSGpuSimulation(ROMSSimulation):
             `NETCDFHOME` is not set, or a variable of the toolchain's link flags
             is not set.
         NamelistConsistencyError
-            If the namelist file or the overrides give a GPU-model array more
-            values than the model reads (Rule G), checked before the compile.
-            The forcing files C-Star lists from the staged inputs are checked
-            later, with the runtime settings, before launch.
+            If the overrides give a GPU-model array more values than the model
+            reads (Rule G), checked before the compile. The forcing files the
+            namelist file lists are not the run's: C-Star lists the staged inputs
+            in their place, and checks those with the runtime settings, before
+            launch.
         RuntimeError
             If an error occurs during the compilation process.
 
@@ -1016,9 +1083,10 @@ class ROMSGpuSimulation(ROMSSimulation):
             )
 
         self._gpu_environment()
-        # Rule G before the compile, on the namelist file and the overrides; the
-        # forcing list derived from the staged inputs is checked before launch
-        check_gpu_array_sizes(self._composed_namelist())
+        # Rule G before the compile, on the overrides alone: the forcing list of
+        # the namelist file (Forge writes its whole window's) gives way to the
+        # staged inputs', which is checked before launch
+        check_gpu_array_sizes(self.namelist_overrides)
         key = self._gpu_build_key()
 
         build_dir = codebase_copy.path / GPU_BUILD_DIR_NAME

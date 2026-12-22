@@ -248,7 +248,7 @@ def resolve_step_root(workplan: "LiveWorkplan", name: str) -> Path:
     return lookup_step(workplan, name).fsm.root_dir
 
 
-def _split_sources(value: t.Any, delimiter: str) -> list[str]:
+def split_sources(value: t.Any, delimiter: str) -> list[str]:
     """Split a delimited scalar into an ordered list of trimmed, non-empty tokens.
 
     Parameters
@@ -406,7 +406,7 @@ def collect_output_files(
     """
     found_files: list[_OutputFileT] = []
 
-    for token in _split_sources(path_value, SOURCE_DELIMITER) if path_value else ():
+    for token in split_sources(path_value, SOURCE_DELIMITER) if path_value else ():
         try:
             found = file_cls.find(Path(token), notfound_ok=False) or ()
         except FileNotFoundError as err:
@@ -517,7 +517,7 @@ class ContinuanceDirective(OverrideDirective):
         return "continue-from"
 
     @classmethod
-    def _parse_timestamp(cls, value: t.Any) -> datetime:
+    def parse_timestamp(cls, value: t.Any) -> datetime:
         """Parse a `timestamp` config value into the restart time it selects.
 
         YAML delivers the value as a `datetime`, `date`, `int` or `str`
@@ -620,7 +620,7 @@ class ContinuanceDirective(OverrideDirective):
 
         if cls.KEY_TIMESTAMP in config:
             try:
-                cls._parse_timestamp(config[cls.KEY_TIMESTAMP])
+                cls.parse_timestamp(config[cls.KEY_TIMESTAMP])
             except ValueError as err:
                 problems.append(f"Invalid continuance transform configuration: {err}")
 
@@ -722,7 +722,7 @@ class ContinuanceDirective(OverrideDirective):
             raise NotImplementedError("; ".join(problems))
 
         timestamp = (
-            self._parse_timestamp(self._config[self.KEY_TIMESTAMP])
+            self.parse_timestamp(self._config[self.KEY_TIMESTAMP])
             if self.KEY_TIMESTAMP in self._config
             else None
         )
@@ -875,7 +875,7 @@ class NestingDirective(OverrideDirective):
 
         target_value = config.get(cls.KEY_PATH)
         sources = (
-            list(_split_sources(target_value, cls.SOURCE_DELIMITER))
+            list(split_sources(target_value, cls.SOURCE_DELIMITER))
             if target_value
             else []
         )
@@ -924,7 +924,7 @@ class NestingDirective(OverrideDirective):
         """
         if not (value := config.get(cls.KEY_STEP)):
             return ()
-        return _split_sources(value, cls.SOURCE_DELIMITER)
+        return split_sources(value, cls.SOURCE_DELIMITER)
 
     def _generate_overrides(self) -> dict[str, t.Any]:
         """Create an overrides dictionary that will result in the modified blueprint.
@@ -1095,7 +1095,7 @@ class CarbonateSensitivityDirective(OverrideDirective):
             )
 
         path_value = config.get(cls.KEY_PATH)
-        sources = _split_sources(path_value, cls.SOURCE_DELIMITER) if path_value else []
+        sources = split_sources(path_value, cls.SOURCE_DELIMITER) if path_value else []
         sources.extend(cls.referenced_steps(config))
 
         if not sources:
@@ -1141,7 +1141,7 @@ class CarbonateSensitivityDirective(OverrideDirective):
         """
         if not (value := config.get(cls.KEY_STEP)):
             return ()
-        return _split_sources(value, cls.SOURCE_DELIMITER)
+        return split_sources(value, cls.SOURCE_DELIMITER)
 
     def _generate_overrides(self) -> dict[str, t.Any]:
         """Create an overrides dictionary that will result in the modified blueprint.

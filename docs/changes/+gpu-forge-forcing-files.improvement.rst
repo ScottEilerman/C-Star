@@ -1,0 +1,1 @@
+Forge warns, instead of stopping, when the window of a ``ucla_roms_gpu`` blueprint has more than 64 forcing files, because each run reads only the files of its own dates; a run that needs more than 64 is still refused.

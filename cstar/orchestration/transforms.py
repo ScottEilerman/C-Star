@@ -1166,9 +1166,51 @@ class WorkplanTransformer(LoggingMixin):
             # pin each external run to the record resolved now
             update["runs"] = self.external.pinned()
 
-        self._transformed = self.original.model_copy(update=update)
+        transformed = self.original.model_copy(update=update)
+        check_workplan_findings(transformed)
+        self._transformed = transformed
 
         return self._transformed
+
+
+def check_workplan_findings(workplan: Workplan) -> None:
+    """Ask each application about its steps in the context of the whole workplan.
+
+    `preflight_overrides` checks a step by its own blueprint; this covers what
+    only the workplan decides (`ApplicationDefinition.workplan_findings`), so it
+    runs on the transformed steps, deferred ones included. Warnings are logged,
+    prefixed with the step name.
+
+    Parameters
+    ----------
+    workplan : Workplan
+        The workplan with every step transformed.
+
+    Raises
+    ------
+    ValueError
+        If an application names a problem with any step; all of them are listed.
+    """
+    live = LiveWorkplan.model_validate(workplan.model_dump(by_alias=True))
+    refused: list[str] = []
+    for application in dict.fromkeys(step.application for step in live.steps):
+        for found in get_application(application).workplan_findings(live):
+            for warning in found.warnings:
+                log.warning("Step %r: %s", found.step, warning)
+            if found.problems:
+                refused.append(_refusal(found.step, found.problems))
+    if refused:
+        raise ValueError("\n".join(refused))
+
+
+def _refusal(step_name: str, problems: Sequence[str]) -> str:
+    """Word the refusal of a step, keeping a problem's own line breaks indented."""
+    return "\n".join(
+        [
+            f"Step {step_name!r} cannot run:",
+            *(f"- {p}".replace("\n", "\n  ") for p in problems),
+        ]
+    )
 
 
 class OverrideTransform(Transform[LiveStep]):
@@ -1321,7 +1363,8 @@ def preflight_overrides(step: LiveStep) -> LiveStep:
     step name. A deferred step's blueprint is not
     available at schedule time, so it is returned unchanged; its overrides are
     validated only when the runtime `apply-overrides` directive resolves and
-    applies them.
+    applies them, except for what its application checks from the workplan
+    (`check_workplan_findings`).
 
     Because a deferred (or otherwise unavailable) blueprint cannot be
     inspected at submit time, the scheduler reads the persisted
@@ -1363,13 +1406,7 @@ def preflight_overrides(step: LiveStep) -> LiveStep:
         *app_def.blueprint_problems(merged),
         *app_def.unfilled_problems(merged, filled),
     ]:
-        msg = "\n".join(
-            [
-                f"Step {step.name!r} cannot run:",
-                *(f"- {p}".replace("\n", "\n  ") for p in problems),
-            ]
-        )
-        raise ValueError(msg)
+        raise ValueError(_refusal(step.name, problems))
     for warning in app_def.blueprint_warnings(merged):
         log.warning("Step %r: %s", step.name, warning)
 

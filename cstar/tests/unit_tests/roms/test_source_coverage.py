@@ -20,7 +20,11 @@ from cstar.orchestration.orchestration import LiveStep
 from cstar.orchestration.transforms import DirectiveConfig, OverrideDirective
 from cstar.roms import source_coverage
 from cstar.roms.outputs import BoundaryFile, CarbonateSensitivityFile
-from cstar.roms.source_coverage import check_source_coverage
+from cstar.roms.source_coverage import (
+    SourceRecords,
+    check_source_coverage,
+    order_problems,
+)
 
 REF = datetime(2012, 1, 1)
 LONG_NAME = "Time since 2012/01/01"
@@ -496,6 +500,46 @@ class TestDirectiveVerify:
                 make_step(0, 30)
             )
         CarbonateSensitivityDirective({"path": f"{d1};{d2}"}).verify(make_step(0, 20))
+
+
+class TestOrderProblems:
+    """The records the GPU model skips because an earlier period is listed later."""
+
+    HOURLY = tuple(hour / 24 for hour in range(25))
+    """The first day, hourly."""
+
+    @staticmethod
+    def problems(*sources: t.Sequence[float], end: float = 2) -> list[str]:
+        """What a run of days 0 to `end` loses by the order of `sources`."""
+        records = [SourceRecords(f"s{i}", times) for i, times in enumerate(sources)]
+        return order_problems(records, 0, end, when=lambda days: f"day {days:g}")
+
+    def test_an_earlier_period_listed_later_is_lost(self) -> None:
+        later = [1 + time for time in self.HOURLY]
+        assert self.problems(self.HOURLY, later) == []
+        (problem,) = self.problems(later, self.HOURLY)
+        assert "the first record is at day 1 (s0)" in problem
+
+    def test_a_middle_period_listed_last_is_lost(self) -> None:
+        middle, last = ([n + time for time in self.HOURLY] for n in (1, 2))
+        (problem,) = self.problems(self.HOURLY, last, middle, end=3)
+        assert "no record between day 1 (s0) and day 2 (s1)" in problem
+
+    def test_uneven_records_do_not_hide_the_order(self) -> None:
+        """Hourly, then 6-hourly: a gap by the median rule, whatever the order."""
+        uneven = [*(hour / 24 for hour in range(13)), 0.75, 1]
+        later = [1 + time for time in self.HOURLY]
+        assert self.problems(uneven, later) == []
+        assert len(self.problems(later, uneven)) == 1
+
+    def test_a_skipped_source_that_fills_no_gap_is_no_problem(self) -> None:
+        uneven = [*(hour / 24 for hour in range(13)), 0.75, 1]
+        assert self.problems(uneven, [0, 0.25, 0.5], end=1) == []
+
+    def test_a_late_start_that_no_skipped_record_precedes_is_no_problem(self) -> None:
+        """That is a hole in the sources, which `coverage_problems` names."""
+        late = [1 + time for time in self.HOURLY]
+        assert self.problems(late, late) == []
 
 
 class TestApplyDirectivesVerify:

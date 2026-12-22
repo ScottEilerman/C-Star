@@ -152,13 +152,14 @@ HELP_TEXT: dict[str | tuple[str, str], str] = {
     (
         "cdr",
         "simple_hsc",
-    ): "Horizontal spread of the release: the standard deviation of its Gaussian "
-    "footprint, in meters.",
+    ): "Horizontal scale of the release, in meters: the distance from its center at "
+    "which its Gaussian footprint falls to 1/e, sqrt(2) times the standard deviation.",
     (
         "cdr",
         "simple_vsc",
-    ): "Vertical spread of the release: the standard deviation of its Gaussian "
-    "profile around the release depth, in meters.",
+    ): "Vertical scale of the release, in meters: the distance from the release depth "
+    "at which its Gaussian profile falls to 1/e, sqrt(2) times the standard "
+    "deviation.",
     (
         "cdr",
         "simple_flux",

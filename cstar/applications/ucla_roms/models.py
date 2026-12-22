@@ -488,6 +488,14 @@ class UclaRomsBlueprint(Blueprint):
             raise ValueError("invalid namelist_overrides: " + "; ".join(violations))
 
     @property
+    def namelist_schema(self) -> "type[RomsNamelistBase]":
+        """The namelist schema of the model release `code.roms` pins."""
+        with warnings.catch_warnings():
+            # a ref that is not a release tag warns when it selects the schema
+            warnings.simplefilter("ignore", UserWarning)
+            return namelist_schema_for_ref(self.code.roms.checkout_target)
+
+    @property
     def compute_needs(self) -> ComputeNeeds:
         """The MPI tasks ROMS needs (derived from the partitioning parameters)."""
         if self.partitioning.n_cores is not None:
