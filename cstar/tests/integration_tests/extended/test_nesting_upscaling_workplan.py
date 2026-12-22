@@ -82,7 +82,7 @@ ROMS_FAILURE_PATTERN = re.compile(
 
 ucla-roms prints ``ERROR [raised ...] [module/routine]:`` (``ERROR`` then a bracket) and then
 calls ``MPI_Abort``; a blow-up prints ``BLOWUP``. C-Star's logger writes its level as
-``[ERROR]``, so a transient ``[ERROR] ... An error occurred while refreshing ...git`` (C-Star
+``[ERROR]``, so a transient ``[ERROR] ... An error occurred while cloning ...git`` (C-Star
 carries on after it, logging the exception with a traceback) does not match. A
 ``Traceback`` is not a marker for that reason; a real exception fails the step's status.
 """

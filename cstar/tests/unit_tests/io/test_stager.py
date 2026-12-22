@@ -324,8 +324,13 @@ class TestStagerSubclasses:
         repo_name = "repo"
         fake_path = tmp_path / repo_name
         fake_cache_path = tmp_path / "cache" / repo_name
+
+        def fake_save(target_dir: Path) -> Path:
+            (target_dir / ".git").mkdir(parents=True)
+            return target_dir
+
         fake_retriever = mock.Mock()
-        fake_retriever.save.return_value = fake_cache_path
+        fake_retriever.save.side_effect = fake_save
 
         with (
             mock.patch.object(
@@ -345,8 +350,12 @@ class TestStagerSubclasses:
 
             result = s.stage(fake_path)
 
-        # confirm repo is put into cache
-        fake_retriever.save.assert_called_once_with(target_dir=fake_cache_path)
+        # confirm repo is put into cache, and nothing else is left beside it
+        fake_retriever.save.assert_called_once()
+        assert (fake_cache_path / ".git").is_dir()
+        assert [p.name for p in fake_cache_path.parent.iterdir() if p.is_dir()] == [
+            repo_name
+        ]
 
         # confirm the content is copied from the cache to the target
         mock_copytree.assert_called_once_with(fake_cache_path, fake_path, symlinks=True)
@@ -368,9 +377,8 @@ class TestStagerSubclasses:
         fake_path = tmp_path / repo_name
 
         fake_cache_path = tmp_path / "cache" / repo_name
-        fake_cache_path.mkdir(parents=True, exist_ok=False)
-        fake_content_path = fake_cache_path / "foo.txt"
-        fake_content_path.touch()  # trick stager into believing content is cached.
+        # trick stager into believing content is cached.
+        (fake_cache_path / ".git").mkdir(parents=True, exist_ok=False)
 
         fake_retriever = mock.Mock()
         fake_retriever.save.return_value = fake_cache_path
@@ -383,6 +391,7 @@ class TestStagerSubclasses:
             ) as mock_ret,
             mock.patch("cstar.io.stager.StagedRepository"),  # avoid validation
             mock.patch("cstar.io.stager.shutil.copytree"),
+            mock.patch("cstar.io.stager._local_repo_damage", return_value=""),
             mock.patch(
                 "cstar.io.stager.CachedRemoteRepositoryStager._get_cache_path",
             ) as mock_get_cache_path,

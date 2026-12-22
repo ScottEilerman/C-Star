@@ -1,9 +1,15 @@
 import shutil
+import tempfile
 from abc import ABC
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from cstar.base.exceptions import CstarError
+from cstar.base.gitutils import (
+    _local_repo_damage,
+    _remote_answers,
+    _resolve_pinned_target,
+)
 from cstar.base.log import get_logger
 from cstar.base.utils import slugify
 from cstar.execution.file_system import (
@@ -189,6 +195,11 @@ class CachedRemoteRepositoryStager(Stager):
         Store the result in a local repository cache for re-use. Refreshing the
         cache and copying it to `target_dir` hold an exclusive lock on a file
         beside the cache, so steps staging the same repository at once take turns.
+        A new clone replaces a cache that is damaged, and one that cannot be refreshed
+        unless it holds the commit asked for. If no new clone can be had, a sound cache
+        that holds the tag asked for is used too, and any other fails the step and stays
+        as it was. Using a cache that was not refreshed logs a warning that names the
+        commit.
         A step still refused the lock after `CACHE_LOCK_TIMEOUT` seconds clones the
         repository straight into `target_dir` and leaves the cache alone. On a file
         system without `flock` support the cache is used without the lock, with a
@@ -236,7 +247,7 @@ class CachedRemoteRepositoryStager(Stager):
         return StagedRepository(source=self.source, path=target_dir)
 
     def _copy_from_cache(self, cache_path: "Path", target_dir: "Path") -> None:
-        """Bring the repository cache up to date and copy it to `target_dir`.
+        """Bring the repository cache up to date if possible; copy it to `target_dir`.
 
         Parameters
         ----------
@@ -246,11 +257,20 @@ class CachedRemoteRepositoryStager(Stager):
             The local directory in which to stage the repository
         """
         if not cache_path.exists():
-            cache_path = self.source.retriever.save(target_dir=cache_path)
-        elif not self.source.retriever.refresh(target_dir=cache_path):
-            # if cache cannot be refreshed, it may be incomplete or altered
-            shutil.rmtree(cache_path)
-            cache_path = self.source.retriever.save(target_dir=cache_path)
+            # a step killed while it swapped the clones left both of them aside
+            for new_clone in cache_path.parent.glob(f"{cache_path.name}.new-*/new"):
+                if new_clone.with_name("old").exists():
+                    new_clone.rename(cache_path)
+                    break
+
+        # without a `.git` of its own, git would refresh an enclosing repository
+        if not (cache_path / ".git").exists():
+            self._replace_cache(cache_path)
+        else:
+            refreshed = self.source.retriever.refresh(target_dir=cache_path)
+            damage = _local_repo_damage(cache_path)
+            if damage or not refreshed:
+                self._recover_cache(cache_path, damage)
 
         if target_dir.exists():
             target_dir.rmdir()
@@ -262,6 +282,87 @@ class CachedRemoteRepositoryStager(Stager):
             shutil.rmtree(target_dir, ignore_errors=True)
             msg = f"Unable to copy the repository cache {cache_path} to {target_dir}: {ex}"
             raise CstarError(msg) from ex
+
+    def _recover_cache(self, cache_path: "Path", damage: str) -> None:
+        """Replace a cache that is damaged or could not be refreshed, or accept it.
+
+        Parameters
+        ----------
+        cache_path : Path
+            The repository cache
+        damage : str
+            What is wrong with the clone in it, or an empty string if it is sound
+
+        Raises
+        ------
+        CstarError
+            If the cache can neither be replaced nor used. It is left as it was.
+        """
+        location, target = self.source.location, self.source.checkout_target
+        commit, is_tag = "", False
+        if damage:
+            reason = damage
+        elif target and (commit := _resolve_pinned_target(cache_path, target)):
+            reason = "it could not be refreshed"
+            is_tag = not commit.startswith(target)
+        else:
+            reason = (
+                "it could not be refreshed, and without that it serves only a tag or "
+                f"commit that it holds, not {target!r} (a branch can have moved)"
+            )
+
+        # a tag can have moved, but a commit that the clone holds needs no new clone,
+        # which can lack it if the remote has rewritten its history
+        if not commit or (is_tag and _remote_answers(location)):
+            try:
+                self._replace_cache(cache_path)
+                log.warning("Replaced the cached clone of %s: %s", location, reason)
+                return
+            except (CstarError, RuntimeError, ValueError, OSError) as ex:
+                if not commit:
+                    msg = (
+                        f"Unable to stage {location}: its cached clone {cache_path} "
+                        f"cannot be used ({reason}), and was not replaced, because a "
+                        f"new clone could not be made or put in its place: {ex}"
+                    )
+                    raise CstarError(msg) from ex
+                reason = f"it could not be refreshed, nor replaced by a new clone: {ex}"
+
+        log.warning(
+            "Staging the cached clone of %s, using its commit %s for %r, which was not "
+            "checked against the remote: %s",
+            location,
+            commit,
+            target,
+            reason,
+        )
+
+    def _replace_cache(self, cache_path: "Path") -> None:
+        """Clone the repository beside the cache, then put the clone in its place.
+
+        An existing cache is removed only once the new clone has taken its place.
+
+        Parameters
+        ----------
+        cache_path : Path
+            The repository cache, which need not exist yet
+        """
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # `mkdtemp` makes a private directory, so the clone goes in one of its own
+        workspace = Path(
+            tempfile.mkdtemp(dir=cache_path.parent, prefix=f"{cache_path.name}.new-")
+        )
+        new_clone, old_clone = workspace / "new", workspace / "old"
+        try:
+            self.source.retriever.save(target_dir=new_clone)
+            if cache_path.exists():
+                cache_path.rename(old_clone)
+            new_clone.rename(cache_path)
+        finally:
+            # if this fails too, the old clone is kept where it is
+            if old_clone.exists() and not cache_path.exists():
+                old_clone.rename(cache_path)
+            shutil.rmtree(workspace, ignore_errors=True)
 
     def _get_cache_path(self) -> "Path":
         """Calculate the path where the stager will cache the repository.

@@ -16,11 +16,15 @@ from cstar.base.gitutils import (
     _get_repo_head_hash,
     _get_repo_remote,
     _has_local_modifications,
+    _local_repo_damage,
     _local_repo_mismatch,
+    _remote_answers,
+    _resolve_pinned_target,
     git_location_to_raw,
     require_codebase_url,
     require_git,
 )
+from cstar.tests.unit_tests.git_repository import git
 
 
 def _make_repo(path: Path) -> str:
@@ -438,6 +442,176 @@ class TestLocalRepoMismatch:
 
         assert "not present" in result
         assert not list(tmp_path.glob("pwned*"))
+
+
+class TestResolvePinnedTarget:
+    """Tests for `_resolve_pinned_target` against a real clone in `tmp_path`."""
+
+    @pytest.fixture
+    def clone(self, tmp_path):
+        """Clone a repository with the branches `main` and `other`, and with tags."""
+        upstream = tmp_path / "upstream"
+        upstream.mkdir()
+        _make_repo(upstream)
+        git(upstream, "tag", "v1")
+        git(upstream, "tag", "-a", "v2", "-m", "msg")
+        git(upstream, "tag", "other")
+        git(upstream, "branch", "other")
+        git(tmp_path, "clone", "-q", str(upstream), "clone")
+        return tmp_path / "clone"
+
+    @pytest.mark.parametrize("tag", ["v1", "v2"])
+    def test_target_is_tag(self, clone, tag):
+        """A lightweight and an annotated tag both resolve to the commit."""
+        assert _resolve_pinned_target(clone, tag) == _get_repo_head_hash(clone)
+
+    @pytest.mark.parametrize("length", [7, 12, 40])
+    def test_target_is_commit_hash(self, clone, length):
+        """A hash of any length git prints resolves to the full hash."""
+        head = _get_repo_head_hash(clone)
+        assert _resolve_pinned_target(clone, head[:length]) == head
+
+    @pytest.mark.parametrize("branch", ["main", "other"])
+    def test_target_is_branch(self, clone, branch):
+        """A branch never resolves: not one checked out, and not one that only the
+        remote has, even if a tag shares its name.
+        """
+        assert _resolve_pinned_target(clone, branch) == ""
+
+    @pytest.mark.parametrize(
+        "target", ["v3", "0" * 40, "HEAD", "origin/main", "v1; ls"]
+    )
+    def test_target_is_not_held(self, clone, target):
+        """Anything else does not resolve, even if git would find a commit for it."""
+        assert _resolve_pinned_target(clone, target) == ""
+
+    def test_target_is_too_short_for_a_hash(self, clone):
+        """Six digits do not resolve, though git would find a commit for them."""
+        assert _resolve_pinned_target(clone, _get_repo_head_hash(clone)[:6]) == ""
+
+
+class TestLocalRepoDamage:
+    """Tests for `_local_repo_damage` against real git repositories in `tmp_path`."""
+
+    def test_sound_repo(self, tmp_path):
+        """A sound clone has no damage, whatever untracked files it holds."""
+        _make_repo(tmp_path)
+        (tmp_path / "untracked.txt").touch()
+        assert _local_repo_damage(tmp_path) == ""
+
+    def test_missing_object(self, tmp_path):
+        """A missing file version is found, though git reports a clean checkout."""
+        _make_repo(tmp_path)
+        blob = git(tmp_path, "rev-parse", "HEAD:file.txt")
+        (tmp_path / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        assert not _has_local_modifications(tmp_path)
+        assert "missing or damaged objects" in _local_repo_damage(tmp_path)
+
+    def test_truncated_object(self, tmp_path):
+        """A file version that was not written in full is found."""
+        _make_repo(tmp_path)
+        blob = git(tmp_path, "rev-parse", "HEAD:file.txt")
+        path = tmp_path / ".git" / "objects" / blob[:2] / blob[2:]
+        content = path.read_bytes()
+        path.chmod(0o644)
+        path.write_bytes(content[: len(content) // 2])
+        assert not _has_local_modifications(tmp_path)
+        assert "missing or damaged objects" in _local_repo_damage(tmp_path)
+
+    def test_truncated_branch_head(self, tmp_path):
+        """A damaged commit that makes `git fsck` give up, instead of reporting it with
+        one of its flags, is found.
+        """
+        _make_repo(tmp_path)
+        git(tmp_path, "checkout", "-q", "-b", "other")
+        git(tmp_path, "commit", "-q", "--allow-empty", "-m", "other")
+        commit = git(tmp_path, "rev-parse", "HEAD")
+        git(tmp_path, "checkout", "-q", "main")
+        path = tmp_path / ".git" / "objects" / commit[:2] / commit[2:]
+        content = path.read_bytes()
+        path.chmod(0o644)
+        path.write_bytes(content[: len(content) // 2])
+
+        with pytest.raises(subprocess.CalledProcessError) as fsck:
+            git(tmp_path, "fsck", "--no-dangling")
+        assert fsck.value.returncode == 128
+        assert not _has_local_modifications(tmp_path)
+        damage = _local_repo_damage(tmp_path)
+        assert damage == "`git fsck` could not check it (exit status 128)"
+
+    def test_malformed_commit(self, tmp_path):
+        """A commit that `git fsck` finds fault with, but that is whole, is sound."""
+        head = _make_repo(tmp_path)
+        commit = git(tmp_path, "cat-file", "commit", head)
+        zone = commit.splitlines()[1].split()[-1]
+        (tmp_path / "commit").write_text(commit.replace(f" {zone}\n", " bad\n") + "\n")
+        malformed = git(
+            tmp_path, "hash-object", "-t", "commit", "-w", "--literally", "commit"
+        )
+        git(tmp_path, "update-ref", "refs/heads/main", malformed)
+
+        with pytest.raises(subprocess.CalledProcessError) as fsck:
+            git(tmp_path, "fsck", "--no-dangling")
+        assert fsck.value.returncode == 1
+        assert _local_repo_damage(tmp_path) == ""
+
+    def test_enclosing_repo(self, tmp_path):
+        """A directory inside a repository is not a clone itself."""
+        _make_repo(tmp_path)
+        (tmp_path / "inside").mkdir()
+        assert _local_repo_damage(tmp_path / "inside") == "it is not a git repository"
+
+    @pytest.mark.parametrize("name", ["index.lock", "HEAD.lock"])
+    def test_leftover_lock(self, tmp_path, name):
+        """A lock file that stops a checkout is named."""
+        _make_repo(tmp_path)
+        lock = tmp_path / ".git" / name
+        lock.touch()
+        assert str(lock) in _local_repo_damage(tmp_path)
+
+    @pytest.mark.parametrize("name", ["config.lock", "refs/heads/main.lock"])
+    def test_harmless_lock(self, tmp_path, name):
+        """A lock file that stops no checkout is not damage."""
+        _make_repo(tmp_path)
+        (tmp_path / ".git" / name).touch()
+        assert _local_repo_damage(tmp_path) == ""
+
+    def test_damaged_commit_graph(self, tmp_path):
+        """Damage to a file that git can do without is not damage to the clone,
+        although `git fsck` fails on it.
+        """
+        _make_repo(tmp_path)
+        git(tmp_path, "commit-graph", "write", "--reachable")
+        graph = tmp_path / ".git" / "objects" / "info" / "commit-graph"
+        graph.chmod(0o644)
+        data = bytearray(graph.read_bytes())
+        data[-1] ^= 0xFF
+        graph.write_bytes(data)
+
+        with pytest.raises(subprocess.CalledProcessError):
+            git(tmp_path, "fsck", "--no-dangling")
+        assert _local_repo_damage(tmp_path) == ""
+
+    def test_modified_file(self, tmp_path):
+        """A tracked file that differs from the commit counts as damage."""
+        _make_repo(tmp_path)
+        (tmp_path / "file.txt").write_text("changed\n")
+        assert _local_repo_damage(tmp_path) == "it has modified files"
+
+    def test_unreadable_repo(self, tmp_path):
+        """What git says about a repository it cannot read is passed on."""
+        _make_repo(tmp_path)
+        (tmp_path / ".git" / "HEAD").unlink()
+        assert "git cannot read it" in _local_repo_damage(tmp_path)
+
+
+def test_remote_answers(tmp_path):
+    """A repository that git can read answers; an address without one does not."""
+    repo = tmp_path / "with space"
+    repo.mkdir()
+    _make_repo(repo)
+    assert _remote_answers(repo.as_uri().replace("%20", " "))
+    assert not _remote_answers((tmp_path / "missing").as_uri())
 
 
 class TestCheckLocalRepoChangedFromRemoteDirtyCheck:
