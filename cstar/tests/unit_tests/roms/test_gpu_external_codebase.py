@@ -256,6 +256,29 @@ class TestROMSGpuExternalCodeBaseConfigure:
         _assert_holds_marbl(clone, "recorded")
         assert "Could not stage the MARBL submodule" in caplog.text
 
+    def test_configure_fetches_marbl_when_its_copy_cannot_be_moved_into_place(
+        self,
+        upstream: Path,
+        clone: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A file system error is no reason to fail while git can still fetch MARBL."""
+        rename = Path.rename
+
+        def refuse_marbl(path: Path, target: Path) -> Path:
+            if target == clone / "MARBL":
+                raise OSError("Invalid cross-device link")
+            return rename(path, target)
+
+        monkeypatch.setattr(Path, "rename", refuse_marbl)
+
+        with caplog.at_level(logging.WARNING):
+            _set_up_model(clone)
+
+        _assert_holds_marbl(clone, "recorded")
+        assert "Invalid cross-device link" in caplog.text
+
     def test_configure_raises_when_the_submodule_cannot_be_fetched(
         self, upstream: Path, clone: Path
     ) -> None:
