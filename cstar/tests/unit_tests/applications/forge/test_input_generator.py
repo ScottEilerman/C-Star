@@ -5377,19 +5377,23 @@ class TestEsperPreflight:
             }
         ]
 
-    def test_preflight_refuses_a_roms_tools_that_would_ignore_the_regions(
+    def test_preflight_checks_the_regions_of_an_esper_source(
         self, esper_input_data, monkeypatch
     ):
-        """An older roms-tools does not look at the key, so its files would silently
+        """They are checked against the grid, which roms-tools' own validator does not
+        do. An older roms-tools does not look at the key, so its files would silently
         lack what the blueprint asks for.
         """
         import roms_tools.setup.esper as esper_module
 
         seen: list[dict] = []
-        monkeypatch.setattr(esper_module, "validate_esper_source", seen.append)
-        monkeypatch.setattr(
-            esper_module, "check_esper_regions", lambda regions: [], raising=False
-        )
+        on_grid: list[tuple] = []
+        for name, stand_in in (
+            ("validate_esper_source", seen.append),
+            ("check_esper_regions", lambda regions: []),
+            ("check_esper_regions_on_grid", lambda *args: on_grid.append(args)),
+        ):
+            monkeypatch.setattr(esper_module, name, stand_in, raising=False)
         step = MagicMock()
         step.name = "forcing.boundary"
         region = {"name": "x", "polygon": [[0, 0], [1, 0], [1, 1]], "longitude": 9}
@@ -5401,6 +5405,7 @@ class TestEsperPreflight:
         with_regions = {"name": "ESPER", "regions": [region]}
         preflight(with_regions)
         assert seen == [with_regions]
+        assert on_grid == [(with_regions, esper_input_data.grid)]
 
         monkeypatch.delattr(esper_module, "check_esper_regions")
         with pytest.raises(RuntimeError, match=r"forcing\.boundary.*Update roms-tools"):

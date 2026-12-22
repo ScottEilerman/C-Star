@@ -1025,7 +1025,8 @@ class EsperRegion(_Section):
     name: str
     """What to call it in error messages and in the attributes of the files."""
     polygon: list[tuple[float, float]] = Field(min_length=3)
-    """The corners as ``[longitude, latitude]``, in order around the polygon."""
+    """The corners as ``[longitude, latitude]``, in order around the polygon. Each edge
+    runs the shorter way round, so one may cross the dateline."""
     longitude: float
     """The longitude (degrees east) PyESPER is evaluated at inside the polygon."""
 

@@ -1382,8 +1382,8 @@ class RomsInputGenerator(InputGenerator):
         ``salinity_conditioning: True`` only becomes roms-tools' mapping with the
         staged WOA23 file's path there, and validating the raw switch would fail.
 
-        A roms-tools without the ``regions`` key would ignore it silently, so that is
-        an error here.
+        The source's ``regions`` are checked against the grid too. A roms-tools without
+        that key would ignore it silently, so that is an error here.
         """
         for step, kwargs in step_kwargs_list:
             for bs in kwargs.get("bgc_sources") or []:
@@ -1398,8 +1398,11 @@ class RomsInputGenerator(InputGenerator):
                         "installed roms-tools does not know them and would ignore "
                         "them. Update roms-tools. No inputs were generated."
                     )
+                resolved = self._resolve_source_block(src)
                 try:
-                    esper.validate_esper_source(self._resolve_source_block(src))
+                    esper.validate_esper_source(resolved)
+                    if src.get("regions"):
+                        esper.check_esper_regions_on_grid(resolved, self.grid)
                 except ImportError as exc:
                     raise RuntimeError(
                         f"{step.name}: could not set up the ESPER BGC source (PyESPER "

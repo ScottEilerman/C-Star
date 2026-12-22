@@ -4500,13 +4500,7 @@ def test_source_spec_esper_regions_only_for_esper():
             SourceSpec(name="ESPER", esper_regions=[{**region, **change}])
 
 
-def test_roms_tools_accepts_the_esper_regions_forge_sends():
-    """The three keys of a region are roms-tools' own, and it refuses any other."""
-    from roms_tools.setup import esper
-
-    if not hasattr(esper, "check_esper_regions"):
-        pytest.skip("this roms-tools has no ESPER regions")
-
+def test_esper_regions_reach_the_roms_tools_source():
     from cstar.applications.forge.engine import sources_to_forcing_override
 
     cfg = _build(forcing_inputs=_esper_forcing_inputs(_ESPER_REGIONS, _ESPER_REGIONS))
@@ -4515,7 +4509,25 @@ def test_roms_tools_accepts_the_esper_regions_forge_sends():
         source = section["bgc_sources"][-1]["source"]
         assert "esper_regions" not in source
         assert source["regions"] == _ESPER_REGIONS
-        assert esper.check_esper_regions(source["regions"]) == _ESPER_REGIONS
+
+    without = sources_to_forcing_override(
+        _build(forcing_inputs=_esper_forcing_inputs())
+    )
+    source = without["initial_conditions"]["bgc_sources"][-1]["source"]
+    assert "regions" not in source
+
+
+def test_roms_tools_accepts_the_esper_regions_forge_sends():
+    """The three keys of a region are roms-tools' own, and it refuses any other."""
+    from roms_tools.setup import esper
+
+    from cstar.applications.forge.blueprint import SourceSpec
+
+    if not hasattr(esper, "check_esper_regions"):
+        pytest.skip("this roms-tools has no ESPER regions")
+    spec = SourceSpec(name="ESPER", esper_regions=_ESPER_REGIONS)
+    sent = [region.model_dump(mode="json") for region in spec.esper_regions]
+    assert esper.check_esper_regions(sent) == _ESPER_REGIONS
 
 
 def test_esper_conditioning_on_requires_the_woa_salinity_dataset():

@@ -142,7 +142,8 @@ ESPER *(experimental)*
             polygon: [[-95, 51], [-76, 51], [-76, 64], [-95, 64]]
             longitude: -50
 
-   The corners are ``[longitude, latitude]``. Give every ESPER source of
+   The corners are ``[longitude, latitude]``, in order, and each edge runs the
+   shorter way round. Give every ESPER source of
    ``initial_conditions`` and ``boundary`` the same regions; Forge refuses a
    blueprint where they differ. The ROMS-Tools datasets overview says what the
    longitude does and does not apply to.
