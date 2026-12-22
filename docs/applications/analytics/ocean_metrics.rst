@@ -105,18 +105,20 @@ Use advisory checks by default. Put a check in series only when it is cheap (the
 run-health pages, with no comparison with observations) and only every few
 segments. An input check after Forge is the other case worth putting in series.
 
-``gate`` decides whether the check can fail the step. With ``gate: true``, two
-things fail it: a ``stop`` verdict, and a check that could not be judged because
-files are missing, empty, or unreadable, or because the check itself failed. A
-check in series then stops the run there. To go on, fix what the log names (or,
+``gate`` decides whether what the checks find can fail the step. With ``gate: true``,
+two things do: a ``stop`` verdict, and a check that could not be judged because files
+are missing, empty, or unreadable, or because the check itself failed. A check in
+series then stops the run there. To go on, fix what the log names (or,
 for a ``stop``, change the limits file), or set ``gate: false``, and submit the
 workplan again with ``cstar workplan submit --run-id <run-id>``: the check runs
 again, and the segments that finished are not run again.
 
-The files are those of every ``refresh:`` source in the suite, so name only
-output that exists by the time the check runs: a later segment's directory, with
-nothing in it yet, fails a gated check. A page that only draws is not a check: if
-its files open but their data cannot be read, the page is skipped with a warning.
+The files are those of every source and forcing entry under the suite's ``refresh:``,
+and those its checks read by path. So name only output that exists by the time the
+check runs: a later segment's directory, with nothing in it yet, fails a gated check.
+A page that only draws is not a check: if the observations it compares with are
+missing, or the data in its files cannot be read, the page is skipped with a warning
+and the step goes on.
 
 ``gate: true`` needs an ocean-metrics release that reports verdicts and says why
 a check gave none. With an older one, ``cstar workplan check`` and the step both
@@ -128,8 +130,9 @@ for. A check that reads only its own segment may never have enough restarts, so
 list enough segments under ``outputs-from``.
 
 Any other check without a verdict (a value that is NaN, a check with no limit, a
-log cut short) is only logged; add ``stop_on_unevaluated: true`` to
-``gate: true`` to fail the step on those too, and on a run that judged nothing.
+log cut short, a file that some runs do not have) is only logged; add
+``stop_on_unevaluated: true`` to ``gate: true`` to fail the step on those too, and on
+a run that judged nothing.
 
 For a check in series, write a suite file with only the run-health pages, which
 download no observations. ``outputs-from`` fills its one ``refresh:`` source

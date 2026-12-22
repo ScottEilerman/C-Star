@@ -255,12 +255,11 @@ CAUSE_FIELD: t.Final[str] = "cause"
 """The check record field saying why a check gave no verdict."""
 NOT_DUE_CAUSE: t.Final[str] = "not_due"
 """The cause of a check that needs more records, segments, or time than exist so far."""
-FAULT_CAUSE: t.Final[str] = "fault"
-"""The cause of a check whose files could not be read, or that itself failed."""
 NOT_DUE: t.Final[str] = "not yet due"
 """How a record with the `not_due` cause is reported."""
 FAULT: t.Final[str] = "could not be judged"
-"""How a record with the `fault` cause is reported."""
+"""How a record with any other cause is reported: `fault`, for files that could not
+be read or a check that itself failed, or a cause this release does not know."""
 LIMITS_KEY: t.Final[str] = "limits"
 """The suite key naming a limits file."""
 
@@ -434,7 +433,7 @@ def _listed(items: Sequence[str], conjunction: str) -> str:
 
 def _gate_message(stops: int, faults: int, unevaluated: int) -> str:
     """Say why a gating step fails, and how to go on, from its counts of records."""
-    counts = [f"{stops} stop-level problem(s)"]
+    counts = [f"{stops} stop-level problem(s)"] if stops else []
     fixes: list[str] = []
     if faults:
         counts.append(f"{faults} check(s) that {FAULT}")
@@ -478,9 +477,10 @@ def judge(
     Drawing problems (pages skipped or failed, nothing drawn) complete the step with
     warnings. When the result carries check records, a `stop` finding fails the step if
     it gates and is logged otherwise; `report` findings are logged. A record that could
-    not be evaluated is read by its cause. A `fault` fails a gating step like a `stop`.
-    A `not_due` never fails the step. Any other is logged, unless the step gates with
-    `stop_on_unevaluated`, when it fails it, as does a result with no records at all.
+    not be evaluated is read by its cause. A `not_due` never fails the step. A `fault`,
+    or a cause that is not known here, fails a gating step like a `stop`. A record with
+    no cause is logged, unless the step gates with `stop_on_unevaluated`, when it fails
+    it, as does a result with no records at all.
     A result without check records (an ocean-metrics release without a verdict) is
     judged by its drawing alone; the runner refuses to gate on such a release.
 
@@ -521,7 +521,7 @@ def judge(
             findings.append(_describe(record, REPORT_LEVEL))
         elif cause == NOT_DUE_CAUSE:
             findings.append(_describe(record, NOT_DUE))
-        elif cause == FAULT_CAUSE:
+        elif cause is not None:
             (faults if gate else findings).append(_describe(record, FAULT))
         elif gate and stop_on_unevaluated:
             unevaluated.append(_describe(record, UNEVALUATED))

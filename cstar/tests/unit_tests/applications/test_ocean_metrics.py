@@ -1416,9 +1416,7 @@ class TestJudge:
         outcome = judge(result, gate=True, stop_on_unevaluated=True)
 
         assert outcome.failed
-        assert (
-            "0 stop-level problem(s) and 1 unevaluated record(s)" in outcome.errors[0]
-        )
+        assert "1 unevaluated record(s)" in outcome.errors[0]
         assert not judge(result, gate=True, stop_on_unevaluated=False).failed
 
     def test_the_message_names_unevaluated_only_when_there_are_some(self) -> None:
@@ -1515,7 +1513,7 @@ class TestJudgeCause:
 
         assert outcome.failed
         assert outcome.errors == (
-            "The check found 0 stop-level problem(s) and 1 check(s) that could not "
+            "The check found 1 check(s) that could not "
             "be judged, and the step gates the run, so the steps that depend on it "
             "are cancelled. To go on, fix what the records below name or set "
             "`gate: false`, and resubmit the run.",
@@ -1565,13 +1563,25 @@ class TestJudgeCause:
         assert outcome.errors[1:] == ("could not be judged: f1: empty",)
         assert outcome.warnings == ("not yet due: n1: needs 4",)
 
-    @pytest.mark.parametrize("extra", [{}, {"cause": None}, {"cause": "other"}])
     @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
-    def test_without_a_known_cause_the_field_decides(
+    def test_a_cause_the_application_does_not_know_is_a_fault(
+        self, stop_on_unevaluated: bool
+    ) -> None:
+        """Verify a cause of a later ocean-metrics fails the gate like a fault."""
+        result = _ResultWithChecks(checks=[_check("unevaluated", cause="other")])
+
+        outcome = judge(result, gate=True, stop_on_unevaluated=stop_on_unevaluated)
+
+        assert outcome.failed
+        assert outcome.errors[1:] == ("could not be judged: c1: boom",)
+
+    @pytest.mark.parametrize("extra", [{}, {"cause": None}])
+    @pytest.mark.parametrize("stop_on_unevaluated", [False, True])
+    def test_without_a_cause_the_field_decides(
         self, extra: dict[str, Any], stop_on_unevaluated: bool
     ) -> None:
-        """Verify a record with no cause, or one the application does not know,
-        fails a gating step only with `stop_on_unevaluated`.
+        """Verify a record with no cause fails a gating step only with
+        `stop_on_unevaluated`.
         """
         result = _ResultWithChecks(checks=[_check("unevaluated", **extra)])
 
@@ -4039,7 +4049,7 @@ class TestGateOnGpuOutput:
         )
 
         assert runner.outcome == ExecutionStatus.FAILED
-        assert "0 stop-level problem(s) and 1 unevaluated record(s)" in _errors(runner)
+        assert "1 unevaluated record(s)" in _errors(runner)
         assert not next_ran
         sentinel = StateRepository.sentinel_path("month-02")
         assert f"status: {Status.Failed.value}" in sentinel.read_text()
