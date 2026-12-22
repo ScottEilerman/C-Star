@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 from pydantic import ValidationError
 
-from cstar.applications.core import ArtifactKind, get_application
+from cstar.applications.core import ArtifactKind, StepFindings, get_application
 from cstar.applications.hello_world import HelloWorldBlueprint
 from cstar.applications.ucla_roms.models import UclaRomsBlueprint
 from cstar.applications.ucla_roms.transforms import (
@@ -22,7 +22,7 @@ from cstar.applications.ucla_roms.transforms import (
     ContinuanceDirective,
     NestingDirective,
     RestartFileTrxAdapter,
-    _split_sources,
+    split_sources,
     step_output_files,
 )
 from cstar.applications.ucla_roms.transforms import (
@@ -780,7 +780,7 @@ def test_continuance_directive_timestamp_accepted_forms(
     ucla_roms_step : LiveStep
         A minimal step to validate the directive config against.
     """
-    assert ContinuanceDirective._parse_timestamp(value) == datetime(2012, 1, 15)
+    assert ContinuanceDirective.parse_timestamp(value) == datetime(2012, 1, 15)
 
     config = {
         ContinuanceDirective.KEY_PATH: "x",
@@ -2445,7 +2445,7 @@ def test_nesting_directive_extra_unknown_key_rejected(tmp_path: Path) -> None:
     ],
 )
 def test_split_sources(value: str, expected: list[str]) -> None:
-    """Verify `_split_sources` trims whitespace and drops empty tokens.
+    """Verify `split_sources` trims whitespace and drops empty tokens.
 
     Parameters
     ----------
@@ -2454,7 +2454,7 @@ def test_split_sources(value: str, expected: list[str]) -> None:
     expected : list[str]
         The expected ordered list of tokens.
     """
-    assert _split_sources(value, ";") == expected
+    assert split_sources(value, ";") == expected
 
 
 def test_nesting_directive_multiple_paths(
@@ -4505,7 +4505,7 @@ def test_workplan_transformer_reports_all_directive_problems_in_one_error(
 
 def test_nesting_directive_referenced_steps_tokenizes_step_value() -> None:
     """Verify `NestingDirective.referenced_steps` splits `a; b` into ordered
-    step-name tokens, matching `_split_sources`.
+    step-name tokens, matching `split_sources`.
     """
     config = {NestingDirective.KEY_STEP: "a; b"}
     assert NestingDirective.referenced_steps(config) == ["a", "b"]
@@ -9644,3 +9644,68 @@ async def test_external_runs_pinned_directory_without_a_manifest_falls_back_to_t
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert [w for w in warnings if str(pinned_dir) in w and fab.uuid in w]
     assert registry.pinned()["spinup"].path == ""
+
+
+def _findings_workplan(tmp_path: Path, blueprint: Path) -> LiveWorkplan:
+    """Three steps of two applications."""
+    return LiveWorkplan(
+        name="findings",
+        description="findings",
+        steps=[
+            LiveStep(
+                name=name,
+                application=application,
+                blueprint=blueprint.as_posix(),
+                working_dir=tmp_path / name,
+            )
+            for name, application in (
+                ("first", "hello_world"),
+                ("second", "hello_world"),
+                ("third", "ucla_roms_gpu"),
+            )
+        ],
+    )
+
+
+def test_workplan_findings_ask_each_application_once(
+    tmp_path: Path, hello_world_bp_path: Path
+) -> None:
+    """Each application's `workplan_findings` is called once per workplan."""
+    workplan = _findings_workplan(tmp_path, hello_world_bp_path)
+    hooks = []
+    for name in ("hello_world", "ucla_roms_gpu"):
+        hooks.append(
+            mock.patch.object(
+                type(get_application(name)), "workplan_findings", return_value=()
+            )
+        )
+
+    with hooks[0] as hello, hooks[1] as gpu:
+        transforms.check_workplan_findings(workplan)
+
+    assert (hello.call_count, gpu.call_count) == (1, 1)
+
+
+def test_workplan_findings_refuse_every_step_and_log_warnings(
+    deferred_workplan: Workplan, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The transformer raises once, listing every step's problems, and logs each
+    warning under its step's name.
+    """
+    found = [
+        StepFindings("producer", problems=("too big", "too many"), warnings=("odd",)),
+        StepFindings("consumer", problems=("not covered",)),
+    ]
+    app = type(get_application("hello_world"))
+
+    with (
+        mock.patch.object(app, "workplan_findings", return_value=found),
+        caplog.at_level(logging.WARNING, logger=transforms.log.name),
+        pytest.raises(ValueError) as excinfo,
+    ):
+        WorkplanTransformer(deferred_workplan).apply()
+
+    message = str(excinfo.value)
+    assert "Step 'producer' cannot run:\n- too big\n- too many" in message
+    assert "Step 'consumer' cannot run:\n- not covered" in message
+    assert "Step 'producer': odd" in caplog.messages

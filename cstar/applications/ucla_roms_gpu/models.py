@@ -29,6 +29,7 @@ from cstar.roms.outputs import ChildName
 from cstar.roms.precheck import check_gpu_array_sizes, check_gpu_features
 
 if t.TYPE_CHECKING:
+    from cstar.roms.namelist import RomsNamelistBase
     from cstar.system.toolchain import ToolchainName
 
 APP_NAME: t.Literal["ucla_roms_gpu"] = "ucla_roms_gpu"
@@ -252,12 +253,16 @@ class UclaRomsGpuBlueprint(Blueprint):
         if violations:
             raise ValueError("invalid namelist_overrides: " + "; ".join(violations))
 
+        check_gpu_features(self.namelist_overrides, self.namelist_schema)
+        check_gpu_array_sizes(self.namelist_overrides)
+
+    @property
+    def namelist_schema(self) -> "type[RomsNamelistBase]":
+        """The namelist schema of the model release `code.roms` pins."""
         with warnings.catch_warnings():
             # a ref that is not a release tag warns when it selects the schema
             warnings.simplefilter("ignore", UserWarning)
-            schema = gpu_namelist_schema_for_ref(ref)
-        check_gpu_features(self.namelist_overrides, schema)
-        check_gpu_array_sizes(self.namelist_overrides)
+            return gpu_namelist_schema_for_ref(self.code.roms.checkout_target)
 
     @property
     def compute_needs(self) -> ComputeNeeds:

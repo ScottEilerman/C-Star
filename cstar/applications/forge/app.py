@@ -35,6 +35,7 @@ from cstar.applications.core import (
     ArtifactKind,
     ArtifactSpec,
     EmittedBlueprint,
+    EmittedRun,
     RunnerResult,
     register_application,
 )
@@ -258,6 +259,26 @@ class ForgeApplication(ApplicationDefinition[ForgeBlueprint, ForgeRunner]):
         )
 
     @t.override
+    def emitted_run(self, blueprint: ForgeBlueprint) -> EmittedRun:
+        """Describe the run of the blueprint a forge run of `blueprint` publishes.
+
+        Parameters
+        ----------
+        blueprint : ForgeBlueprint
+            The blueprint of the forge step.
+
+        Returns
+        -------
+        EmittedRun
+            Its namelist, window, tiling, and generated forcing, as far as the
+            blueprint fixes them.
+        """
+        # Deferred like `emitted_blueprint`: the engine pulls in the namelist models.
+        from cstar.applications.forge.emitted_run import emitted_run
+
+        return emitted_run(blueprint)
+
+    @t.override
     def blueprint_problems(self, blueprint: ForgeBlueprint) -> Sequence[str]:
         """Name the settings problems that refuse a forge run of `blueprint`.
 
@@ -288,10 +309,20 @@ class ForgeApplication(ApplicationDefinition[ForgeBlueprint, ForgeRunner]):
         Returns
         -------
         Sequence[str]
-            The roms-tools pin warnings: no pin, a different patch release, or a
-            development build installed.
+            The roms-tools pin warnings (no pin, a different patch release, or a
+            development build installed), and the limits a GPU run of the emitted
+            blueprint would break as it stands.
         """
-        return blueprint_pin_check(blueprint).warnings(blueprint.name)
+        warnings = [*blueprint_pin_check(blueprint).warnings(blueprint.name)]
+        if blueprint.emitted_application == "ucla_roms_gpu":
+            # Deferred like `blueprint_problems`.
+            from cstar.applications.forge.emitted_run import emitted_run
+            from cstar.applications.ucla_roms_gpu.workplan_check import (
+                emitted_run_warnings,
+            )
+
+            warnings += emitted_run_warnings(emitted_run(blueprint))
+        return warnings
 
     @t.override
     def artifacts(self, blueprint: ForgeBlueprint) -> Sequence[ArtifactSpec]:

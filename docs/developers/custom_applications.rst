@@ -183,13 +183,24 @@ work overrides ``blueprint_problems`` to return one message per problem; the def
 returns none. ``cstar blueprint check`` reports them, and scheduling a workplan
 (``cstar workplan submit``, ``cstar blueprint submit``, ``cstar workplan check``)
 refuses a step whose merged blueprint has any, before a job is queued. A deferred
-step, whose blueprint an upstream step writes, is checked only when it runs. Check
+step, whose blueprint an upstream step writes, is not asked about here. Check
 what the blueprint decides and what the machine must provide for it, without staging
 or generating data: the job inherits the environment of the process that submits it,
 so a check of the system's env and ``os.environ`` at submission sees what the job
 will see. Forge returns the settings problems its runner refuses before staging
 source data; ``ucla_roms`` returns a missing ``NETCDFHOME`` or ``PNETCDFHOME`` when
 ``partitioning.use_pio`` is true.
+
+What only the whole workplan decides goes in ``workplan_findings``: a step's window when
+``continue-from`` sets its start, the files other steps will write for it, and a deferred
+step's settings. It is called once per application with every step transformed, and returns
+a ``StepFindings`` for each step with problems, which refuse the workplan, or warnings,
+which are logged. A fact that cannot be known yet is a warning, never a problem.
+``cstar blueprint check`` calls it too, with the blueprint as the only step and no
+directive. An application that emits blueprints overrides ``emitted_run`` to describe the
+run it will emit, so that these checks reach the steps that take it. ``ucla_roms_gpu``
+checks its steps against the limits of the GPU model, on what Forge says of the runs it
+emits.
 
 A blueprint may leave a field to a directive that sets it when the step starts, so its
 model accepts the blueprint without the field, since a blueprint is validated before

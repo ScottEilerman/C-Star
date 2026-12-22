@@ -1996,8 +1996,9 @@ def _check_gpu_target(
     ucla-roms 0.17 namelist takes as its own keys. The ForgeBlueprint validator
     refuses PIO and auto tiling for GPU, and ``namelist_ref_for_application`` (the
     effective ref) a roms-marbl-gpu release that reads ``cppdefs.opt``, so none of
-    that is checked here. Rule G (array sizes) needs ``frcfiles``, which exist only
-    after the inputs are generated, so ``ForgeExecutor.configure_build`` makes it.
+    that is checked here. Rule G (array sizes) is about the forcing files of one run,
+    which may cover part of the window: ``ForgeExecutor.configure_build`` only warns
+    when the whole window has too many.
 
     Parameters
     ----------

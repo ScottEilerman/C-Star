@@ -35,13 +35,14 @@ day digits. SLURM's bare-minutes and `D-H` forms are not accepted: every reader
 expects at least minutes and seconds."""
 
 
-def coerce_datetime(datetime: str | dt.datetime) -> dt.datetime:
+def coerce_datetime(datetime: str | dt.date) -> dt.datetime:
     """Coerces datetime-like input to a datetime instance.
 
     Parameters
     ----------
-    datetime : str | datetime
-       The value to be coerced into a datetime.
+    datetime : str | date
+       The value to be coerced into a datetime; a date without a time is its
+       midnight.
 
     Returns
     -------
@@ -49,8 +50,9 @@ def coerce_datetime(datetime: str | dt.datetime) -> dt.datetime:
     """
     if isinstance(datetime, dt.datetime):
         return datetime
-    else:
-        return dateutil.parser.parse(datetime)
+    if isinstance(datetime, dt.date):  # an unquoted YAML date
+        return dt.datetime.combine(datetime, dt.time())
+    return dateutil.parser.parse(datetime)
 
 
 _HASH_CHUNK_BYTES: t.Final[int] = 1 << 20

@@ -17,6 +17,7 @@ import typing as t
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 
@@ -207,6 +208,230 @@ def _median_spacing(values: Sequence[float], tolerance: float) -> float | None:
     return statistics.median(spacings) if spacings else None
 
 
+@dataclass(frozen=True)
+class SourceRecords:
+    """The records one file or run supplies."""
+
+    label: str
+    """What supplies them, for messages."""
+    times: Sequence[float]
+    """When they are, in days after an origin the sources share."""
+    cut_from: Sequence[float] | None = None
+    """The times of all its records, when `times` is only part of them. What counts
+    as a gap follows from these."""
+
+    @classmethod
+    def placed(
+        cls, label: str, axis: TimeAxis, reference: datetime, origin: datetime
+    ) -> "SourceRecords":
+        """The records of a file whose times count from `reference`."""
+        shift = (reference - origin) / _DAY
+        return cls(label, [shift + value for value in axis.values])
+
+    def later_than(self, time: float) -> "SourceRecords":
+        """The records later than `time`."""
+        return SourceRecords(
+            self.label,
+            [t for t in self.times if t > time],
+            cut_from=self.cut_from or self.times,
+        )
+
+
+def _duration(days: float) -> str:
+    """Name a duration of `days`."""
+    try:
+        return str(timedelta(seconds=round(days * 86400)))
+    except OverflowError:
+        return f"{days:g} days"
+
+
+def date_after(origin: datetime | None, days: float) -> str:
+    """Name the time `days` after `origin`."""
+    if origin is not None:
+        try:
+            return str(origin + timedelta(days=days))
+        except OverflowError:
+            pass
+    return f"day {days:g} after the reference date"
+
+
+@dataclass(frozen=True)
+class _Gap:
+    """A stretch without a record that a run reads across."""
+
+    before: float
+    """The last record before it, in days after the sources' origin."""
+    after: float
+    """The first record after it, likewise."""
+    sources: tuple[int, int]
+    """The positions of the sources those two records are from."""
+    spacing: float
+    """How far apart records are expected there, in days."""
+
+
+def _gaps(sources: Sequence[SourceRecords], start: float, end: float) -> list[_Gap]:
+    """Find the gaps between forcing records that a run reads across."""
+    tolerance = RECORD_TIME_TOLERANCE / _DAY
+    records = sorted((time, i) for i, r in enumerate(sources) for time in r.times)
+    own_spacing = [_median_spacing(r.cut_from or r.times, tolerance) for r in sources]
+    overall = _median_spacing([time for time, _ in records], tolerance)
+    gaps = []
+    for (before, i), (after, j) in pairwise(records):
+        # a repeated time, or a gap the run never reads across
+        if (
+            overall is None
+            or after - before <= tolerance
+            or after <= start + tolerance
+            or before >= end - tolerance
+        ):
+            continue
+        local = max(
+            s for s in (overall, own_spacing[i], own_spacing[j]) if s is not None
+        )
+        if after - before > SOURCE_GAP_FACTOR * local + tolerance:
+            gaps.append(_Gap(before, after, (i, j), local))
+    return gaps
+
+
+def _name_gap(
+    gap: _Gap, sources: Sequence[SourceRecords], when: t.Callable[[float], str]
+) -> str:
+    """Word the message for a gap."""
+    i, j = gap.sources
+    return (
+        f"no record between {when(gap.before)} ({sources[i].label}) and "
+        f"{when(gap.after)} ({sources[j].label}), {_duration(gap.after - gap.before)} "
+        f"apart where records are {_duration(gap.spacing)} apart"
+    )
+
+
+def gap_problems(
+    sources: Sequence[SourceRecords],
+    start: float,
+    end: float,
+    *,
+    when: t.Callable[[float], str],
+) -> list[str]:
+    """Name the gaps between forcing records that a run reads across; the parameters
+    are those of `coverage_problems`.
+    """
+    return [_name_gap(gap, sources, when) for gap in _gaps(sources, start, end)]
+
+
+def coverage_problems(
+    sources: Sequence[SourceRecords],
+    start: float,
+    end: float,
+    *,
+    when: t.Callable[[float], str],
+) -> list[str]:
+    """Name what forcing records leave out of a run.
+
+    The rule `check_source_coverage` applies to files, for records from anywhere.
+
+    Parameters
+    ----------
+    sources : Sequence[SourceRecords]
+        The records, in any order; at least one.
+    start : float
+        The start of the run, in days after the sources' origin; minus infinity
+        when the run cannot be placed, which leaves its start unchecked.
+    end : float
+        The end of the run, likewise; infinity when it cannot be placed.
+    when : Callable[[float], str]
+        Names a time given in days after the origin.
+
+    Returns
+    -------
+    list[str]
+        One message per gap the run reads across (`gap_problems`), and for records
+        that begin after the start or stop before the end (`span_problems`).
+    """
+    return [
+        *gap_problems(sources, start, end, when=when),
+        *span_problems(sources, start, end, when=when),
+    ]
+
+
+def span_problems(
+    sources: Sequence[SourceRecords],
+    start: float,
+    end: float,
+    *,
+    when: t.Callable[[float], str],
+) -> list[str]:
+    """Say when forcing records begin after a run or stop before its end; the
+    parameters are those of `coverage_problems`.
+    """
+    tolerance = RECORD_TIME_TOLERANCE / _DAY
+    problems: list[str] = []
+    records = sorted((time, i) for i, r in enumerate(sources) for time in r.times)
+    (first, i), (last, j) = records[0], records[-1]
+    if math.isfinite(start) and first > start + tolerance:
+        problems.append(
+            f"the first record is at {when(first)} ({sources[i].label}), after "
+            f"start_date {when(start)}"
+        )
+    if math.isfinite(end) and last < end - tolerance:
+        problems.append(
+            f"the last record is at {when(last)} ({sources[j].label}), before "
+            f"end_date {when(end)}"
+        )
+    return problems
+
+
+READ_ORDER_REMEDY: t.Final = (
+    "The sources hold the missing time, but not in the order listed, and the GPU model "
+    "skips a record earlier than one it has read: list them in time order."
+)
+
+
+def order_problems(
+    sources: Sequence[SourceRecords],
+    start: float,
+    end: float,
+    *,
+    when: t.Callable[[float], str],
+) -> list[str]:
+    """Name what carbonate sensitivities leave out of a GPU run by their order alone.
+
+    The GPU model skips a record that is not later than the last one it kept, and
+    goes on (``bind_series`` with ``cpu_order`` in ``src/host/frc_io.F90``), so an
+    earlier period listed later is lost. An order that loses nothing the run needs
+    has no problem.
+
+    Parameters
+    ----------
+    sources, start, end, when
+        As for `coverage_problems`, with the sources in the order the run lists
+        them.
+
+    Returns
+    -------
+    list[str]
+        One message per gap in the records that are kept, and for a late first
+        record, that the skipped ones would fill.
+    """
+    kept: list[SourceRecords] = []
+    skipped: list[float] = []
+    last = -math.inf
+    for source in sources:
+        skipped += [time for time in source.times if time <= last]
+        later = source.later_than(last)
+        if later.times:
+            kept.append(later)
+            last = max(later.times)
+    tolerance = RECORD_TIME_TOLERANCE / _DAY
+    problems = [
+        _name_gap(gap, kept, when)
+        for gap in _gaps(kept, start, end)
+        if any(gap.before + tolerance < t < gap.after - tolerance for t in skipped)
+    ]
+    if skipped and min(skipped) < min(kept[0].times) - tolerance:
+        problems += span_problems(kept, start, math.inf, when=when)
+    return problems
+
+
 def check_source_coverage(
     files: Sequence["TimestampedOutputFile"],
     variable: str,
@@ -286,54 +511,7 @@ def check_source_coverage(
             return 0.0
         return (r.axis.reference.date - origin) / _DAY
 
-    def when(days: float) -> str:
-        """Name the time `days` after `origin`."""
-        if origin is not None:
-            try:
-                return str(origin + timedelta(days=days))
-            except OverflowError:
-                pass
-        return f"day {days:g} after the reference date"
-
-    def span(days: float) -> str:
-        """Name a duration of `days`."""
-        try:
-            return str(timedelta(seconds=round(days * 86400)))
-        except OverflowError:
-            return f"{days:g} days"
-
-    tolerance = RECORD_TIME_TOLERANCE / _DAY
     # the run window in days after `origin`; unbounded when it cannot be placed
-    start = (start_date - origin) / _DAY if origin is not None else -math.inf
-    end = (end_date - origin) / _DAY if origin is not None else math.inf
-    records = sorted(
-        (value + shift(r), i) for i, r in enumerate(read) for value in r.axis.values
-    )
-    own_spacing = [_median_spacing(r.axis.values, tolerance) for r in read]
-    problems: list[str] = []
-
-    if (
-        overall := _median_spacing([time for time, _ in records], tolerance)
-    ) is not None:
-        for (before, i), (after, j) in pairwise(records):
-            spacing = after - before
-            # a repeated time, or a gap the run never reads across
-            if (
-                spacing <= tolerance
-                or after <= start + tolerance
-                or before >= end - tolerance
-            ):
-                continue
-            local = max(
-                s for s in (overall, own_spacing[i], own_spacing[j]) if s is not None
-            )
-            if spacing > SOURCE_GAP_FACTOR * local + tolerance:
-                problems.append(
-                    f"no record between {when(before)} ({read[i].path}) and "
-                    f"{when(after)} ({read[j].path}), {span(spacing)} apart where "
-                    f"records are {span(local)} apart"
-                )
-
     if origin is None:
         log.warning(
             "%s record no reference date, so whether they span %s to %s was not checked",
@@ -341,18 +519,18 @@ def check_source_coverage(
             start_date,
             end_date,
         )
+        start, end = -math.inf, math.inf
     else:
-        (first, i), (last, j) = records[0], records[-1]
-        if first > start + tolerance:
-            problems.append(
-                f"the first record is at {when(first)} ({read[i].path}), after "
-                f"start_date {start_date}"
-            )
-        if last < end - tolerance:
-            problems.append(
-                f"the last record is at {when(last)} ({read[j].path}), before "
-                f"end_date {end_date}"
-            )
+        start, end = (start_date - origin) / _DAY, (end_date - origin) / _DAY
+    problems = coverage_problems(
+        [
+            SourceRecords(str(r.path), [value + shift(r) for value in r.axis.values])
+            for r in read
+        ],
+        start,
+        end,
+        when=partial(date_after, origin),
+    )
 
     if problems:
         msg = (

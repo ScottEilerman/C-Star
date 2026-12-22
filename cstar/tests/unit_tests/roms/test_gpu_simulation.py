@@ -30,6 +30,7 @@ from cstar.base.utils import deep_merge
 from cstar.io.build_cache import BuildReuse
 from cstar.orchestration.models import Step
 from cstar.orchestration.patterns import chunk_steps, month_windows
+from cstar.roms import precheck
 from cstar.roms.discretization import ROMSDiscretization
 from cstar.roms.file_system import BUILD_RECORD_NAME
 from cstar.roms.gpu_external_codebase import ROMSGpuExternalCodeBase
@@ -45,6 +46,7 @@ from cstar.roms.gpu_simulation import (
     gpu_make_command,
 )
 from cstar.roms.input_dataset import (
+    ROMSCarbonateSensitivity,
     ROMSForcingCorrections,
     ROMSInitialConditions,
     ROMSModelGrid,
@@ -994,6 +996,112 @@ class TestRuntimeSettings:
 
         assert raised.value.rule == "gpu_array_sizes"
 
+    def test_an_output_record_too_large_for_the_gpu_is_refused(
+        self, make_simulation: SimulationFactory
+    ) -> None:
+        """A CDR_LITE record of 300 variables, over the GPU's 256, is refused until
+        one of its parts is left out (Rule L).
+        """
+        parts = dict.fromkeys(
+            ("wrt_tracers", "wrt_thickness_weighted", "wrt_vertical_integrals"), True
+        )
+        oversized: dict[str, dict[str, Any]] = {
+            "param_settings": {"nt_cdr_dor": 100},
+            "cdr_lite_output_settings": {
+                "do_cdr_lite_output": True,
+                "output_period_cdr_lite": 86400.0,
+                "nrpf_cdr_lite": 1,
+                **parts,
+            },
+            "basic_output_settings": {"output_period_rst": 86400.0},
+        }
+        namelist_text = V0_17_0_NAMELIST.read_text()
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=namelist_text,
+            namelist_overrides=oversized,
+        )
+
+        with pytest.raises(
+            NamelistConsistencyError, match="_cdrtrc: 300 variables"
+        ) as raised:
+            _ = sim.roms_runtime_settings
+
+        assert raised.value.rule == "gpu_record_sizes"
+
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=namelist_text,
+            namelist_overrides={
+                **oversized,
+                "cdr_lite_output_settings": {
+                    **oversized["cdr_lite_output_settings"],
+                    "wrt_tracers": False,
+                },
+            },
+        )
+
+        _ = sim.roms_runtime_settings
+
+    @pytest.mark.parametrize("writers_per_node, refused", [(1, True), (0, False)])
+    def test_the_restart_record_is_limited_only_with_writer_ranks(
+        self,
+        make_simulation: SimulationFactory,
+        writers_per_node: int,
+        refused: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # a restart this large has more tracers than the model runs (Rule M)
+        monkeypatch.setattr(precheck, "GPU_MAX_PASSIVE_TRACERS", 300)
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=V0_17_0_NAMELIST.read_text(),
+            writers_per_node=writers_per_node,
+            namelist_overrides={
+                "param_settings": {"nt_passive": 300},
+                "basic_output_settings": {
+                    "wrt_file_rst": True,
+                    "output_period_rst": 86400.0,
+                },
+            },
+        )
+
+        if refused:
+            with pytest.raises(NamelistConsistencyError, match="_rst: 317 variables"):
+                _ = sim.roms_runtime_settings
+        else:
+            _ = sim.roms_runtime_settings
+
+    @pytest.mark.parametrize(("pairs", "refused"), [(64, False), (65, True)])
+    def test_more_tracers_than_the_gpu_advances_are_refused(
+        self, make_simulation: SimulationFactory, pairs: int, refused: bool
+    ) -> None:
+        """64 OAE pairs are 128 tracers, the GPU's limit (Rule M)."""
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=V0_17_0_NAMELIST.read_text(),
+            namelist_overrides={"param_settings": {"nt_cdr_oae": pairs}},
+        )
+
+        if refused:
+            with pytest.raises(NamelistConsistencyError, match="has 130: ") as raised:
+                _ = sim.roms_runtime_settings
+            assert raised.value.rule == "gpu_tracer_count"
+        else:
+            _ = sim.roms_runtime_settings
+
+    def test_the_tracer_and_record_limits_are_not_applied_to_v0_1_3(
+        self, make_simulation: SimulationFactory
+    ) -> None:
+        sim = make_simulation(
+            namelist_overrides={
+                "param_settings": {"nt_passive": 300},
+                "random_output_settings": {"do_random": True, "nrpf_random": 24},
+            }
+        )
+
+        _ = sim.roms_runtime_settings
+
     def test_more_staged_forcing_files_than_the_gpu_reads_are_refused(
         self, make_simulation: SimulationFactory
     ) -> None:
@@ -1224,6 +1332,68 @@ class TestCdrLiteEnabled:
 
         sim.namelist_overrides = {}
         sim._validate_carbonate_sensitivity_inputs()  # CDR_LITE is off: nothing to check
+
+
+class TestSensitivityOrder:
+    """The GPU model skips a sensitivity record not later than the last it kept."""
+
+    @pytest.fixture
+    def check(self, make_simulation: SimulationFactory, tmp_path: Path) -> Any:
+        """Check a run of 2012-01-01 given files of half-day records, each over
+        `(first, last)` days after its start.
+        """
+
+        def _check(
+            *spans: tuple[int, int],
+            date: str = "2012-01-01",
+            cycle: float | None = None,
+            **lite: bool,
+        ) -> None:
+            files = []
+            for i, (first, last) in enumerate(spans):
+                path = tmp_path / f"output_cdrgas.2012010{i + 1}000000.nc"
+                times = np.arange(first, last + 0.5, 0.5)
+                attrs = {"cycle_length": cycle} if cycle else {}
+                xr.Dataset(
+                    {"ddic_dco2_time": ("time", times, attrs)},
+                    attrs={"model_reference_date": date} if date else {},
+                ).to_netcdf(path)
+                files.append(ROMSCarbonateSensitivity(location=str(path)))
+                files[-1].get(tmp_path / "staged")
+            make_simulation(
+                release=GPU_NEW_RELEASE,
+                namelist_text=V0_17_0_NAMELIST.read_text(),
+                carbonate_sensitivity=files,
+                namelist_overrides={
+                    "param_settings": {"nt_cdr_oae": 1},
+                    "cdr_lite_settings": lite,
+                },
+            )._validate_forcing_coverage()
+
+        return _check
+
+    def test_an_order_that_loses_needed_records_is_refused(self, check: Any) -> None:
+        with pytest.raises(ValueError, match=r"first record is at .*in time\s+order"):
+            check((1, 2), (0, 1))
+
+    @pytest.mark.parametrize("spans", [[(0, 1), (1, 2)], [(0, 2), (-2, 0)]])
+    def test_an_order_that_loses_nothing_needed_passes(
+        self, check: Any, spans: list[tuple[int, int]]
+    ) -> None:
+        check(*spans)
+
+    def test_a_run_that_computes_its_sensitivities_passes(self, check: Any) -> None:
+        check((1, 2), (0, 1), cdr_online_carbonate_sensitivity=True)
+
+    def test_files_without_a_reference_date_are_said_to_be_unchecked(
+        self, check: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        check((1, 2), (0, 1), date="")
+
+        assert "20120101000000.nc does not say when its records are" in caplog.text
+
+    def test_a_climatology_has_no_order(self, check: Any) -> None:
+        check((1, 2), (0, 1), cycle=365.25)
 
 
 # ---------------------------------------------------------------------------
@@ -1520,6 +1690,35 @@ class TestBuild:
             sim.build()
 
         assert build_tools.make_commands == []
+
+    def test_builds_from_a_namelist_file_that_lists_a_longer_window(
+        self,
+        make_simulation: SimulationFactory,
+        gpu_system: mock.Mock,
+        build_tools: FakeBuildTools,
+        tmp_path: Path,
+    ) -> None:
+        """Forge lists its whole window's files; the run reads the staged ones."""
+        nml = RomsGpuNamelistV0_2_0.read(V0_17_0_NAMELIST)
+        nml.forcing_files.frcfiles = [f"f{i}.nc" for i in range(65)]
+        nml.write(tmp_path / "long.nml")
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=(tmp_path / "long.nml").read_text(),
+        )
+        stage_codebase(sim)
+
+        with mock.patch.object(
+            type(sim),
+            "_forcing_paths",
+            new_callable=mock.PropertyMock,
+            return_value=[Path("/inputs/roms_frc.nc")],
+        ):
+            sim.build()
+            listed = sim.roms_runtime_settings.forcing_files.frcfiles
+
+        assert build_tools.make_commands
+        assert listed == ["/inputs/roms_frc.nc"]
 
     def test_needs_the_clone(
         self,
