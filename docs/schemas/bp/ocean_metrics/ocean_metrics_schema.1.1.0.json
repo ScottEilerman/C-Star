@@ -393,13 +393,13 @@
         },
         "gate": {
             "default": false,
-            "description": "Whether a `stop` verdict fails the step, cancelling the steps that depend on it.",
+            "description": "Whether a `stop` verdict, or a check whose files could not be read or that\nfailed, fails the step, cancelling the steps that depend on it.",
             "title": "Gate",
             "type": "boolean"
         },
         "stop_on_unevaluated": {
             "default": false,
-            "description": "With `gate`, whether a check that could not be evaluated, or a run that judged\nnothing, also fails the step.",
+            "description": "With `gate`, whether a check that could not be evaluated, or a run that judged\nnothing, also fails the step. A check that is not yet due never does.",
             "title": "Stop On Unevaluated",
             "type": "boolean"
         }

@@ -96,11 +96,18 @@ How the step ends:
 - Pages that do not draw complete the step with a warning naming them.
 - With ``gate: true``, a ``stop`` verdict fails the step, so the steps that depend on
   it are cancelled. To go on, change the limits file or set ``gate: false``, and
-  resubmit the run. With ``stop_on_unevaluated: true`` as well, a check that could not
-  be evaluated, or a run that judged nothing, also fails the step. Otherwise other
-  findings are logged and complete the step; a check that could not be evaluated is
-  never a pass. ``cstar workplan check`` refuses ``gate: true`` while the installed
-  ocean-metrics reports no verdict.
+  resubmit the run.
+- With ``gate: true``, a check that could not be judged because files are missing,
+  empty, unreadable, or without usable records, or because the check itself failed, also
+  fails the step.
+- A check that is not yet due (it needs more records, segments, or time than exist so
+  far) never fails the step, and is logged.
+- With ``gate: true`` and ``stop_on_unevaluated: true``, a check that could not be
+  evaluated for any other reason, or a run that judged nothing, also fails the step.
+- Otherwise findings are logged and complete the step; a check that could not be
+  evaluated is never a pass.
+- ``cstar workplan check``, and the step when it runs, refuse ``gate: true`` while the
+  installed ocean-metrics reports no verdict, or does not say why a check gave none.
 """
 
 import contextlib
@@ -197,6 +204,14 @@ NO_OUTPUTS_FOR_STREAMS_MESSAGE: t.Final[str] = (
 )
 """What a suite file with `streams` that starts with no `outputs` says."""
 
+NO_VERDICT_MESSAGE: t.Final[str] = (
+    "gate: true needs a verdict with the cause of any check that could not be "
+    "judged, which the installed ocean-metrics does not report, so the check could "
+    "let a run go on past files it could not read; install a release that does, or "
+    "set gate: false"
+)
+"""Why a gating check is refused under an ocean-metrics whose verdict it cannot use."""
+
 ROMS_APPLICATIONS: t.Final[frozenset[str]] = frozenset({"ucla_roms", "ucla_roms_gpu"})
 """The applications whose steps write ROMS restarts on a `grid` dataset, which the
 `outputs-from` directive reads."""
@@ -236,6 +251,16 @@ STOP_LEVEL: t.Final[str] = "stop"
 """The level of a finding that stops the chain when the step gates."""
 UNEVALUATED: t.Final[str] = "could not evaluate"
 """How a record whose level is none of the above is reported: never a pass."""
+CAUSE_FIELD: t.Final[str] = "cause"
+"""The check record field saying why a check gave no verdict."""
+NOT_DUE_CAUSE: t.Final[str] = "not_due"
+"""The cause of a check that needs more records, segments, or time than exist so far."""
+FAULT_CAUSE: t.Final[str] = "fault"
+"""The cause of a check whose files could not be read, or that itself failed."""
+NOT_DUE: t.Final[str] = "not yet due"
+"""How a record with the `not_due` cause is reported."""
+FAULT: t.Final[str] = "could not be judged"
+"""How a record with the `fault` cause is reported."""
 LIMITS_KEY: t.Final[str] = "limits"
 """The suite key naming a limits file."""
 
@@ -315,10 +340,11 @@ class OceanMetricsBlueprint(Blueprint):
     """Named paths written into the suite's `defaults:`, so its pages and checks can
     refer to them as ``{name}``."""
     gate: bool = Field(default=False)
-    """Whether a `stop` verdict fails the step, cancelling the steps that depend on it."""
+    """Whether a `stop` verdict, or a check whose files could not be read or that
+    failed, fails the step, cancelling the steps that depend on it."""
     stop_on_unevaluated: bool = Field(default=False)
     """With `gate`, whether a check that could not be evaluated, or a run that judged
-    nothing, also fails the step."""
+    nothing, also fails the step. A check that is not yet due never does."""
 
     @model_validator(mode="after")
     def _one_suite_and_its_inputs(self) -> "OceanMetricsBlueprint":
@@ -399,6 +425,33 @@ def _describe(record: t.Any, label: str) -> str:
     return f"{label}: {ident or '?'}: {message or ''}".rstrip(": ")
 
 
+def _listed(items: Sequence[str], conjunction: str) -> str:
+    """Join the items of a list for a message."""
+    if len(items) < 3:
+        return f" {conjunction} ".join(items)
+    return f"{', '.join(items[:-1])}, {conjunction} {items[-1]}"
+
+
+def _gate_message(stops: int, faults: int, unevaluated: int) -> str:
+    """Say why a gating step fails, and how to go on, from its counts of records."""
+    counts = [f"{stops} stop-level problem(s)"]
+    fixes: list[str] = []
+    if faults:
+        counts.append(f"{faults} check(s) that {FAULT}")
+    if unevaluated:
+        counts.append(f"{unevaluated} unevaluated record(s)")
+    if faults or unevaluated:
+        fixes.append("fix what the records below name")
+    if stops or unevaluated:
+        fixes.append("change the limits file")
+    fixes.append("set `gate: false`")
+    return (
+        f"The check found {_listed(counts, 'and')}, and the step gates the run, so "
+        f"the steps that depend on it are cancelled. To go on, {_listed(fixes, 'or')}, "
+        "and resubmit the run."
+    )
+
+
 def _drawing_warnings(result: t.Any) -> list[str]:
     """Describe what went wrong with drawing the suite's pages, if anything."""
     code = int(result.exit_code)
@@ -424,21 +477,22 @@ def judge(
 
     Drawing problems (pages skipped or failed, nothing drawn) complete the step with
     warnings. When the result carries check records, a `stop` finding fails the step if
-    it gates and is logged otherwise; `report` findings and records that could not be
-    evaluated are logged, unless the step gates with `stop_on_unevaluated`, when they
-    fail it like a `stop`, as does a result with no records at all. A result without
-    check records (an ocean-metrics release without a verdict) cannot stop a gating
-    step, which is logged.
+    it gates and is logged otherwise; `report` findings are logged. A record that could
+    not be evaluated is read by its cause. A `fault` fails a gating step like a `stop`.
+    A `not_due` never fails the step. Any other is logged, unless the step gates with
+    `stop_on_unevaluated`, when it fails it, as does a result with no records at all.
+    A result without check records (an ocean-metrics release without a verdict) is
+    judged by its drawing alone; the runner refuses to gate on such a release.
 
     Parameters
     ----------
     result : ocean_metrics.suites.run.SuiteResult
         What `run_suite` returned.
     gate : bool
-        Whether a `stop` verdict fails the step.
+        Whether a `stop` finding, or a record with the `fault` cause, fails the step.
     stop_on_unevaluated : bool
-        With `gate`, whether a record that could not be evaluated, or no records at
-        all, fails the step.
+        With `gate`, whether a record that could not be evaluated and gives no cause,
+        or no records at all, fails the step.
 
     Returns
     -------
@@ -447,26 +501,28 @@ def judge(
     warnings = _drawing_warnings(result)
     checks = getattr(result, CHECKS_FIELD, None)
     if checks is None:
-        if gate:
-            warnings.append(
-                "gate: true has no effect: the installed ocean-metrics reports no "
-                "verdict, so this check cannot stop the run"
-            )
         return SuiteOutcome(warnings=tuple(warnings))
 
     checks = list(checks)
     stops: list[str] = []
+    faults: list[str] = []
     unevaluated: list[str] = []
     findings: list[str] = []
     for record in checks:
         level = _record_field(record, "level")
         level = getattr(level, "value", level)  # an enum member reads as its value
+        cause = _record_field(record, CAUSE_FIELD)
+        cause = getattr(cause, "value", cause)
         if level in PASSING_LEVELS:
             continue
         if level == STOP_LEVEL:
             stops.append(_describe(record, STOP_LEVEL))
         elif level == REPORT_LEVEL:
             findings.append(_describe(record, REPORT_LEVEL))
+        elif cause == NOT_DUE_CAUSE:
+            findings.append(_describe(record, NOT_DUE))
+        elif cause == FAULT_CAUSE:
+            (faults if gate else findings).append(_describe(record, FAULT))
         elif gate and stop_on_unevaluated:
             unevaluated.append(_describe(record, UNEVALUATED))
         else:
@@ -475,19 +531,11 @@ def judge(
     if gate and stop_on_unevaluated and not checks:
         unevaluated.append(f"{UNEVALUATED}: the suite gave no check records")
 
-    if gate and (stops or unevaluated):
-        counts = f"{len(stops)} stop-level problem(s)"
-        fix = "change the limits file or set `gate: false`"
-        if unevaluated:
-            counts += f" and {len(unevaluated)} unevaluated record(s)"
-            fix = (
-                "fix the inputs or check ids the unevaluated records name, "
-                "change the limits file, or set `gate: false`"
-            )
+    if gate and (stops or faults or unevaluated):
         errors = (
-            f"The check found {counts}, and the step gates the run, so the steps "
-            f"that depend on it are cancelled. To go on, {fix}, and resubmit the run.",
+            _gate_message(len(stops), len(faults), len(unevaluated)),
             *stops,
+            *faults,
             *unevaluated,
         )
         return SuiteOutcome(failed=True, errors=errors, warnings=(*warnings, *findings))
@@ -536,8 +584,16 @@ class _OceanMetrics:
 
     @property
     def gives_verdict(self) -> bool:
-        """Whether `run_suite` returns check records."""
-        return _has_field(self.run.SuiteResult, CHECKS_FIELD)
+        """Whether a gate can act on what `run_suite` returns: check records, each
+        able to say why it gave no verdict.
+        """
+        if not _has_field(self.run.SuiteResult, CHECKS_FIELD):
+            return False
+        try:
+            record = importlib.import_module(f"{PACKAGE}.checks").CheckRecord
+        except Exception:
+            return False
+        return _has_field(record, CAUSE_FIELD)
 
 
 def _import_ocean_metrics() -> _OceanMetrics:
@@ -1314,6 +1370,8 @@ class OceanMetricsRunner(BlueprintRunner[OceanMetricsBlueprint]):
         if bp.limits is not None and not om.reads_limits:
             msg = "the installed ocean-metrics does not read a limits file"
             raise CstarError(msg)
+        if bp.gate and not om.gives_verdict:
+            raise CstarError(NO_VERDICT_MESSAGE)
 
         # before `new`, which imports the whole package
         matplotlib.use("Agg")
@@ -1786,9 +1844,9 @@ class OceanMetricsApplication(
         -------
         Sequence[str]
             Why ocean-metrics cannot run it: not installed, not importable, unable
-            to read the blueprint's limits file, or giving no verdict for `gate`
-            to act on; or a suite file that exists, given `outputs`, without one
-            `refresh:` source to fill.
+            to read the blueprint's limits file, or giving no verdict for `gate` to
+            act on (none, or one that does not say why a check gave none); or a suite
+            file that exists, given `outputs`, without one `refresh:` source to fill.
         """
         try:
             om = _import_ocean_metrics()
@@ -1811,11 +1869,7 @@ class OceanMetricsApplication(
                 "does not read; remove limits or install a release that reads them"
             )
         if blueprint.gate and not om.gives_verdict:
-            problems.append(
-                "gate: true needs a verdict, which the installed ocean-metrics does "
-                "not report, so the check could never stop the run; set gate: false "
-                "or install a release that reports verdicts"
-            )
+            problems.append(NO_VERDICT_MESSAGE)
         return problems
 
     @t.override

@@ -126,7 +126,8 @@ jobs:
           conda info
           printenv
 
-      # the ocean-metrics extra: the ocean_metrics e2e tests run once it installs 0.2.0
+      # the ocean-metrics extra: the ocean_metrics e2e tests run once it installs a
+      # release whose check records have a `cause`
       - name: Install C-Star
         shell: micromamba-shell {0}
         run: |
