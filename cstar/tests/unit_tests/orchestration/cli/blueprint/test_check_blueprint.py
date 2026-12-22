@@ -6,9 +6,11 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from cstar.applications.core import get_application
+from cstar.applications.core import ApplicationDefinition, get_application
 from cstar.applications.plotter import APP_NAME as APP_PLOTTER
 from cstar.cli.blueprint.check import app
+from cstar.orchestration.orchestration import LiveWorkplan
+from cstar.orchestration.transforms import effective_blueprint
 
 
 def test_blueprint_check_file_dne(
@@ -593,11 +595,16 @@ def test_blueprint_check_anchors_a_remote_blueprint_to_the_working_directory(
         seen.append(blueprint.forcing["location"])
         return []
 
+    def findings(_: t.Any, workplan: LiveWorkplan) -> list[t.Any]:
+        return problems(effective_blueprint(workplan.steps[0]))
+
     monkeypatch.setattr(
         "cstar.applications.carbonate_process_model.app.model_problems", problems
     )
+    monkeypatch.setattr(ApplicationDefinition, "workplan_findings", findings)
 
     result = CliRunner().invoke(app, [uri], color=False)
 
     assert result.exit_code == 0, result.output
-    assert seen == [str(workdir.resolve() / "forcing.csv")]
+    # by the application's own check, and as the only step of a workplan
+    assert seen == [str(workdir.resolve() / "forcing.csv")] * 2

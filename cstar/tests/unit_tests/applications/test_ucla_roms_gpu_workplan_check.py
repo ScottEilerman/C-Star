@@ -51,7 +51,7 @@ def _large_record() -> Settings:
     """
     return {
         **_tracers(70),
-        "cdr_frc_settings": {"cdr_source": True},
+        "cdr_frc_settings": {"cdr_source": True, "cdr_forcing_type": "3d"},
         "cdr_lite_output_settings": {
             "do_cdr_lite_output": True,
             "wrt_vertical_integrals": True,
@@ -208,6 +208,24 @@ def test_source_inside_an_earlier_one_adds_nothing(plan: Plan) -> None:
     as the model skips them, and the run stays covered.
     """
     _lite(plan, "source-1;source-2;source-1")
+
+    assert _found(plan, "lite") == StepFindings("lite")
+
+
+def test_coarse_source_after_a_fine_one_is_no_gap(plan: Plan) -> None:
+    """A source of one long period keeps its own spacing, though the model skips the
+    record it shares with the hourly source before it.
+    """
+    for name, first, period in (("fine", 0, 3600), ("coarse", 2, 2 * 86400)):
+        gas = {"do_cdr_gas_exch_output": True, "output_period_cdr_gas": period}
+        plan.step(
+            name,
+            T0 + first * DAY,
+            T0 + (first + 2) * DAY,
+            {"cdr_gas_exch_output_settings": {**gas, "nrpf_cdr_gas": 100}},
+        )
+    config = {"carbonate-sensitivity-from": {"step": "fine;coarse"}}
+    plan.step("lite", T0, T0 + 4 * DAY, _tracers(online=False), directives=config)
 
     assert _found(plan, "lite") == StepFindings("lite")
 
@@ -380,6 +398,28 @@ def test_unknown_record_size_does_not_hide_a_monthly_switch(
     assert ["size of its output records" in w for w in found.warnings] == [True]
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tiling": {"n_procs_x": "a"}},
+        {"tiling": "off"},
+        {"forcing": "off"},
+        {"forcing": {"boundary": {"data": [{"path": "bry.nc"}]}}},
+    ],
+    ids=["tiling-value", "tiling", "forcing", "no-location"],
+)
+def test_malformed_override_is_a_warning(
+    plan: Plan, overrides: dict[str, t.Any]
+) -> None:
+    """An override that is no blueprint value is named, not a crash."""
+    plan.step("lite", T0, T0 + DAY, _tracers(), overrides=overrides)
+
+    found = _found(plan, "lite")
+
+    assert found.problems == ()
+    assert ["Not checked" in warning for warning in found.warnings] == [True]
+
+
 def test_step_that_sets_both_counts_is_checked(plan: Plan) -> None:
     """Overriding both CDR tracer counts lifts the producer's unknown."""
     change = _override("param_settings", nt_cdr_oae=1, nt_cdr_dor=0)
@@ -480,6 +520,22 @@ def test_blueprint_check_applies_the_file_limit(
         check(str(blueprint))
 
     assert "at most 64 forcing files" in capsys.readouterr().err
+
+
+def test_blueprint_check_prints_what_it_could_not_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A blueprint whose sensitivities are elsewhere passes with a warning."""
+    lite = _tracers(online=False)
+    data = gpu_blueprint(tmp_path, **lite)
+    away = {"data": [{"location": str(tmp_path / "away.nc")}]}
+    data["forcing"]["carbonate_sensitivity"] = away
+    blueprint = tmp_path / "toy.yaml"
+    blueprint.write_text(yaml.safe_dump(data))
+
+    check(str(blueprint))
+
+    assert "away.nc is not on this machine" in capsys.readouterr().err
 
 
 def _emitted(

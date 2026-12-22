@@ -216,6 +216,17 @@ class SourceRecords:
     """What supplies them, for messages."""
     times: Sequence[float]
     """When they are, in days after an origin the sources share."""
+    cut_from: Sequence[float] | None = None
+    """The times of all its records, when `times` is only part of them. What counts
+    as a gap follows from these."""
+
+    def later_than(self, time: float) -> "SourceRecords":
+        """The records later than `time`."""
+        return SourceRecords(
+            self.label,
+            [t for t in self.times if t > time],
+            cut_from=self.cut_from or self.times,
+        )
 
 
 def _duration(days: float) -> str:
@@ -267,7 +278,7 @@ def coverage_problems(
     """
     tolerance = RECORD_TIME_TOLERANCE / _DAY
     records = sorted((time, i) for i, r in enumerate(sources) for time in r.times)
-    own_spacing = [_median_spacing(r.times, tolerance) for r in sources]
+    own_spacing = [_median_spacing(r.cut_from or r.times, tolerance) for r in sources]
     overall = _median_spacing([time for time, _ in records], tolerance)
     problems: list[str] = []
 

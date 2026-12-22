@@ -21,6 +21,7 @@ from cstar.applications.ucla_roms_gpu.models import APP_NAME
 from cstar.orchestration.orchestration import LiveStep, LiveWorkplan
 from cstar.orchestration.transforms import ExternalRuns
 from cstar.roms.namelist import gpu_namelist_schema_for_ref
+from cstar.roms.outputs import BoundaryFile
 
 DAY = timedelta(days=1)
 T0 = datetime(2012, 1, 1)
@@ -344,6 +345,39 @@ def test_late_segment_counts_only_its_own_window(plan: Plan) -> None:
     assert counts == (ForcingCount("boundary", 1, 1),)
 
 
+@pytest.mark.parametrize(
+    ("first", "last", "most"),
+    [(T0, datetime(2012, 1, 31, 23, 30), 3), (T0 + 9 * DAY, T0 + 10 * DAY, 1)],
+    ids=["month-edges", "mid-month"],
+)
+def test_generated_monthly_files_include_the_records_around_the_window(
+    plan: Plan, first: datetime, last: datetime, most: int
+) -> None:
+    """A run up to a month's edge may read the file of the month beyond it."""
+    forcing = (GeneratedForcing("surface", True),)
+    plan.step("segment", first, last, forcing=forcing)
+
+    counts = plan.run("segment").forcing_counts(read_files=False)
+
+    assert counts == (ForcingCount("surface", 1, most),)
+
+
+def test_step_named_twice_gives_its_files_once(plan: Plan) -> None:
+    """`nest-from` takes a step's files once however often it is listed."""
+    extract = {
+        "do_extract": True,
+        "output_period_extract": 86400,
+        "nrpf_extract": 1,
+    }
+    plan.step("parent", T0, T0 + 3 * DAY, {"extract_data_settings": extract})
+    config = {"nest-from": {"step": "parent;parent"}}
+    plan.step("child", T0, T0 + 3 * DAY, directives=config)
+
+    counts = plan.run("child").forcing_counts(read_files=False)
+
+    assert counts == (ForcingCount("boundary", 3, 3),)
+
+
 def test_external_source_resolves_in_its_own_workplan(
     tmp_path: Path, plan: Plan, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -405,6 +439,60 @@ def test_text_override_is_read_as_a_number(plan: Plan) -> None:
     assert plan.run("parent").last_restart == T0 + DAY
 
 
+def test_one_value_is_read_as_a_list(plan: Plan) -> None:
+    """A field that wraps one value in a list does so in an override as well."""
+    change = {"zslice_settings": {"vecdep": 100.0}}
+    plan.step("parent", T0, T0 + DAY, overrides={"namelist_overrides": change})
+
+    assert plan.run("parent").group("zslice_settings")["vecdep"] == [100.0]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"namelist_overrides": {"basic_output_settings": None}},
+        {"namelist_overrides": {"basic_output_settings": "off"}},
+        {"namelist_overrides": {"basic_output_settings": {"wrt_file_rst": "maybe"}}},
+        {"namelist_overrides": "off"},
+        {"runtime_params": {"end_date": "soon"}},
+        {"runtime_params": "never"},
+    ],
+    ids=["null-group", "text-group", "value", "text", "date", "text-dates"],
+)
+def test_malformed_overrides_leave_the_plan_unknown(
+    plan: Plan, overrides: dict[str, t.Any]
+) -> None:
+    """A malformed override never stops the check with an error of its own."""
+    plan.step("parent", T0, T0 + DAY, restarts(), overrides=overrides)
+
+    with pytest.raises(PlanUnknownError):
+        _ = plan.run("parent").last_restart
+
+
+def test_a_directory_is_listed_once(
+    plan: Plan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Steps that take files from the same directory share its listing."""
+    (tmp_path / "east_bry.20120101000000.nc").touch()
+    listed: list[Path] = []
+    find = BoundaryFile.find
+
+    def spy(path: Path) -> t.Any:
+        listed.append(path)
+        return find(path)
+
+    monkeypatch.setattr(BoundaryFile, "find", spy)
+    config = {"nest-from": {"path": str(tmp_path)}}
+    for name in ("one", "two"):
+        plan.step(name, T0, T0 + DAY, directives=config)
+    runs = PlannedRuns(plan.build())
+
+    for name in ("one", "two"):
+        runs.get(name).forcing_counts(read_files=False)
+
+    assert listed == [tmp_path]
+
+
 def test_a_listed_file_is_opened_once(
     plan: Plan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -442,6 +530,17 @@ def test_own_blueprint_namelist_is_read_with_overrides(tmp_path: Path) -> None:
 
     # llm is the file's value
     assert (param["nt_cdr_dor"], param["llm"]) == (3, 199)
+
+
+def test_own_overrides_are_validated_as_the_launch_does(tmp_path: Path) -> None:
+    """One value for a list is taken, and a value the launch refuses is unknown."""
+    data = gpu_blueprint(tmp_path, zslice_settings={"vecdep": 100.0})
+    run = _own_blueprint_step(tmp_path, data)
+    assert run.group("zslice_settings")["vecdep"] == [100.0]
+
+    data["namelist_overrides"] = {"zslice_settings": {"do_zslice": "maybe"}}
+    with pytest.raises(PlanUnknownError, match="namelist_overrides are not valid"):
+        _ = _own_blueprint_step(tmp_path, data).settings
 
 
 def test_remote_namelist_is_unknown(tmp_path: Path) -> None:

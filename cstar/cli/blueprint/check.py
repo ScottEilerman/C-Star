@@ -7,7 +7,10 @@ from cstar.applications.core import get_application
 from cstar.cli.common import SCHEMA_ERRORS, get_migrator, report_schema_error
 from cstar.orchestration.models import Blueprint, BlueprintCore
 from cstar.orchestration.orchestration import LiveStep, LiveWorkplan
-from cstar.orchestration.serialization import validate_serialized_entity
+from cstar.orchestration.serialization import (
+    anchored_local_copy,
+    validate_serialized_entity,
+)
 from cstar.system.migration import CstarSchemaTooNewError
 
 app = typer.Typer()
@@ -70,15 +73,16 @@ def check(
         raise typer.BadParameter(result.error_msg)
 
     # as `cstar blueprint submit` runs it: the only step, with no directive
-    alone = LiveStep(
-        name=application,
-        application=application,
-        blueprint=path,
-        working_dir=Path.cwd(),
-    )
-    findings = app_def.workplan_findings(
-        LiveWorkplan(name=application, description="One blueprint", steps=[alone])
-    )
+    with anchored_local_copy(path) as local:
+        alone = LiveStep(
+            name=application,
+            application=application,
+            blueprint=str(local),
+            working_dir=Path.cwd(),
+        )
+        findings = app_def.workplan_findings(
+            LiveWorkplan(name=application, description="One blueprint", steps=[alone])
+        )
 
     if problems := [
         *app_def.blueprint_problems(result.item),

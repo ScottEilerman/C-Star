@@ -191,7 +191,11 @@ def _deferred_record_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     if not (tiling := run.blueprint.get("tiling")):
         msg = "the blueprint it will get does not fix the tiling"
         raise PlanUnknownError(msg)
-    writers = TilingParameterSet.model_validate(tiling).layout.writers
+    try:
+        writers = TilingParameterSet.model_validate(tiling).layout.writers
+    except ValueError as err:
+        msg = f"its tiling is not valid: {err}"
+        raise PlanUnknownError(msg) from err
     return (
         record_problems(run.settings, run.schema, writers=writers),
         settings_warnings(run.settings),
@@ -297,9 +301,10 @@ def _records_read(sources: Sequence[SourceRecords]) -> list[SourceRecords]:
     kept: list[SourceRecords] = []
     last = -math.inf
     for source in sources:
-        if times := [time for time in source.times if time > last]:
-            kept.append(SourceRecords(source.label, times))
-            last = max(times)
+        later = source.later_than(last)
+        if later.times:
+            kept.append(later)
+            last = max(later.times)
     return kept
 
 

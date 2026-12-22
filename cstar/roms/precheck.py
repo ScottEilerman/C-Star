@@ -2417,7 +2417,8 @@ def gpu_records(
                 ],
                 "param_settings",
                 ("nt_passive", "nt_cdr_oae", "nt_cdr_dor"),
-                "For _rst, run fewer tracers (split the releases over several runs).",
+                "For _rst, run fewer tracers (split the releases over several runs), "
+                "or set wrt_file_rst: false for a run nothing continues from.",
             )
         )
 

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter
 
 from cstar.applications.core import EmittedRun, get_application
 from cstar.applications.nest_ic import NestIcBlueprint
@@ -128,27 +128,45 @@ def _positive(settings: Mapping[str, t.Any], key: str, what: str) -> float:
     return float(value)
 
 
-def _typed(
-    overrides: Mapping[str, Mapping[str, t.Any]], schema: type[RomsNamelistBase]
-) -> dict[str, dict[str, t.Any]]:
-    """Give override values the types the namelist reads them as.
+def _mapping(value: t.Any, what: str) -> Mapping[str, t.Any]:
+    """Return a mapping that overrides may have replaced by something else."""
+    if isinstance(value, Mapping):
+        return value
+    msg = f"{what} is not a mapping"
+    raise PlanUnknownError(msg)
 
-    YAML reads ``1.8e3`` as text, which the namelist takes as a number.
+
+def _typed(
+    overrides: Mapping[str, t.Any], schema: type[RomsNamelistBase]
+) -> dict[str, dict[str, t.Any]]:
+    """Give override values the form each namelist field reads them in.
+
+    YAML reads ``1.8e3`` as text, which the namelist takes as a number, and some
+    fields take one value for a list. Each field is validated alone: the settings of
+    a run still to be emitted lack keys that its producer works out, so the checks
+    between fields cannot be made yet.
     """
     typed: dict[str, dict[str, t.Any]] = {}
     for group, values in overrides.items():
-        model = schema.model_fields.get(group)
-        fields = getattr(model.annotation, "model_fields", {}) if model else {}
+        model = getattr(schema.model_fields.get(group), "annotation", None)
         typed[group] = {}
-        for key, value in values.items():
-            if key in fields:
-                try:
-                    value = TypeAdapter(fields[key].annotation).validate_python(value)
-                except ValidationError as err:
-                    msg = f"its {group} {key} override {value!r} is not a valid value"
-                    raise PlanUnknownError(msg) from err
-            typed[group][key] = value
+        for key, value in _mapping(values, f"its {group} override").items():
+            typed[group][key] = _typed_value(model, key, value)
     return typed
+
+
+def _typed_value(model: type[BaseModel] | None, key: str, value: t.Any) -> t.Any:
+    """Validate the value of one key of a namelist group."""
+    if model is None or key not in model.model_fields:
+        return value
+    try:
+        for validator in model.__pydantic_decorators__.field_validators.values():
+            if key in validator.info.fields and validator.info.mode == "before":
+                value = validator.func(value)
+        return TypeAdapter(model.model_fields[key].annotation).validate_python(value)
+    except ValueError as err:
+        msg = f"its {key} override {value!r} is not a valid value"
+        raise PlanUnknownError(msg) from err
 
 
 def blueprint_settings(
@@ -187,11 +205,15 @@ def blueprint_settings(
     except Exception as err:
         msg = f"its namelist {path} cannot be read: {err}"
         raise PlanUnknownError(msg) from err
-    return deep_merge(
-        nml.model_dump(),
-        _typed(blueprint.namelist_overrides, schema),
-        replace_lists=True,
+    # as the launch layers them
+    merged = deep_merge(
+        nml.model_dump(), blueprint.namelist_overrides, replace_lists=True
     )
+    try:
+        return schema.model_validate(merged).model_dump()
+    except ValueError as err:
+        msg = f"its namelist_overrides are not valid: {err}"
+        raise PlanUnknownError(msg) from err
 
 
 _T = t.TypeVar("_T")
@@ -204,6 +226,9 @@ class _Files:
     _spans: dict[Path, FileTimes | None] = field(default_factory=dict)
     _axes: dict[Path, TimeAxis] = field(default_factory=dict)
     _present: dict[Path, bool] = field(default_factory=dict)
+    _found: dict[tuple[type[TimestampedOutputFile], str], list[Path]] = field(
+        default_factory=dict
+    )
 
     @staticmethod
     def _once(known: dict[Path, _T], path: Path, read: Callable[[Path], _T]) -> _T:
@@ -219,6 +244,24 @@ class _Files:
     def span(self, path: Path) -> FileTimes | None:
         """The time span of a forcing file, as the launch reads it."""
         return self._once(self._spans, path, read_file_times)
+
+    def found(self, file_cls: type[TimestampedOutputFile], source: str) -> list[Path]:
+        """The files of a kind under one of a directive's `path` sources."""
+        if (file_cls, source) in self._found:
+            return self._found[file_cls, source]
+        try:
+            files = file_cls.find(Path(source))
+        except (ValueError, OSError):
+            files = None
+        if not files:
+            msg = f"{source} holds no {file_cls.LABEL} files on this machine"
+            raise PlanUnknownError(msg)
+        if any(file.is_partitioned for file in files):
+            msg = f"the {file_cls.LABEL} files under {source} are not joined"
+            raise PlanUnknownError(msg)
+        paths = [file.path for file in files]
+        self._found[file_cls, source] = paths
+        return paths
 
     def sensitivity_times(self, path: Path) -> TimeAxis:
         """The carbonate sensitivity records of a file."""
@@ -429,16 +472,29 @@ class PlannedRun:
     @property
     def _namelist_overrides(self) -> Mapping[str, t.Any]:
         """The `namelist_overrides` of the step's blueprint."""
-        return self.blueprint.get("namelist_overrides") or {}
+        return _mapping(
+            self.blueprint.get("namelist_overrides", {}), "its namelist_overrides"
+        )
+
+    def _date(self, key: str) -> datetime:
+        """One of the dates of the step's blueprint."""
+        dates = _mapping(self.blueprint.get("runtime_params", {}), "its runtime_params")
+        try:
+            return coerce_datetime(dates[key])
+        except (KeyError, TypeError, ValueError) as err:
+            msg = f"step {self.name!r} has no usable {key}"
+            raise PlanUnknownError(msg) from err
 
     @property
     def uncounted_tracers(self) -> str:
         """Why the CDR-LiTE tracer counts in `settings` are not the run's; empty when
         they are. A run whose producer cannot count its tracers has some.
         """
-        if self.emitted is None or {"nt_cdr_oae", "nt_cdr_dor"} <= set(
-            self._namelist_overrides.get("param_settings") or {}
-        ):
+        param = _mapping(
+            self._namelist_overrides.get("param_settings", {}),
+            "its param_settings override",
+        )
+        if self.emitted is None or {"nt_cdr_oae", "nt_cdr_dor"} <= set(param):
             return ""
         return self.emitted.uncounted_tracers
 
@@ -459,10 +515,13 @@ class PlannedRun:
     @cached_property
     def end(self) -> datetime:
         """The end of the run."""
-        if "ntimes" in (self._namelist_overrides.get("time_stepping") or {}):
+        if "ntimes" in _mapping(
+            self._namelist_overrides.get("time_stepping", {}),
+            "its time_stepping override",
+        ):
             msg = f"step {self.name!r} overrides ntimes, which sets when it ends"
             raise PlanUnknownError(msg)
-        return coerce_datetime(self.blueprint["runtime_params"]["end_date"])
+        return self._date("end_date")
 
     @property
     def _continued(self) -> "PlannedRun | None":
@@ -480,7 +539,7 @@ class PlannedRun:
         """
         config = self._directive(ContinuanceDirective.key())
         if config is None:
-            return coerce_datetime(self.blueprint["runtime_params"]["start_date"])
+            return self._date("start_date")
         if ContinuanceDirective.KEY_TIMESTAMP in config:
             return ContinuanceDirective.parse_timestamp(
                 config[ContinuanceDirective.KEY_TIMESTAMP]
@@ -656,27 +715,24 @@ class PlannedRun:
 
     def _listed(self, kind: str) -> list[Path]:
         """The files the blueprint lists for a forcing kind."""
-        dataset = (self.blueprint.get("forcing") or {}).get(kind) or {}
-        return [Path(str(r["location"])) for r in dataset.get("data") or ()]
+        forcing = _mapping(self.blueprint.get("forcing") or {}, "its forcing")
+        dataset = _mapping(forcing.get(kind) or {}, f"its {kind} forcing")
+        try:
+            return [Path(str(r["location"])) for r in dataset.get("data") or ()]
+        except (KeyError, TypeError) as err:
+            msg = f"its {kind} forcing does not list files"
+            raise PlanUnknownError(msg) from err
 
-    @staticmethod
     def _source_files(
-        file_cls: type[TimestampedOutputFile], config: Mapping[str, t.Any]
+        self, file_cls: type[TimestampedOutputFile], config: Mapping[str, t.Any]
     ) -> list[Path]:
         """The files under a directive's `path` sources, which must be on this machine."""
-        found: list[Path] = []
-        for token in split_sources(config[SOURCE_KEY_PATH], SOURCE_DELIMITER):
-            try:
-                files = file_cls.find(Path(token))
-            except (ValueError, OSError):
-                files = None
-            if not files:
-                msg = f"{token} holds no {file_cls.LABEL} files on this machine"
-                raise PlanUnknownError(msg)
-            if any(file.is_partitioned for file in files):
-                msg = f"the {file_cls.LABEL} files under {token} are not joined"
-                raise PlanUnknownError(msg)
-            found.extend(file.path for file in files)
+        sources = split_sources(config[SOURCE_KEY_PATH], SOURCE_DELIMITER)
+        found = [
+            path
+            for source in sources
+            for path in self._runs.files.found(file_cls, source)
+        ]
         return list(dict.fromkeys(found))
 
     def forcing_counts(self, *, read_files: bool) -> tuple[ForcingCount, ...]:
@@ -728,7 +784,7 @@ class PlannedRun:
                 prefix = f"{child}{BoundaryFile.SUFFIX}."
                 paths = [path for path in paths if path.name.startswith(prefix)]
             return self._count_files(paths, read_files=read_files)
-        for token in directive.referenced_steps(config):
+        for token in dict.fromkeys(directive.referenced_steps(config)):
             source = self._runs.get(token)
             planned += (
                 source.boundary_output
