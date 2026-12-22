@@ -1,8 +1,10 @@
 """Describing the run a Forge blueprint will emit, before Forge generates it."""
 
 import typing as t
+from datetime import datetime
 
 import pytest
+from roms_tools import CDRForcing, TracerPerturbation
 
 from cstar.applications.core import get_application
 from cstar.applications.forge.blueprint import (
@@ -11,6 +13,7 @@ from cstar.applications.forge.blueprint import (
     UserProvidedFile,
 )
 from cstar.applications.forge.emitted_run import emitted_run
+from cstar.applications.forge.namelist_model import cdr_tracer_counts
 from cstar.applications.ucla_roms_gpu import workplan_check
 from cstar.tests.unit_tests.applications.forge.test_resolve_gpu import (
     _CHILD_KWARGS,
@@ -68,6 +71,34 @@ def test_tracer_counts_follow_the_releases(
     assert (param["nt_cdr_oae"], param["nt_cdr_dor"]) == expected
     assert emitted.uncounted_tracers == ""
     assert emitted.settings["cdr_lite_output_settings"]["do_cdr_lite_output"]
+
+
+def test_tracer_counts_match_the_generated_forcing(cfg: ForgeBlueprint) -> None:
+    """The predicted counts are those Forge reads off the forcing roms-tools makes."""
+    dates = [datetime(2012, 1, 1), datetime(2012, 1, 3)]
+    releases: list[dict[str, t.Any]] = [
+        {
+            "name": f"release-{i}",
+            "lat": 0.0,
+            "lon": 0.0,
+            "depth": 0.0,
+            "times": dates,
+            "tracer_set": "cdr_lite",
+            "tracer_fluxes": {tracer: [1.0, 1.0] for tracer in tracers},
+        }
+        for i, tracers in enumerate((["ALK"], ["DIC"], ["ALK", "DIC"], ["DIC"]))
+    ]
+    made = CDRForcing(
+        start_time=dates[0],
+        end_time=dates[1],
+        releases=[TracerPerturbation(**release) for release in releases],
+    )
+    counted = cdr_tracer_counts([str(name) for name in made.ds["tracer_name"].values])
+
+    param = emitted_run(_with_cdr(cfg, "simple", releases)).settings["param_settings"]
+
+    assert (counted.n_oae_pairs, counted.n_dor) == (2, 2)
+    assert (param["nt_cdr_oae"], param["nt_cdr_dor"]) == (2, 2)
 
 
 @pytest.mark.parametrize("lite", [True, False], ids=["cdr-lite", "not-lite"])

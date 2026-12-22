@@ -22,7 +22,7 @@ from cstar.applications.ucla_roms.transforms import (
     ContinuanceDirective,
     NestingDirective,
     RestartFileTrxAdapter,
-    _split_sources,
+    split_sources,
     step_output_files,
 )
 from cstar.applications.ucla_roms.transforms import (
@@ -780,7 +780,7 @@ def test_continuance_directive_timestamp_accepted_forms(
     ucla_roms_step : LiveStep
         A minimal step to validate the directive config against.
     """
-    assert ContinuanceDirective._parse_timestamp(value) == datetime(2012, 1, 15)
+    assert ContinuanceDirective.parse_timestamp(value) == datetime(2012, 1, 15)
 
     config = {
         ContinuanceDirective.KEY_PATH: "x",
@@ -2445,7 +2445,7 @@ def test_nesting_directive_extra_unknown_key_rejected(tmp_path: Path) -> None:
     ],
 )
 def test_split_sources(value: str, expected: list[str]) -> None:
-    """Verify `_split_sources` trims whitespace and drops empty tokens.
+    """Verify `split_sources` trims whitespace and drops empty tokens.
 
     Parameters
     ----------
@@ -2454,7 +2454,7 @@ def test_split_sources(value: str, expected: list[str]) -> None:
     expected : list[str]
         The expected ordered list of tokens.
     """
-    assert _split_sources(value, ";") == expected
+    assert split_sources(value, ";") == expected
 
 
 def test_nesting_directive_multiple_paths(
@@ -4505,7 +4505,7 @@ def test_workplan_transformer_reports_all_directive_problems_in_one_error(
 
 def test_nesting_directive_referenced_steps_tokenizes_step_value() -> None:
     """Verify `NestingDirective.referenced_steps` splits `a; b` into ordered
-    step-name tokens, matching `_split_sources`.
+    step-name tokens, matching `split_sources`.
     """
     config = {NestingDirective.KEY_STEP: "a; b"}
     assert NestingDirective.referenced_steps(config) == ["a", "b"]

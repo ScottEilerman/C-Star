@@ -10,6 +10,7 @@ import xarray as xr
 import yaml
 
 from cstar.applications.core import EmittedRun, GeneratedForcing
+from cstar.applications.ucla_roms import planned_run
 from cstar.applications.ucla_roms.planned_run import (
     ForcingCount,
     PlannedRun,
@@ -169,6 +170,92 @@ def test_continue_from_step_starts_at_the_last_restart(
     assert plan.run("next").start == expected
 
 
+def test_long_chain_is_followed_without_recursion(plan: Plan) -> None:
+    """The last of 400 daily segments starts 399 days in, asked for first."""
+    plan.step("s0", T0, T0 + DAY, restarts())
+    for i in range(1, 400):
+        config = {"continue-from": {"step": f"s{i - 1}"}}
+        plan.step(f"s{i}", T0, T0 + (i + 1) * DAY, restarts(), directives=config)
+
+    assert plan.run("s399").start == T0 + 399 * DAY
+
+
+def test_start_after_nest_ic_is_the_parent_restart(plan: Plan) -> None:
+    """A child of a `nest_ic` step starts at the parent restart it interpolates."""
+    grids = {"parent_grid": "p.nc", "child_grid": "c.nc"}
+    restart = "{{output_dir: parent}}/output_rst.20120102060000.nc"
+    plan.steps.append(
+        LiveStep(
+            name="interpolate",
+            application="nest_ic",
+            blueprint="inline",
+            directives={
+                "apply-overrides": {"overrides": {**grids, "parent_rst": restart}}
+            },
+            working_dir=plan.root,
+        )
+    )
+    config = {"continue-from": {"step": "interpolate"}}
+    plan.step("child", T0, T0 + 9 * DAY, directives=config)
+
+    assert plan.run("child").start == datetime(2012, 1, 2, 6)
+
+
+def test_step_that_runs_no_model_is_unknown(plan: Plan, tmp_path: Path) -> None:
+    """A step of another application has no namelist to tell from."""
+    step = LiveStep(
+        name="other",
+        application="hello_world",
+        blueprint="inline",
+        directives={"apply-overrides": {"overrides": {"target": "toy"}}},
+        working_dir=tmp_path,
+    )
+    plan.steps.append(step)
+
+    with pytest.raises(PlanUnknownError, match="is not a ROMS run"):
+        _ = plan.run("other").settings
+
+
+@pytest.mark.parametrize(("child", "expected"), [("east", 2), ("west", 3)])
+def test_nest_from_path_counts_one_child(
+    plan: Plan, tmp_path: Path, child: str, expected: int
+) -> None:
+    """`child_name` picks that child's files, each once however often it is found."""
+    for name, count in (("east", 2), ("west", 3)):
+        for day in range(1, count + 1):
+            (tmp_path / f"{name}_bry.2012010{day}000000.nc").touch()
+    config = {"nest-from": {"path": f"{tmp_path};{tmp_path}", "child_name": child}}
+    plan.step("child", T0, T0 + DAY, directives=config)
+
+    counts = plan.run("child").forcing_counts(read_files=False)
+
+    assert counts == (ForcingCount("boundary", 0, expected),)
+
+
+def test_averaged_sensitivities_are_stamped_mid_period(plan: Plan) -> None:
+    """Averages are stamped at the middle of their period, between end records."""
+    gas = {
+        "do_cdr_gas_exch_output": True,
+        "output_period_cdr_gas": 86400,
+        "wrt_cdr_gas_avg": True,
+    }
+    plan.step("source-1", T0, T0 + 2 * DAY, {"cdr_gas_exch_output_settings": gas})
+
+    first = plan.run("source-1").sensitivity_records.times[0]
+
+    offsets = [t - first for t in plan.run("source-1").sensitivity_records.times]
+    assert offsets == [0, 0.5, 1.5, 2]
+
+
+def test_overridden_step_count_leaves_the_end_unknown(plan: Plan) -> None:
+    """`ntimes` in the overrides, not `end_date`, then says when the run ends."""
+    change = {"namelist_overrides": {"time_stepping": {"ntimes": 10}}}
+    plan.step("parent", T0, T0 + DAY, overrides=change)
+
+    with pytest.raises(PlanUnknownError, match="overrides ntimes"):
+        _ = plan.run("parent").end
+
+
 def test_continue_from_timestamp(plan: Plan) -> None:
     """A `timestamp` names the start outright."""
     config = {"continue-from": {"timestamp": "2012-01-02 06:00:00"}}
@@ -306,6 +393,34 @@ def test_overrides_are_merged_over_the_emitted_settings(plan: Plan) -> None:
         "wrt_file_rst": False,
         "output_period_rst": 86400,
     }
+
+
+def test_text_override_is_read_as_a_number(plan: Plan) -> None:
+    """YAML gives `8.64e4` as text; the namelist, and the plan, take the number."""
+    change = {"basic_output_settings": {"output_period_rst": "8.64e4"}}
+    plan.step(
+        "parent", T0, T0 + DAY, restarts(), overrides={"namelist_overrides": change}
+    )
+
+    assert plan.run("parent").last_restart == T0 + DAY
+
+
+def test_a_listed_file_is_opened_once(
+    plan: Plan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Steps that list the same file share what was read of it."""
+    path = tmp_path / "bry.nc"
+    path.touch()
+    opened: list[Path] = []
+    monkeypatch.setattr(planned_run, "read_file_times", opened.append)
+    for name in ("one", "two"):
+        plan.step(name, T0, T0 + DAY, overrides=_listing([path]))
+    runs = PlannedRuns(plan.build())
+
+    counts = [runs.get(name).forcing_counts(read_files=True) for name in ("one", "two")]
+
+    assert counts == [(ForcingCount("boundary", 1, 1),)] * 2
+    assert opened == [path]
 
 
 def _own_blueprint_step(tmp_path: Path, data: dict[str, t.Any]) -> PlannedRun:

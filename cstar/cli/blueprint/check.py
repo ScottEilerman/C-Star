@@ -1,10 +1,12 @@
 import typing as t
+from pathlib import Path
 
 import typer
 
 from cstar.applications.core import get_application
 from cstar.cli.common import SCHEMA_ERRORS, get_migrator, report_schema_error
 from cstar.orchestration.models import Blueprint, BlueprintCore
+from cstar.orchestration.orchestration import LiveStep, LiveWorkplan
 from cstar.orchestration.serialization import validate_serialized_entity
 from cstar.system.migration import CstarSchemaTooNewError
 
@@ -67,9 +69,21 @@ def check(
     if result.item is None:
         raise typer.BadParameter(result.error_msg)
 
+    # as `cstar blueprint submit` runs it: the only step, with no directive
+    alone = LiveStep(
+        name=application,
+        application=application,
+        blueprint=path,
+        working_dir=Path.cwd(),
+    )
+    findings = app_def.workplan_findings(
+        LiveWorkplan(name=application, description="One blueprint", steps=[alone])
+    )
+
     if problems := [
         *app_def.blueprint_problems(result.item),
         *app_def.unfilled_problems(result.item, frozenset()),
+        *(problem for found in findings for problem in found.problems),
     ]:
         typer.echo(
             f"The blueprint `{result.item.name}` has invalid values:\n  "
@@ -79,7 +93,10 @@ def check(
         )
         raise typer.Exit(1)
 
-    for warning in app_def.blueprint_warnings(result.item):
+    for warning in (
+        *app_def.blueprint_warnings(result.item),
+        *(warning for found in findings for warning in found.warnings),
+    ):
         typer.echo(f"Warning: {warning}", err=True)
 
     print(f"The blueprint `{result.item.name}` is valid")

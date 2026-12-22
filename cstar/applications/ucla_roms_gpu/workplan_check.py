@@ -8,21 +8,20 @@ need the run window and what other steps write, so they are checked against the
 workplan (:func:`workplan_findings`).
 """
 
-import statistics
+import math
 import typing as t
-from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime, timedelta
+from collections.abc import Mapping, Sequence
+from datetime import timedelta
 
 from cstar.applications.core import EmittedRun, StepFindings
 from cstar.applications.ucla_roms.planned_run import (
+    EPOCH,
     FORCING_KINDS,
     PlannedRun,
     PlannedRuns,
     PlanUnknownError,
-    RecordSpan,
     blueprint_settings,
     generated_files,
-    namelist_schema,
 )
 from cstar.applications.ucla_roms_gpu.models import (
     APP_NAME,
@@ -32,6 +31,7 @@ from cstar.applications.ucla_roms_gpu.models import (
 from cstar.base.utils import coerce_datetime
 from cstar.orchestration.models import DeferredBlueprintRef
 from cstar.orchestration.orchestration import LiveWorkplan
+from cstar.roms.forcing_window import FileTimes, files_in_window
 from cstar.roms.namelist import RomsNamelistBase
 from cstar.roms.precheck import (
     GPU_MAX_FORCING_FILES,
@@ -40,7 +40,11 @@ from cstar.roms.precheck import (
     check_gpu_features,
     check_gpu_record_sizes,
 )
-from cstar.roms.source_coverage import RECORD_TIME_TOLERANCE, SOURCE_GAP_FACTOR
+from cstar.roms.source_coverage import (
+    SourceRecords,
+    coverage_problems,
+    date_after,
+)
 
 _LAUNCH_KEYS: t.Final = {
     "grid_settings": "grdname",
@@ -161,12 +165,12 @@ def blueprint_findings(blueprint: UclaRomsGpuBlueprint) -> tuple[list[str], list
         The problems and the warnings. A namelist that cannot be read here is a
         warning: the same checks run when the step starts.
     """
-    content = blueprint.model_dump()
     try:
-        settings = blueprint_settings(APP_NAME, content)
+        settings = blueprint_settings(blueprint)
     except PlanUnknownError as err:
-        return [], [_unchecked("the size of its output records", err)]
-    schema = namelist_schema(APP_NAME, content)
+        what = "the features it switches on; the size of its output records"
+        return [], [_unchecked(what, err)]
+    schema = blueprint.namelist_schema
     writers = blueprint.tiling.layout.writers
     return (
         feature_problems(settings, schema)
@@ -284,47 +288,19 @@ def forcing_file_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     ]
 
 
-def _typical_spacing(spans: Sequence[RecordSpan]) -> timedelta:
-    """The median time between the records of all `spans`."""
-    spacings: list[timedelta] = []
-    for span in spans:
-        if span.spacing:
-            records = max(1, round((span.last - span.first) / span.spacing))
-            spacings += [span.spacing] * records
-    return statistics.median_low(spacings) if spacings else timedelta(0)
+def _records_read(sources: Sequence[SourceRecords]) -> list[SourceRecords]:
+    """The records the GPU model keeps of files it is given in this order.
 
-
-def _coverage_gaps(
-    spans: Sequence[RecordSpan], start: datetime, end: datetime
-) -> Iterator[str]:
-    """Name the parts of a run that forcing records leave out.
-
-    The GPU model reads the files in the order they are listed and skips a record
-    that is not later than the last one it kept (``bind_series`` in
-    ``src/host/frc_io.F90``), so an earlier period listed later is lost. What
-    counts as a gap is what `check_source_coverage` refuses when the step starts.
+    It skips a record that is not later than the last one it kept (``bind_series``
+    in ``src/host/frc_io.F90``), so an earlier period listed later is lost.
     """
-    typical = _typical_spacing(spans)
-    kept = spans[0]
-    if kept.first - start > RECORD_TIME_TOLERANCE:
-        yield f"the first record is at {kept.first} ({kept.source}), after the start"
-    for span in spans[1:]:
-        if span.last - kept.last <= RECORD_TIME_TOLERANCE:
-            continue
-        spacing = max(typical, *(s.spacing or typical for s in (kept, span)))
-        gap = span.first - kept.last
-        if (
-            gap > SOURCE_GAP_FACTOR * spacing + RECORD_TIME_TOLERANCE
-            and span.first > start
-            and kept.last < end
-        ):
-            yield (
-                f"there is no record between {kept.last} ({kept.source}) and "
-                f"{span.first} ({span.source})"
-            )
-        kept = span
-    if end - kept.last > RECORD_TIME_TOLERANCE:
-        yield f"the last record is at {kept.last} ({kept.source}), before the end"
+    kept: list[SourceRecords] = []
+    last = -math.inf
+    for source in sources:
+        if times := [time for time in source.times if time > last]:
+            kept.append(SourceRecords(source.label, times))
+            last = max(times)
+    return kept
 
 
 def _reads_sensitivities(run: PlannedRun) -> bool:
@@ -357,7 +333,9 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
         needed = _reads_sensitivities(run)
     except PlanUnknownError:
         # a step that is handed sensitivities is taken to read them
-        needed = run.takes_sensitivities_from_steps
+        if not run.takes_sensitivities_from_steps:
+            raise
+        needed = True
     if not needed:
         return []
     if silent := run.silent_sensitivity_sources:
@@ -366,8 +344,9 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
             f"It takes its carbonate sensitivities from {names}, which writes none: "
             "set cdr_gas_exch_output_settings do_cdr_gas_exch_output: true there."
         ]
-    spans = run.sensitivity_sources
-    if not spans:
+    if (sources := run.sensitivity_sources) is None:
+        return []
+    if not sources:
         if run.lists_forcing:
             msg = "its forcing files may hold them; they are looked for at launch"
             raise PlanUnknownError(msg)
@@ -377,12 +356,30 @@ def sensitivity_problems(run: PlannedRun) -> list[str]:
             "them, list them under forcing.carbonate_sensitivity, or set "
             "cdr_lite_settings cdr_online_carbonate_sensitivity: true."
         ]
-    if not (gaps := list(_coverage_gaps(spans, run.start, run.end))):
+    # C-Star gives the run only the sources with records its window needs
+    spans = [
+        FileTimes(
+            variables=frozenset({"sensitivity"}),
+            raw_spans={"time": (min(source.times), max(source.times))},
+            reference=EPOCH,
+            cyclic=False,
+        )
+        for source in sources
+    ]
+    in_window = files_in_window(spans, run.start, run.end)
+    given = [
+        source for source, needed in zip(sources, in_window, strict=True) if needed
+    ]
+    start, end = ((time - EPOCH) / timedelta(days=1) for time in (run.start, run.end))
+
+    def gaps_in(records: Sequence[SourceRecords]) -> list[str]:
+        return coverage_problems(
+            records, start, end, when=lambda days: date_after(EPOCH, days)
+        )
+
+    if not (gaps := gaps_in(_records_read(given))):
         return []
-    in_order = sorted(spans, key=lambda span: span.first)
-    if in_order != list(spans) and not list(
-        _coverage_gaps(in_order, run.start, run.end)
-    ):
+    if not gaps_in(given):
         remedy = (
             "The sources cover the run, but not in the order listed, and the GPU "
             "model skips a record earlier than one it has read: list them in time "

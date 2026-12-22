@@ -5,6 +5,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import typer
+import xarray as xr
+import yaml
 
 from cstar.applications.core import (
     EmittedRun,
@@ -14,6 +17,7 @@ from cstar.applications.core import (
 )
 from cstar.applications.ucla_roms_gpu.models import APP_NAME, UclaRomsGpuBlueprint
 from cstar.applications.ucla_roms_gpu.workplan_check import emitted_run_warnings
+from cstar.cli.blueprint.check import check
 from cstar.roms.namelist import gpu_namelist_schema_for_ref
 from cstar.tests.unit_tests.applications.test_planned_run import (
     DAY,
@@ -197,6 +201,61 @@ def _lite(
 def test_covering_sensitivities_pass(plan: Plan) -> None:
     """Sources listed in time order that span the run are accepted."""
     assert _found(_lite(plan, "source-1;source-2"), "lite") == StepFindings("lite")
+
+
+def test_source_inside_an_earlier_one_adds_nothing(plan: Plan) -> None:
+    """A source whose records all lie within the one listed before it is skipped,
+    as the model skips them, and the run stays covered.
+    """
+    _lite(plan, "source-1;source-2;source-1")
+
+    assert _found(plan, "lite") == StepFindings("lite")
+
+
+@pytest.mark.parametrize("missing", [None, 2], ids=["complete", "one-lost"])
+def test_listed_files_of_one_record_each(
+    plan: Plan, tmp_path: Path, missing: int | None
+) -> None:
+    """Hourly files of one record cover the run; without three of them they do not."""
+    data = []
+    for hour in range(25):
+        if missing is not None and missing <= hour < missing + 3:
+            continue
+        path = tmp_path / f"{hour:02d}.nc"
+        times = ("ddic_dco2_time", [hour / 24])
+        attrs = {"model_reference_date": "2012-01-01"}
+        xr.Dataset({"ddic_dco2_time": times}, attrs=attrs).to_netcdf(path)
+        data.append({"location": str(path)})
+    overrides = {"forcing": {"carbonate_sensitivity": {"data": data}}}
+    plan.step("lite", T0, T0 + DAY, _tracers(online=False), overrides=overrides)
+
+    problems = _found(plan, "lite").problems
+
+    assert ["no record between" in p for p in problems] == [True] * bool(missing)
+
+
+def test_source_outside_the_window_may_come_first(plan: Plan) -> None:
+    """A source the run needs nothing of is not given to it, so its place in the
+    list does not matter.
+    """
+    _lite(plan, "source-3;source-1;source-2", end=3)
+
+    assert _found(plan, "lite") == StepFindings("lite")
+
+
+def test_climatology_of_sensitivities_covers_any_run(
+    plan: Plan, tmp_path: Path
+) -> None:
+    """Records that repeat every year span a run at any date."""
+    path = tmp_path / "climatology.nc"
+    times = ("ddic_dco2_time", [15.0, 45.0], {"cycle_length": 365.25})
+    attrs = {"model_reference_date": "2000-01-01"}
+    xr.Dataset({"ddic_dco2_time": times}, attrs=attrs).to_netcdf(path)
+    data = [{"location": str(path)}]
+    overrides = {"forcing": {"carbonate_sensitivity": {"data": data}}}
+    plan.step("lite", T0, T0 + DAY, _tracers(online=False), overrides=overrides)
+
+    assert _found(plan, "lite") == StepFindings("lite")
 
 
 def test_online_sensitivities_need_no_source(plan: Plan) -> None:
@@ -400,7 +459,27 @@ def test_blueprint_with_remote_namelist_warns(tmp_path: Path) -> None:
 
     assert app.blueprint_problems(blueprint) == []
     (warning,) = app.blueprint_warnings(blueprint)
-    assert "Not checked" in warning
+    assert "the features it switches on; the size of its output records" in warning
+
+
+def test_blueprint_check_applies_the_file_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`cstar blueprint check` counts a blueprint's forcing over its own dates."""
+    data = gpu_blueprint(tmp_path)
+    files = [tmp_path / f"{i}.nc" for i in range(65)]
+    for i, path in enumerate(files):
+        values = {"bry_time": ("bry_time", [i / 64]), "u_west": ("bry_time", [0.0])}
+        xr.Dataset(values, attrs={"model_reference_date": "2012-01-01"}).to_netcdf(path)
+    data["forcing"]["boundary"] = {"data": [{"location": str(f)} for f in files]}
+    data["runtime_params"] = {"start_date": T0, "end_date": T0 + DAY}
+    blueprint = tmp_path / "toy.yaml"
+    blueprint.write_text(yaml.safe_dump(data))
+
+    with pytest.raises(typer.Exit):
+        check(str(blueprint))
+
+    assert "at most 64 forcing files" in capsys.readouterr().err
 
 
 def _emitted(
