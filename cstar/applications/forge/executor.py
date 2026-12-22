@@ -128,7 +128,7 @@ from cstar.roms.namelist import (
     is_commit_hash,
     release_ref_for_remote,
 )
-from cstar.roms.precheck import check_gpu_array_sizes, check_gpu_features
+from cstar.roms.precheck import GPU_MAX_FORCING_FILES, check_gpu_features
 
 log = logging.getLogger(__name__)
 
@@ -2919,13 +2919,23 @@ class ForgeExecutor(BaseModel):
             )
         if gpu:
             # The GPU model's own limits (stored blueprints reach here without
-            # re-resolving): features and values it stops on, array sizes.
+            # re-resolving): features and values it stops on.
             with warnings.catch_warnings():
                 # The ref was probed once already (namelist_ref_for_application).
                 warnings.simplefilter("ignore", UserWarning)
                 gpu_schema = gpu_namelist_schema_for_ref(code_roms_ref)
             check_gpu_features(nml, gpu_schema)
-            check_gpu_array_sizes(nml)
+            files = len(nml.forcing_files.frcfiles)
+            if files > GPU_MAX_FORCING_FILES:
+                # Rule G limits one run, and a run stages only the files its own
+                # window needs; `workplan check` and the launch refuse too many.
+                log.warning(
+                    "This window has %d forcing files, and the GPU model reads at "
+                    "most %d in one run: split it over several runs, each of which "
+                    "reads only the files of its own dates.",
+                    files,
+                    GPU_MAX_FORCING_FILES,
+                )
         if output_precheck_applies_to(settings_cls):
             check_output_streams_divide_rst(
                 nml.model_dump(),

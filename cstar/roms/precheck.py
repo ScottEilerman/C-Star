@@ -85,8 +85,10 @@ Rule G -- :func:`check_gpu_array_sizes`: roms-marbl-gpu declares some namelist
 arrays smaller than UCLA ROMS does (``frcfiles(max_frc)`` with ``max_frc = 64`` in
 ``src/host/frc_io.F90``, at v0.1.3-beta and at 0.2.0, where ucla-roms 0.11.0 reads
 360 and 0.17.0 reads 10000, see Rule E). A namelist that gives more values stops
-the GPU model while it reads the group. Same scope and call points as Rule F; for
-a GPU run it is the tighter of the two forcing-file limits.
+the GPU model while it reads the group. Same scope and call points as Rule F, but
+Forge only warns: its window may be split over several runs, and each lists only the
+forcing files of its own. For a GPU run it is the tighter of the two forcing-file
+limits.
 
 Rule H -- :func:`check_output_periods_divisible_by_dt` mirrors ucla-roms' start-up
 checks that the history and average periods (``init_avg_arrays`` in

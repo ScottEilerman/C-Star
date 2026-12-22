@@ -1007,10 +1007,11 @@ class ROMSGpuSimulation(ROMSSimulation):
             `NETCDFHOME` is not set, or a variable of the toolchain's link flags
             is not set.
         NamelistConsistencyError
-            If the namelist file or the overrides give a GPU-model array more
-            values than the model reads (Rule G), checked before the compile.
-            The forcing files C-Star lists from the staged inputs are checked
-            later, with the runtime settings, before launch.
+            If the overrides give a GPU-model array more values than the model
+            reads (Rule G), checked before the compile. The forcing files the
+            namelist file lists are not the run's: C-Star lists the staged inputs
+            in their place, and checks those with the runtime settings, before
+            launch.
         RuntimeError
             If an error occurs during the compilation process.
 
@@ -1027,9 +1028,10 @@ class ROMSGpuSimulation(ROMSSimulation):
             )
 
         self._gpu_environment()
-        # Rule G before the compile, on the namelist file and the overrides; the
-        # forcing list derived from the staged inputs is checked before launch
-        check_gpu_array_sizes(self._composed_namelist())
+        # Rule G before the compile, on the overrides alone: the forcing list of
+        # the namelist file (Forge writes its whole window's) gives way to the
+        # staged inputs', which is checked before launch
+        check_gpu_array_sizes(self.namelist_overrides)
         key = self._gpu_build_key()
 
         build_dir = codebase_copy.path / GPU_BUILD_DIR_NAME

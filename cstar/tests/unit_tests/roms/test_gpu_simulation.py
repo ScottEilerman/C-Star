@@ -1628,6 +1628,35 @@ class TestBuild:
 
         assert build_tools.make_commands == []
 
+    def test_builds_from_a_namelist_file_that_lists_a_longer_window(
+        self,
+        make_simulation: SimulationFactory,
+        gpu_system: mock.Mock,
+        build_tools: FakeBuildTools,
+        tmp_path: Path,
+    ) -> None:
+        """Forge lists its whole window's files; the run reads the staged ones."""
+        nml = RomsGpuNamelistV0_2_0.read(V0_17_0_NAMELIST)
+        nml.forcing_files.frcfiles = [f"f{i}.nc" for i in range(65)]
+        nml.write(tmp_path / "long.nml")
+        sim = make_simulation(
+            release=GPU_NEW_RELEASE,
+            namelist_text=(tmp_path / "long.nml").read_text(),
+        )
+        stage_codebase(sim)
+
+        with mock.patch.object(
+            type(sim),
+            "_forcing_paths",
+            new_callable=mock.PropertyMock,
+            return_value=[Path("/inputs/roms_frc.nc")],
+        ):
+            sim.build()
+            listed = sim.roms_runtime_settings.forcing_files.frcfiles
+
+        assert build_tools.make_commands
+        assert listed == ["/inputs/roms_frc.nc"]
+
     def test_needs_the_clone(
         self,
         make_simulation: SimulationFactory,

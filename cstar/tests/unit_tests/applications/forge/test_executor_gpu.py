@@ -326,12 +326,28 @@ class TestConfigureBuild:
             _configure(builder, cfg, run_time={"zslice": {"do_zslice": True}})
         assert not builder.path_ucla_roms_blueprint().exists()
 
-    def test_rule_g_refuses_too_many_forcing_files(self, builder, cfg):
-        files = [f"f{i}.nc" for i in range(65)]
-        with pytest.raises(NamelistConsistencyError, match="frcfiles"):
-            _configure(
-                builder, cfg, run_time={"forcing": {"surface_forcing_bgc_path": files}}
-            )
+    @pytest.mark.parametrize(("extra", "warned"), [(0, False), (1, True)])
+    def test_a_window_with_too_many_forcing_files_is_configured_with_a_warning(
+        self, builder, cfg, caplog, extra, warned
+    ):
+        """The limit of 64 is one run's, and a run reads its own window's files."""
+        _configure(builder, cfg, run_time=_bgc_files(1))
+        path = builder.run_time_code_dir / "namelist.nml"
+        others = len(RomsGpuNamelistV0_2_0.read(path).forcing_files.frcfiles) - 1
+
+        with caplog.at_level("WARNING"):
+            _configure(builder, cfg, run_time=_bgc_files(64 - others + extra))
+
+        written = RomsGpuNamelistV0_2_0.read(path).forcing_files.frcfiles
+        assert len(written) == 64 + extra
+        message = "has 65 forcing files, and the GPU model reads at most 64 in one run"
+        assert (message in caplog.text) is warned
+
+
+def _bgc_files(count: int) -> dict[str, dict[str, list[str]]]:
+    """Run-time settings that list `count` BGC surface forcing files."""
+    files = [f"f{i}.nc" for i in range(count)]
+    return {"forcing": {"surface_forcing_bgc_path": files}}
 
 
 class TestGpu0_3_1:
