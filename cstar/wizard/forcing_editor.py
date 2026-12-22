@@ -1766,6 +1766,9 @@ class _ForcingEditor:
         # wizard round-trips the field instead of silently dropping it.
         if cat in ("ic_bgc", "boundary_bgc") and item.get("serialize_dask"):
             w["_serialize_dask"] = True
+        # Same reason: an ESPER source's `esper_regions` has no widget.
+        if src.get("esper_regions"):
+            w["_esper_regions"] = copy.deepcopy(src["esper_regions"])
         # Same reason: `prefill_kwargs`/`extrap_kwargs` have no widget.
         if carried := _carried_fields(item):
             w["_carried"] = carried
@@ -2121,6 +2124,8 @@ class _ForcingEditor:
             and name_val == "ESPER"
         ):  # Checkbox: unchecked = the model default (off), emitted by neither side
             src["esper_salinity_conditioning"] = True
+        if w.get("_esper_regions") and name_val == "ESPER":
+            src["esper_regions"] = copy.deepcopy(w["_esper_regions"])
         item = {"source": src}
         if "type" in w:
             item["type"] = w["type"].value

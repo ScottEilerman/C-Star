@@ -1381,16 +1381,25 @@ class RomsInputGenerator(InputGenerator):
         ``_resolve_source_block`` -- not as it sits in ``input_list``: the blueprint's
         ``salinity_conditioning: True`` only becomes roms-tools' mapping with the
         staged WOA23 file's path there, and validating the raw switch would fail.
+
+        A roms-tools without the ``regions`` key would ignore it silently, so that is
+        an error here.
         """
         for step, kwargs in step_kwargs_list:
             for bs in kwargs.get("bgc_sources") or []:
                 src = bs.get("source") if isinstance(bs, dict) else None
                 if not (isinstance(src, dict) and src.get("name") == "ESPER"):
                     continue
-                from roms_tools.setup.esper import validate_esper_source
+                from roms_tools.setup import esper
 
+                if src.get("regions") and not hasattr(esper, "check_esper_regions"):
+                    raise RuntimeError(
+                        f"{step.name}: the ESPER source has esper_regions, but the "
+                        "installed roms-tools does not know them and would ignore "
+                        "them. Update roms-tools. No inputs were generated."
+                    )
                 try:
-                    validate_esper_source(self._resolve_source_block(src))
+                    esper.validate_esper_source(self._resolve_source_block(src))
                 except ImportError as exc:
                     raise RuntimeError(
                         f"{step.name}: could not set up the ESPER BGC source (PyESPER "

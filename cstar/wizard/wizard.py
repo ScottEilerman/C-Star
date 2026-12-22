@@ -1351,7 +1351,11 @@ class ForgeBlueprintWizard:
             # them uniformly (esper_method/esper_equation are plain Literal
             # strings/ints, not Enum members, so no special-casing needed).
             d: dict[str, Any] = {"name": spec.name}
-            d.update(plain(spec, SourceSpec, skip=("name",)))
+            d.update(plain(spec, SourceSpec, skip=("name", "esper_regions")))
+            if spec.esper_regions:
+                d["esper_regions"] = [
+                    r.model_dump(mode="json") for r in spec.esper_regions
+                ]
             return d
 
         def plain(it, cls, skip=("source",)) -> dict[str, Any]:
