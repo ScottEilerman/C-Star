@@ -195,10 +195,12 @@ What only the whole workplan decides goes in ``workplan_findings``: a step's win
 ``continue-from`` sets its start, the files other steps will write for it, and a deferred
 step's settings. It is called once per application with every step transformed, and returns
 a ``StepFindings`` for each step with problems, which refuse the workplan, or warnings,
-which are logged. A fact that cannot be known yet is a warning, never a problem. An
-application that emits blueprints overrides ``emitted_run`` to describe the run it will
-emit, so that these checks reach the steps that take it. ``ucla_roms_gpu`` checks its steps
-against the limits of the GPU model, on what Forge says of the runs it emits.
+which are logged. A fact that cannot be known yet is a warning, never a problem.
+``cstar blueprint check`` calls it too, with the blueprint as the only step and no
+directive. An application that emits blueprints overrides ``emitted_run`` to describe the
+run it will emit, so that these checks reach the steps that take it. ``ucla_roms_gpu``
+checks its steps against the limits of the GPU model, on what Forge says of the runs it
+emits.
 
 A blueprint may leave a field to a directive that sets it when the step starts, so its
 model accepts the blueprint without the field, since a blueprint is validated before

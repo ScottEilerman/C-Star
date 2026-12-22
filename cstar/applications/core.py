@@ -657,6 +657,8 @@ class ApplicationDefinition(t.Protocol, t.Generic[TBlueprint, TRunner]):
         `blueprint_problems` and with overrides already packaged into directives;
         a step with problems stops the submission, and warnings are logged. A
         fact that cannot be established is a warning, never a problem.
+        `cstar blueprint check` calls this too, with the blueprint as the only step
+        and no directive.
 
         Parameters
         ----------
