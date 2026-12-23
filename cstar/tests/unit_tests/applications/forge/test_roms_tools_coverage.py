@@ -203,6 +203,10 @@ _SKIP = {
         # Reachable through the ``options`` passthrough; a typed field is a
         # follow-up for the same reason as ``min_discharge_m3s``.
         "spread_cells",
+        # Corrections to the discharge, alkalinity and DIC of river stations near given
+        # positions (None = none). Reachable through the ``options`` passthrough; a
+        # typed field is a follow-up for the same reason as ``min_discharge_m3s``.
+        "station_adjustments",
     },
     "Grid": {
         # named boxes turned to land: reached through `domain.grid_kwargs`, which is
