@@ -129,6 +129,11 @@ GPU_WRITERS_ENV_VAR: Final = "ROMS_GPU_NWRITERS"
 last that many ranks of every node write output (`src/shared/comm.F90`,
 roms-marbl-gpu v0.1.3-beta)."""
 
+GPU_WRITERS_PER_FILE_ENV_VAR: Final = "ROMS_GPU_IO_GROUP"
+"""The environment variable that gives the model the writer ranks that write one file
+together, which it chooses itself when the variable is unset (`writer_groups` in
+`src/host/io_server.F90`, the same from roms-marbl-gpu v0.1.0-beta to 0.3.1)."""
+
 GPU_BUILD_RECORD_KEY: Final = "gpu_build"
 """The entry of the build record that holds the `GpuBuildKey` the executable was
 built for."""
@@ -399,7 +404,7 @@ class ROMSGpuSimulation(ROMSSimulation):
     ----------
     rank_layout : GpuRankLayout
         The compute and writer ranks of the job, from `discretization` and
-        the constructor's `nodes` and `writers_per_node`.
+        the constructor's `nodes`, `writers_per_node` and `writers_per_file`.
 
     See Also
     --------
@@ -430,6 +435,7 @@ class ROMSGpuSimulation(ROMSSimulation):
         namelist_overrides: dict[str, dict[str, Any]] | None = None,
         nodes: int = 1,
         writers_per_node: int = 1,
+        writers_per_file: int | None = None,
     ):
         """Initializes a `ROMSGpuSimulation` instance.
 
@@ -454,12 +460,15 @@ class ROMSGpuSimulation(ROMSSimulation):
             The nodes the job spans; the tiles are spread evenly over them.
         writers_per_node : int, optional
             The writer ranks on each node (see `GpuRankLayout`).
+        writers_per_file : int, optional
+            The writer ranks that write one file together, a divisor of the job's
+            writers; left to the model if not provided (see `GpuRankLayout`).
 
         Raises
         ------
         ValueError
             If `discretization` does not set `n_procs_x` and `n_procs_y`, the
-            tiles and nodes do not make a valid layout (see `GpuRankLayout`),
+            tiles, nodes and writers do not make a valid layout (see `GpuRankLayout`),
             or `nesting_info` names more than `GPU_EXTRACT_CHILDREN_MAX` children.
 
         See Also
@@ -512,6 +521,7 @@ class ROMSGpuSimulation(ROMSSimulation):
             tiles=n_procs_x * n_procs_y,
             nodes=nodes,
             writers_per_node=writers_per_node,
+            writers_per_file=writers_per_file,
         )
 
         # the key of the build this process made, for the build record
@@ -830,7 +840,8 @@ class ROMSGpuSimulation(ROMSSimulation):
         # at once; that only matters when the record itself is slow to write,
         # by the writers of one file's group
         record_gb = history_record_gb(nml)
-        seconds = record_gb / (GPU_WRITER_RATE_GBPS * writers_per_file(layout.writers))
+        per_file = writers_per_file(layout.writers, layout.writers_per_file)
+        seconds = record_gb / (GPU_WRITER_RATE_GBPS * per_file)
         message = (
             f"tiling.writers_per_node is {layout.writers_per_node}; roms-marbl-gpu's "
             f"tools/gpu_layout.py suggests {suggested} per node on {layout.nodes} "
@@ -838,9 +849,15 @@ class ROMSGpuSimulation(ROMSSimulation):
             f"record, ~{seconds:.0f} s to write with this run's writers)"
         )
         if seconds > GPU_WRITER_TARGET_SECONDS:
+            remedy = "Raise tiling.writers_per_node."
+            if layout.writers_per_file is not None:
+                # more writers only make more groups of the size that is given
+                remedy = (
+                    "Raise tiling.writers_per_node and tiling.writers_per_file "
+                    f"(now {layout.writers_per_file})."
+                )
             self.log.warning(
-                f"{message}; writing a record may stall the GPUs. Raise "
-                "tiling.writers_per_node."
+                f"{message}; writing a record may stall the GPUs. {remedy}"
             )
         else:
             self.log.info(message)
@@ -1219,6 +1236,9 @@ class ROMSGpuSimulation(ROMSSimulation):
         One MPI rank per tile plus the writers, in the GPU toolchain's MPI
         launcher; the job lays its ranks out uniformly over the nodes, and the
         model makes the last `writers_per_node` ranks of every node writers.
+        `writers_per_file` is on the command only when it is given; without it the
+        model reads the variable from the environment the job runs in, if it is set
+        there.
         `MPICH_GPU_SUPPORT_ENABLED` comes from the GPU profile's environment
         file, not from here.
 
@@ -1233,13 +1253,19 @@ class ROMSGpuSimulation(ROMSSimulation):
         str
             The launch command.
         """
+        layout = self.rank_layout
+        variables = [f"{GPU_WRITERS_ENV_VAR}={layout.writers_per_node}"]
+        if layout.writers_per_file is not None:
+            variables.append(
+                f"{GPU_WRITERS_PER_FILE_ENV_VAR}={layout.writers_per_file}"
+            )
         return " ".join(
             [
                 "env",
-                f"{GPU_WRITERS_ENV_VAR}={self.rank_layout.writers_per_node}",
+                *variables,
                 self._gpu_environment().mpi_exec_prefix,
                 "-n",
-                f"{self.rank_layout.tasks}",
+                f"{layout.tasks}",
                 f"./{self._executable_name}",
                 "run",
                 namelist_name,
@@ -1333,4 +1359,5 @@ class ROMSGpuSimulation(ROMSSimulation):
             nesting_info=NestingInfoAdapter(bp).adapt(),
             nodes=bp.tiling.nodes,
             writers_per_node=bp.tiling.writers_per_node,
+            writers_per_file=bp.tiling.writers_per_file,
         )

@@ -95,6 +95,9 @@ executes a UCLA-ROMS simulation on GPUs (roms-marbl-gpu).
   the ``code.run_time`` description names the namelist each roms-marbl-gpu release
   reads (the ucla-roms 0.17.0 namelist for 0.2.0 and 0.3.0, the 0.18.0 one from
   0.3.1).
+- :download:`UCLA-ROMS GPU Blueprint Schema v2.1.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/ucla_roms_gpu/ucla_roms_gpu_schema.2.1.0.json>`:
+  adds the optional ``tiling.writers_per_file``, the writer ranks that write one
+  output file together.
 
 ROMS-MARBL Blueprint (earlier name)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -624,6 +624,30 @@ no ParallelIO. Forge can emit a ``ucla_roms_gpu`` blueprint in place of the
 ``ucla_roms`` one; where this page says the emitted ``ucla_roms`` blueprint, it
 means that one for such a Forge blueprint.
 
+- **Tiling.** ``n_procs_x`` and ``n_procs_y`` give the tiles, one GPU each, spread
+  evenly over ``nodes``. ``writers_per_node`` more MPI ranks on every node write the
+  output files (``ROMS_GPU_NWRITERS`` on the launch command). ``writers_per_file`` is
+  how many of the run's writers (``writers_per_node`` times ``nodes``) write one file
+  together (``ROMS_GPU_IO_GROUP``), each holding its share of the file's variables;
+  it must divide the run's writers. It is optional, and without it the launch command
+  does not set the variable: the model takes it from the job's environment, or else
+  half of the writers, at most 4, lowered until it divides them. So with one writer
+  on each of two nodes one writer holds a whole restart, and two share it with:
+
+  .. code-block:: yaml
+
+     tiling:
+       n_procs_x: 8
+       n_procs_y: 1
+       nodes: 2
+       writers_per_node: 1
+       writers_per_file: 2
+
+  The writers of a file are neighbours in rank order, so with several writers on a
+  node they may all be on that node. ``GpuRankLayout`` (``cstar/roms/gpu_layout.py``)
+  holds the arithmetic and refuses a layout that does not fit when the blueprint is
+  read. A run's tiling is in the blueprint its step ran and, as the launch command, in
+  the step's log.
 - **Namelists.** ``GPU_NAMELIST_SCHEMA_REGISTRY`` in ``cstar/roms/namelist.py``
   is keyed on roms-marbl-gpu releases, and ``gpu_namelist_schema_for_ref``
   selects from it. Each release reads the namelist of one ucla-roms release:
@@ -651,7 +675,8 @@ means that one for such a Forge blueprint.
   ``ForgeBlueprint._application_fits_partitioning`` requires
   ``n_procs_x``/``n_procs_y`` (no ``auto_tiling``) and refuses ``use_pio``;
   ``domain.partitioning.nodes`` and ``writers_per_node`` set the emitted
-  blueprint's ``tiling`` and are refused for ``ucla_roms``.
+  blueprint's ``tiling`` and are refused for ``ucla_roms``. A Forge blueprint has no
+  ``writers_per_file``: set it on the model step, in ``blueprint_overrides``.
 - **Tests.** The Tier 1 ``gpu`` case (``forge/test_forge_gpu.py``) runs Forge
   for roms-marbl-gpu 0.3.1 without building the model and compares the emitted
   namelist and blueprint with ``golden_namelist_gpu.nml`` and

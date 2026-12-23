@@ -17,6 +17,8 @@ from cstar.applications.ucla_roms_gpu.models import (
 )
 from cstar.catalog.domain_catalog import DomainCatalog
 from cstar.cli.blueprint.schemas import generate_schema
+from cstar.cli.common import localize_and_migrate
+from cstar.orchestration.serialization import load_blueprint, model_to_yaml
 
 TEMPLATE_NAME = "blueprint.2.0.0.yaml"
 """The file name of the template for schema 2.0.0 of the blueprint."""
@@ -30,6 +32,13 @@ def template_dict(bp_templates_dir: Path) -> dict[str, t.Any]:
     """The template blueprint as a dictionary: 8 tiles on 2 nodes, 1 writer each."""
     path = bp_templates_dir / APP_NAME / TEMPLATE_NAME
     return yaml.safe_load(path.read_text())
+
+
+@pytest.fixture
+def released_blueprint(tests_path: Path) -> Path:
+    """The GPU example as C-Star 0.19.2 shipped it, which never changes."""
+    fixtures = tests_path / "unit_tests" / "orchestration" / "fixtures"
+    return fixtures / "released-0.19.2" / "wales-toy-gpu.yaml"
 
 
 def _with_overrides(
@@ -156,7 +165,9 @@ class TestTiling:
         with pytest.raises(ValidationError, match="cannot be spread evenly"):
             UclaRomsGpuBlueprint.model_validate(template_dict)
 
-    @pytest.mark.parametrize("field", ["n_procs_x", "n_procs_y", "nodes"])
+    @pytest.mark.parametrize(
+        "field", ["n_procs_x", "n_procs_y", "nodes", "writers_per_file"]
+    )
     def test_counts_must_be_positive(
         self, template_dict: dict[str, t.Any], field: str
     ) -> None:
@@ -164,6 +175,89 @@ class TestTiling:
 
         with pytest.raises(ValidationError, match=field):
             UclaRomsGpuBlueprint.model_validate(template_dict)
+
+    def test_writers_per_file_reaches_the_layout_and_adds_no_tasks(
+        self, template_dict: dict[str, t.Any]
+    ) -> None:
+        """Both writers of the 2 nodes share a file; the ranks stay 8 + 2."""
+        template_dict["tiling"]["writers_per_file"] = 2
+
+        bp = UclaRomsGpuBlueprint.model_validate(template_dict)
+
+        assert bp.tiling.layout.writers_per_file == 2
+        assert bp.compute_needs.tasks == 10
+
+    @pytest.mark.parametrize(
+        ("writers_per_node", "writers_per_file", "message"),
+        [
+            (1, 3, r"3 writers per file is more than .* 2 \(1 per node on 2 node"),
+            (3, 4, r"4 writers per file is not a divisor of .* can be 1, 2, 3, 6"),
+            (0, 1, "the run has no writers"),
+        ],
+    )
+    def test_writers_per_file_that_do_not_fit_are_refused(
+        self,
+        template_dict: dict[str, t.Any],
+        writers_per_node: int,
+        writers_per_file: int,
+        message: str,
+    ) -> None:
+        template_dict["tiling"] |= {
+            "writers_per_node": writers_per_node,
+            "writers_per_file": writers_per_file,
+        }
+
+        with pytest.raises(ValidationError, match=message):
+            UclaRomsGpuBlueprint.model_validate(template_dict)
+
+    def test_writers_per_file_is_written_and_read_back(
+        self, template_dict: dict[str, t.Any]
+    ) -> None:
+        """A blueprint C-Star writes for a run holds the number the run used."""
+        plain = UclaRomsGpuBlueprint.model_validate(template_dict)
+        template_dict["tiling"]["writers_per_file"] = 2
+        bp = UclaRomsGpuBlueprint.model_validate(template_dict)
+
+        written = yaml.safe_load(model_to_yaml(bp))
+
+        assert written["tiling"]["writers_per_file"] == 2
+        assert written["schema_version"] == "2.1.0"
+        reread = UclaRomsGpuBlueprint.model_validate(written)
+        assert reread.tiling.writers_per_file == 2
+        assert reread.content_hash() == bp.content_hash() != plain.content_hash()
+
+    @pytest.mark.parametrize("tiling", [{}, {"writers_per_file": None}])
+    def test_without_writers_per_file_no_dump_names_it(
+        self, template_dict: dict[str, t.Any], tiling: dict[str, None]
+    ) -> None:
+        """Neither what C-Star writes nor any other dump of the blueprint."""
+        template_dict["tiling"] |= tiling
+        bp = UclaRomsGpuBlueprint.model_validate(template_dict)
+
+        assert bp.tiling.writers_per_file is None
+        for dumped in (
+            bp.model_dump(mode="json")["tiling"],
+            bp.model_dump(exclude_none=True)["tiling"],
+            yaml.safe_load(model_to_yaml(bp))["tiling"],
+        ):
+            assert "writers_per_file" not in dumped
+
+    def test_a_released_blueprint_keeps_its_hash_and_content(
+        self, released_blueprint: Path
+    ) -> None:
+        """The hash is the one schema 2.0.1 gave this file, before the field was
+        added; it changes only with `HASH_RECIPE_VERSION`.
+        """
+        path, _ = localize_and_migrate(str(released_blueprint))
+        bp = load_blueprint(path, UclaRomsGpuBlueprint)
+
+        assert bp.content_hash() == (
+            "bp-v2:2e05f8b4eb516505833470192f176c5bda4aa3f063f6103903f340b5efde638f"
+        )
+        source = yaml.safe_load(released_blueprint.read_text())["tiling"]
+        written = yaml.safe_load(model_to_yaml(bp))["tiling"]
+        # a value at its default (nodes, writers_per_node) is not written out
+        assert written == {k: source[k] for k in ("n_procs_x", "n_procs_y")}
 
     def test_a_partitioning_block_is_rejected(
         self, template_dict: dict[str, t.Any]

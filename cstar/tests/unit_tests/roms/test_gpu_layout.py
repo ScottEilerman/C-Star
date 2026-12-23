@@ -77,6 +77,70 @@ def test_rank_layout_reports_every_problem_at_once():
     assert len(str(raised.value).splitlines()) == 3
 
 
+@pytest.mark.parametrize(
+    ("nodes", "writers_per_node", "writers_per_file"),
+    [(2, 1, None), (2, 1, 1), (2, 1, 2), (1, 8, 8), (2, 3, 6), (1, 0, None)],
+)
+def test_rank_layout_takes_writers_per_file_that_divide_the_writers(
+    nodes: int, writers_per_node: int, writers_per_file: int | None
+) -> None:
+    """Any divisor of the run's writers fits, above four (the model's default) too."""
+    layout = GpuRankLayout(8, nodes, writers_per_node, writers_per_file)
+
+    assert layout.writers_per_file == writers_per_file
+    assert layout.tasks == 8 + nodes * writers_per_node
+
+
+@pytest.mark.parametrize(
+    ("nodes", "writers_per_node", "writers_per_file", "message"),
+    [
+        (
+            2,
+            1,
+            3,
+            "3 writers per file is more than the run's number of writers, 2 (1 per "
+            "node on 2 node(s)); with that number, writers_per_file can be 1, 2",
+        ),
+        (
+            2,
+            3,
+            4,
+            "4 writers per file is not a divisor of the run's number of writers, 6 "
+            "(3 per node on 2 node(s)); with that number, writers_per_file can be "
+            "1, 2, 3, 6",
+        ),
+        (
+            2,
+            0,
+            1,
+            "1 writers per file, but the run has no writers; set writers_per_node to "
+            "1 or more, or leave writers_per_file out",
+        ),
+        (2, 1, 0, "0 writers per file; need at least 1"),
+        (2, 1, -1, "-1 writers per file; need at least 1"),
+    ],
+    ids=["more-than-the-writers", "not-a-divisor", "no-writers", "zero", "negative"],
+)
+def test_rank_layout_refuses_writers_per_file_the_model_would_change(
+    nodes: int, writers_per_node: int, writers_per_file: int, message: str
+) -> None:
+    with pytest.raises(ValueError) as raised:
+        GpuRankLayout(8, nodes, writers_per_node, writers_per_file)
+
+    assert str(raised.value) == message
+
+
+def test_rank_layout_does_not_judge_writers_per_file_by_an_invalid_layout() -> None:
+    """Without a number of writers there is nothing to compare it with."""
+    with pytest.raises(ValueError) as raised:
+        GpuRankLayout(tiles=8, nodes=0, writers_per_node=-2, writers_per_file=3)
+
+    assert str(raised.value).splitlines() == [
+        "0 nodes; need at least 1",
+        "-2 writers per node; need 0 or more",
+    ]
+
+
 def test_rank_layout_is_frozen():
     layout = GpuRankLayout(4, 1, 1)
     with pytest.raises(AttributeError):
@@ -183,3 +247,34 @@ def test_writers_per_file_follows_the_model_s_writer_groups(
     (roms-marbl-gpu ``io_server.F90`` ``writer_groups``).
     """
     assert writers_per_file(writers) == per_file
+
+
+@pytest.mark.parametrize("writers", range(1, 17))
+def test_writers_per_file_takes_the_requested_number_as_the_model_does(
+    writers: int,
+) -> None:
+    """``ROMS_GPU_IO_GROUP`` is kept between 1 and the writers, then lowered until it
+    divides them: the largest divisor of the writers that is not above it.
+    """
+    divisors = [n for n in range(1, writers + 1) if writers % n == 0]
+
+    for requested in range(1, 21):
+        expected = max(n for n in divisors if n <= requested)
+        assert writers_per_file(writers, requested) == expected, requested
+
+    assert writers_per_file(writers, 0) == 1
+    assert writers_per_file(writers, None) == writers_per_file(writers)
+
+
+@pytest.mark.parametrize("writers", range(1, 17))
+def test_a_layout_only_takes_writers_per_file_the_model_leaves_alone(
+    writers: int,
+) -> None:
+    """What `GpuRankLayout` accepts is exactly what the model does not lower."""
+    for requested in range(1, 21):
+        kept = writers_per_file(writers, requested) == requested
+        if kept:
+            GpuRankLayout(8, 1, writers, requested)
+        else:
+            with pytest.raises(ValueError, match="writers_per_file can be"):
+                GpuRankLayout(8, 1, writers, requested)

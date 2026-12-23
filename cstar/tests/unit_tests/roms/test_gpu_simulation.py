@@ -29,7 +29,9 @@ from cstar.base.exceptions import CstarError, CstarExpectationFailed
 from cstar.base.utils import deep_merge
 from cstar.io.build_cache import BuildReuse
 from cstar.orchestration.models import Step
+from cstar.orchestration.orchestration import LiveStep
 from cstar.orchestration.patterns import chunk_steps, month_windows
+from cstar.orchestration.transforms import OverrideTransform
 from cstar.roms import precheck
 from cstar.roms.discretization import ROMSDiscretization
 from cstar.roms.file_system import BUILD_RECORD_NAME
@@ -39,6 +41,7 @@ from cstar.roms.gpu_simulation import (
     GPU_BUILD_DIR_NAME,
     GPU_EXECUTABLE_NAME,
     GPU_WRITERS_ENV_VAR,
+    GPU_WRITERS_PER_FILE_ENV_VAR,
     GpuBuildKey,
     ROMSGpuSimulation,
     fortran_double_literal,
@@ -355,6 +358,7 @@ def make_simulation(tmp_path: Path, runtime_source: Path) -> SimulationFactory:
         n_procs: tuple[int, int] = (4, 2),
         nodes: int = 2,
         writers_per_node: int = 1,
+        writers_per_file: int | None = None,
         namelist_overrides: dict[str, dict[str, Any]] | None = None,
         stage_runtime_code: bool = True,
         release: str | None = None,
@@ -382,6 +386,7 @@ def make_simulation(tmp_path: Path, runtime_source: Path) -> SimulationFactory:
             namelist_overrides=namelist_overrides or {},
             nodes=nodes,
             writers_per_node=writers_per_node,
+            writers_per_file=writers_per_file,
             **kwargs,
         )
         if stage_runtime_code:
@@ -1299,6 +1304,36 @@ class TestRuntimeSettings:
         [message] = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert "tiling.writers_per_node is 8" in message
         assert "may stall the GPUs" in message
+        assert message.endswith("Raise tiling.writers_per_node.")
+
+    @pytest.mark.parametrize(
+        ("writers_per_file", "seconds"), [(None, 51), (1, 51), (2, 26)]
+    )
+    def test_the_write_time_uses_the_writers_per_file_that_are_given(
+        self,
+        make_simulation: SimulationFactory,
+        caplog: pytest.LogCaptureFixture,
+        writers_per_file: int | None,
+        seconds: int,
+    ) -> None:
+        """Two writers write a file one each by default, or together when told to."""
+        sim = make_simulation(
+            writers_per_file=writers_per_file,
+            namelist_overrides={
+                "param_settings": {"llm": 2000, "mmm": 2000, "nz": 50, "nt_bgc": 32}
+            },
+        )
+        caplog.set_level(logging.WARNING, logger=sim.log.name)
+
+        with mock.patch(
+            "cstar.roms.gpu_simulation.suggested_writers_per_node", return_value=3
+        ):
+            _ = sim.roms_runtime_settings
+
+        [message] = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert f"~{seconds} s to write" in message
+        # more writers in groups of the given size would not write a file faster
+        assert ("tiling.writers_per_file" in message) == (writers_per_file is not None)
 
 
 class TestCdrLiteEnabled:
@@ -2136,13 +2171,45 @@ class TestLaunch:
             "./roms_gpu_cuda run cstar_generated_roms.nml"
         )
 
+    @pytest.mark.parametrize("writers_per_file", [1, 2])
+    def test_writers_per_file_are_on_the_command_when_given(
+        self,
+        make_simulation: SimulationFactory,
+        gpu_system: mock.Mock,
+        writers_per_file: int,
+    ) -> None:
+        """The planned command, which the step logs, names both writer variables."""
+        sim = make_simulation(writers_per_file=writers_per_file)
+        self.stage_executable(sim)
+
+        assert sim.prepare_launch().command == (
+            f"env ROMS_GPU_NWRITERS=1 ROMS_GPU_IO_GROUP={writers_per_file} "
+            "srun --kill-on-bad-exit=1 -n 10 "
+            "./roms_gpu_cuda run cstar_generated_roms.nml"
+        )
+
+    def test_a_variable_set_in_the_shell_does_not_change_the_command(
+        self,
+        sim: ROMSGpuSimulation,
+        gpu_system: mock.Mock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Without `writers_per_file` the variable passes through the environment."""
+        monkeypatch.setenv(GPU_WRITERS_PER_FILE_ENV_VAR, "2")
+
+        assert sim._launch_command(LAUNCH_NAMELIST) == (
+            "env ROMS_GPU_NWRITERS=1 srun --kill-on-bad-exit=1 -n 10 "
+            "./roms_gpu_cuda run cstar_generated_roms.nml"
+        )
+
     def test_the_gpu_profile_sets_gpu_support_not_the_command(
         self, sim: ROMSGpuSimulation, gpu_system: mock.Mock
     ) -> None:
         assert "MPICH_GPU_SUPPORT_ENABLED" not in sim._launch_command(LAUNCH_NAMELIST)
 
-    def test_the_writer_variable_is_the_models(self) -> None:
+    def test_the_writer_variables_are_the_models(self) -> None:
         assert GPU_WRITERS_ENV_VAR == "ROMS_GPU_NWRITERS"
+        assert GPU_WRITERS_PER_FILE_ENV_VAR == "ROMS_GPU_IO_GROUP"
 
     def test_prepare_launch_plans_the_gpu_command_in_a_joined_layout(
         self, sim: ROMSGpuSimulation, gpu_system: mock.Mock
@@ -2298,6 +2365,65 @@ class TestFromBlueprint:
         assert sim.tidal_forcing is not None
         assert sim.nesting_info == {}
         self.assert_a_gpu_simulation(sim)
+
+    TWO_NODES: ClassVar[dict[str, int]] = {
+        "n_procs_x": 8,
+        "n_procs_y": 1,
+        "nodes": 2,
+        "writers_per_node": 1,
+    }
+
+    @staticmethod
+    def step(tmp_path: Path, tiling: dict[str, int]) -> LiveStep:
+        """A workplan step on the bundled blueprint that overrides its tiling."""
+        blueprint = tmp_path / "authored.yaml"
+        blueprint.write_text(BUNDLED_BLUEPRINT.read_text())
+        return LiveStep(
+            name="model",
+            application="ucla_roms_gpu",
+            blueprint=blueprint.as_posix(),
+            blueprint_overrides={"tiling": tiling},
+            working_dir=tmp_path / "model",
+        )
+
+    @pytest.mark.parametrize(
+        ("given", "variables"),
+        [
+            ({"writers_per_file": 2}, "ROMS_GPU_NWRITERS=1 ROMS_GPU_IO_GROUP=2"),
+            ({}, "ROMS_GPU_NWRITERS=1"),
+        ],
+    )
+    def test_a_steps_overrides_reach_its_blueprint_and_the_command(
+        self,
+        tmp_path: Path,
+        gpu_system: mock.Mock,
+        given: dict[str, int],
+        variables: str,
+    ) -> None:
+        """The blueprint C-Star writes for the step, which the run keeps, records
+        `writers_per_file` when it is given, and the step launches with it.
+        """
+        step = self.step(tmp_path, {**self.TWO_NODES, **given})
+
+        [overridden] = OverrideTransform()(step)
+
+        path = Path(overridden.blueprint_path)
+        tiling = yaml.safe_load(path.read_text())["tiling"]
+        assert {k: v for k, v in tiling.items() if k == "writers_per_file"} == given
+        sim = ROMSGpuSimulation.from_blueprint(str(path))
+        assert sim.rank_layout == GpuRankLayout(8, 2, 1, **given)
+        assert sim._launch_command(LAUNCH_NAMELIST) == (
+            f"env {variables} srun --kill-on-bad-exit=1 -n 10 "
+            "./roms_gpu_cuda run cstar_generated_roms.nml"
+        )
+
+    def test_a_steps_override_that_does_not_fit_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        step = self.step(tmp_path, {**self.TWO_NODES, "writers_per_file": 3})
+
+        with pytest.raises(ValueError, match="3 writers per file is more than"):
+            OverrideTransform()(step)
 
     def test_nesting_info_is_keyed_by_the_childs_name(self, tmp_path: Path) -> None:
         bp = yaml.safe_load(BUNDLED_BLUEPRINT.read_text())
