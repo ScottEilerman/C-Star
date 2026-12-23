@@ -67,6 +67,7 @@ from cstar.roms.discretization import ROMSDiscretization
 from cstar.roms.file_system import BUILD_RECORD_NAME
 from cstar.roms.gpu_external_codebase import ROMSGpuExternalCodeBase
 from cstar.roms.gpu_layout import (
+    GPU_MAX_WRITERS_PER_GROUP,
     GPU_WRITER_RATE_GBPS,
     GPU_WRITER_TARGET_SECONDS,
     GpuRankLayout,
@@ -837,10 +838,14 @@ class ROMSGpuSimulation(ROMSSimulation):
         if layout.writers_per_node >= suggested:
             return
         # the rule also doubles the writers when history and restart are written
-        # at once; that only matters when the record itself is slow to write,
-        # by the writers of one file's group
+        # at once; that only matters when the record itself is slow to write
         record_gb = history_record_gb(nml)
-        per_file = writers_per_file(layout.writers, layout.writers_per_file)
+        # by the writers of one file's group, of which more than
+        # GPU_MAX_WRITERS_PER_GROUP write no faster
+        requested = layout.writers_per_file
+        per_file = min(
+            writers_per_file(layout.writers, requested), GPU_MAX_WRITERS_PER_GROUP
+        )
         seconds = record_gb / (GPU_WRITER_RATE_GBPS * per_file)
         message = (
             f"tiling.writers_per_node is {layout.writers_per_node}; roms-marbl-gpu's "
@@ -850,11 +855,12 @@ class ROMSGpuSimulation(ROMSSimulation):
         )
         if seconds > GPU_WRITER_TARGET_SECONDS:
             remedy = "Raise tiling.writers_per_node."
-            if layout.writers_per_file is not None:
+            if requested is not None and requested < GPU_MAX_WRITERS_PER_GROUP:
                 # more writers only make more groups of the size that is given
                 remedy = (
                     "Raise tiling.writers_per_node and tiling.writers_per_file "
-                    f"(now {layout.writers_per_file})."
+                    f"(now {requested}; more than {GPU_MAX_WRITERS_PER_GROUP} write "
+                    "no faster)."
                 )
             self.log.warning(
                 f"{message}; writing a record may stall the GPUs. {remedy}"

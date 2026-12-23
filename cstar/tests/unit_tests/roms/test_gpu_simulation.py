@@ -1279,17 +1279,24 @@ class TestRuntimeSettings:
         assert "suggests 3 per node on 2 node(s)" in message
         assert "Raise tiling.writers_per_node" in message
 
+    @pytest.mark.parametrize("writers_per_file", [None, 4, 8])
     def test_sizes_the_write_time_by_one_files_writers(
-        self, make_simulation: SimulationFactory, caplog: pytest.LogCaptureFixture
+        self,
+        make_simulation: SimulationFactory,
+        caplog: pytest.LogCaptureFixture,
+        writers_per_file: int | None,
     ) -> None:
         """Eight writers form groups of four (io_server's `writer_groups`), one
-        file per group: a ~64 GB record takes four writers ~27 s, though all
-        eight together would take ~13 s, under the 15 s target.
+        file per group: a ~61 GB record takes four writers ~25 s, though all
+        eight together would take ~13 s, under the 15 s target, at one writer's
+        rate. Eight on one file are no faster than four, so asking for them
+        neither hides the warning nor is advised.
         """
         sim = make_simulation(
             n_procs=(2, 2),
             nodes=1,
             writers_per_node=8,
+            writers_per_file=writers_per_file,
             namelist_overrides={
                 "param_settings": {"llm": 2000, "mmm": 2000, "nz": 100, "nt_bgc": 32}
             },
@@ -1303,6 +1310,7 @@ class TestRuntimeSettings:
 
         [message] = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert "tiling.writers_per_node is 8" in message
+        assert "~25 s to write" in message
         assert "may stall the GPUs" in message
         assert message.endswith("Raise tiling.writers_per_node.")
 
