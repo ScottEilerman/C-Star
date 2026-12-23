@@ -134,6 +134,32 @@ def test_window_and_tiling_come_from_the_blueprint(cfg: ForgeBlueprint) -> None:
     assert "forcing" not in blueprint
 
 
+def test_the_size_of_a_restart_is_fixed_in_advance(cfg: ForgeBlueprint) -> None:
+    """The grid's size, the time step, and the restart period are in the emitted
+    settings, as the check of the GPU model's tiles needs them; no grid file is.
+    """
+    emitted = emitted_run(cfg)
+
+    param = emitted.settings["param_settings"]
+    grid = cfg.domain.grid_kwargs
+    assert [param[key] for key in ("llm", "mmm", "nz")] == [
+        grid[key] for key in ("nx", "ny", "N")
+    ]
+    assert emitted.settings["time_stepping"]["dt"] == cfg.domain.dt
+    assert emitted.settings["basic_output_settings"]["output_period_rst"] > 0
+    assert "grid" not in emitted.blueprint
+
+
+def test_a_given_grid_file_is_named(cfg: ForgeBlueprint) -> None:
+    """A user's grid file is the run's, land mask included."""
+    grid = UserProvidedFile(location="/toy/grid.nc", content_hash="abc")
+    domain = cfg.domain.model_copy(update={"grid_file": grid})
+
+    emitted = emitted_run(cfg.model_copy(update={"domain": domain}))
+
+    assert emitted.blueprint["grid"] == {"data": [{"location": "/toy/grid.nc"}]}
+
+
 def test_listed_sensitivities_are_carried_over(cfg: ForgeBlueprint) -> None:
     """Sensitivity files the Forge blueprint lists are in the emitted one."""
     path = "/toy/a_cdrgas.20120101000000.nc"

@@ -26,8 +26,11 @@ from cstar.roms.outputs import BoundaryFile
 
 DAY = timedelta(days=1)
 T0 = datetime(2012, 1, 1)
-GRID = {"param_settings": {"llm": 20, "mmm": 20, "nz": 10}}
-"""The size of a small grid, which every producer fixes in advance."""
+GRID = {
+    "param_settings": {"llm": 20, "mmm": 20, "nz": 10},
+    "time_stepping": {"dt": 600.0},
+}
+"""A small grid and a time step, which every producer fixes in advance."""
 TILING = {"n_procs_x": 2, "n_procs_y": 2, "nodes": 1, "writers_per_node": 1}
 _NAMELIST = Path(__file__).parents[1] / "roms/fixtures/gpu_namelist_template_0_3_1.nml"
 

@@ -1505,6 +1505,26 @@ def test_a_run_that_reaches_a_restart_is_refused(seconds):
         _restart_check(_restart(nt_passive=100), seconds=seconds)
 
 
+def test_a_run_of_unknown_time_step_is_taken_to_reach_a_restart():
+    """Without `dt`, whether a run ends a step before its restart cannot be told."""
+    settings = _restart(nt_passive=100) | {"time_stepping": {}}
+
+    with pytest.raises(NamelistConsistencyError, match="first restart"):
+        _restart_check(settings, seconds=3600.0)
+
+
+def test_a_tracer_that_mirrors_the_salinity_is_counted():
+    """The model adds it when `nt_passive` is zero (``read_passive_namelist``)."""
+    mirror = {"passive_tracers": {"init_mode": "mirror_salt"}}
+
+    def count(settings) -> int:
+        return sum(count for _, count in gpu_passive_tracers(settings))
+
+    assert count(_restart()) == 0
+    assert count(_merge(_restart(), mirror)) == 1
+    assert count(_merge(_restart(nt_passive=3), mirror)) == 3
+
+
 @pytest.mark.parametrize(
     ("settings", "run", "why"),
     [
@@ -1516,7 +1536,7 @@ def test_a_run_that_reaches_a_restart_is_refused(seconds):
             {},
             "tile_settings are not valid",
         ),
-        (_restart(nt_passive=100), {"tiles": (2, 1)}, "an earlier step makes"),
+        (_restart(nt_passive=100), {"tiles": (2, 1)}, "yet to be made"),
     ],
     ids=["no-size", "uncounted-tracers", "old-release", "bad-settings", "no-grid"],
 )

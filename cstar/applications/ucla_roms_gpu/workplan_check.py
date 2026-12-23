@@ -11,7 +11,6 @@ write, so they are checked against the workplan (:func:`workplan_findings`).
 
 import typing as t
 from collections.abc import Mapping
-from contextlib import suppress
 from datetime import timedelta
 from functools import partial
 
@@ -231,7 +230,7 @@ def restart_problems(
     tiling : TilingParameterSet
         The run's tiles, nodes, and writers.
     grid : str | None
-        The location of the grid file; `None` when an earlier step makes it.
+        The location of the grid file; `None` when it is yet to be made.
     seconds : float | None
         How long the run is, in model time; `None` when not known.
     uncounted : str
@@ -427,25 +426,30 @@ def _deferred_record_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     )
 
 
-def _deferred_restart_problems(run: PlannedRun) -> list[str]:
-    """Check the restart of a step whose blueprint is yet to be written. Its grid file
-    is there only if the step itself names one.
+def _named_grid(blueprint: Mapping[str, t.Any]) -> str | None:
+    """Return the grid file of a blueprint that is yet to be written: one that the
+    producer was given, or that a step's overrides name. `None` when there is none.
     """
+    try:
+        return str(blueprint["grid"]["data"][0]["location"])
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _deferred_restart_problems(run: PlannedRun) -> list[str]:
+    """Check the restart of a step whose blueprint is yet to be written."""
     if not run.group("basic_output_settings").get("wrt_file_rst"):
         return []
     named = run.group("grid_settings").get("grdname")
-    if not named:
-        with suppress(KeyError, IndexError, TypeError):
-            named = run.blueprint["grid"]["data"][0]["location"]
     try:
-        seconds = (run.end - run.start).total_seconds()
+        seconds = run.seconds
     except PlanUnknownError:
         seconds = None
     return restart_problems(
         run.settings,
         run.schema,
         _deferred_tiling(run),
-        grid=str(named) if named else None,
+        grid=str(named) if named else _named_grid(run.blueprint),
         seconds=seconds,
         uncounted=run.uncounted_tracers,
     )
@@ -486,7 +490,7 @@ def emitted_run_warnings(emitted: EmittedRun) -> list[str]:
                 settings,
                 schema,
                 tiling,
-                grid=None,
+                grid=_named_grid(emitted.blueprint),
                 seconds=(window[1] - window[0]).total_seconds() if window else None,
                 uncounted=uncounted,
             )

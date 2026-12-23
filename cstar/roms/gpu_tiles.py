@@ -287,6 +287,7 @@ class WetGrid:
         import numpy as np
 
         self.nx, self.ny = wet.shape
+        self._weighed: tuple[float, Any] | None = None
         # `_count[i, j]`: the wet cells of the first i columns and j rows, so that four
         # lookups give the cells of any tile
         self._count = np.zeros((self.nx + 1, self.ny + 1), dtype=np.int64)
@@ -373,11 +374,7 @@ class WetGrid:
         each axis, place the cuts of one axis with the other's fixed, in turn, until
         none moves.
         """
-        import numpy as np
-
-        weight = max(weight, 0.0)
-        cells = np.multiply.outer(np.arange(self.nx + 1), np.arange(self.ny + 1))
-        cost = weight * cells + (1 - weight) * self._count
+        cost = self._cost(max(weight, 0.0))
         x = _seed(cost[:, -1], tiles_x)
         y = _seed(cost[-1, :], tiles_y)
         for _ in range(_SWEEPS):
@@ -387,6 +384,18 @@ class WetGrid:
             if (x, y) == before:
                 break
         return TileCuts(x, y)
+
+    def _cost(self, weight: float) -> Any:
+        """Return the cost of the first i columns and j rows, with land at `weight`.
+        The last one is kept: every tiling that is tried starts from the same weight.
+        """
+        import numpy as np
+
+        if self._weighed is None or self._weighed[0] != weight:
+            cells = np.multiply.outer(np.arange(self.nx + 1), np.arange(self.ny + 1))
+            cost = weight * cells + (1 - weight) * self._count
+            self._weighed = (weight, cost)
+        return self._weighed[1]
 
 
 def _seed(cumulative: Any, tiles: int) -> tuple[int, ...]:
@@ -677,7 +686,7 @@ def judge_restart(
     nodes : int
         The nodes of the run, for the layouts to propose.
     grid : str | None
-        The location of the grid file; `None` when it is not known yet.
+        The location of the grid file; `None` when it is yet to be made.
 
     Returns
     -------
@@ -688,7 +697,9 @@ def judge_restart(
     path, version, no_mask = None, (0, 0), ""
     if layout.cuts.balance == "wet":
         if grid is None:
-            no_mask = "its tiles follow the land mask of a grid an earlier step makes"
+            no_mask = (
+                "its tiles follow the land mask of a grid file that is yet to be made"
+            )
         elif (file := Path(grid.removeprefix("file://")).expanduser()).is_file():
             stat = file.stat()
             path, version = file, (stat.st_mtime_ns, stat.st_size)

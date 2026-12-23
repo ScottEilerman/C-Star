@@ -349,7 +349,7 @@ def test_an_absent_grid_file_leaves_only_what_holds_for_any_cuts(
     always_fits = judge_restart(_layout((60, 46), (2, 1)), nodes=1, grid=grid)
 
     assert may_fit.problem == ""
-    assert (grid or "an earlier step makes") in may_fit.unknown
+    assert (grid or "yet to be made") in may_fit.unknown
     assert "wherever the grid is cut" in never_fits.problem
     assert always_fits.problem == always_fits.unknown == ""
 

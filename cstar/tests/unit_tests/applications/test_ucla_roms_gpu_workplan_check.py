@@ -877,7 +877,7 @@ def test_restart_of_tiles_that_follow_an_absent_grid_is_unchecked(plan: Plan) ->
     assert found.problems == ()
     assert found.warnings == (
         "Not checked against the GPU model's limits: the size of its restart (its "
-        "tiles follow the land mask of a grid an earlier step makes).",
+        "tiles follow the land mask of a grid file that is yet to be made).",
     )
 
 
@@ -934,6 +934,25 @@ def test_a_deferred_step_without_a_restart_has_none_to_check(
     plan.step("model", T0, end, settings, tiling=alone)
 
     assert _found(plan, "model") == StepFindings("model")
+
+
+@pytest.mark.parametrize(
+    ("end", "ntimes", "refused"),
+    [(T0 + DAY, 72, False), (T0 + DAY / 2, 144, True), (T0 + DAY / 2, 143, True)],
+    ids=["half-a-day", "a-day", "a-step-before-the-day"],
+)
+def test_restart_of_a_deferred_step_that_sets_its_own_length(
+    plan: Plan, end: datetime, ntimes: int, refused: bool
+) -> None:
+    """An overridden `ntimes`, in steps of ten minutes, replaces the dates."""
+    alone = TILING | {"n_procs_x": 1, "n_procs_y": 1}
+    change = _override("time_stepping", ntimes=ntimes)
+    plan.step("model", T0, end, _large_tiles(), overrides=change, tiling=alone)
+
+    found = _found(plan, "model")
+
+    assert ["first restart" in p for p in found.problems] == [True] * refused
+    assert not any("restart" in warning for warning in found.warnings)
 
 
 def test_restart_of_an_unknown_tiling_is_unchecked(plan: Plan) -> None:

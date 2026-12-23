@@ -2253,6 +2253,7 @@ def gpu_passive_tracers(
 ) -> tuple[tuple[str, int], ...]:
     """The passive tracers of a GPU run, as ``(what, count)`` per kind: ``ntp`` of
     ``append_cdr_lite`` (``src/device/passive.F90``). MARBL's count only with MARBL on.
+    A run that starts its first tracer from the salinity has at least one.
 
     Parameters
     ----------
@@ -2267,9 +2268,10 @@ def gpu_passive_tracers(
             return 0  # no number: the namelist schema refuses it
 
     marbl = _gpu_value(settings, "marbl_biogeochemistry_settings", "use_marbl")
+    mirror = _gpu_value(settings, "passive_tracers", "init_mode") == "mirror_salt"
     return (
         ("MARBL tracers (nt_bgc)", count("nt_bgc") if marbl else 0),
-        ("passive tracers (nt_passive)", max(count("nt_passive"), 0)),
+        ("passive tracers (nt_passive)", max(count("nt_passive"), int(mirror))),
         ("CDR_LITE OAE tracers (2 x nt_cdr_oae)", 2 * count("nt_cdr_oae")),
         ("CDR_LITE DOR tracers (nt_cdr_dor)", count("nt_cdr_dor")),
     )
@@ -2623,14 +2625,16 @@ def _gpu_run_writes_restart(
 ) -> bool:
     """Whether a GPU run writes a restart: ``wrt_file_rst`` is on and the run reaches
     the first record, one step before ``output_period_rst`` (``maybe_wrt_output`` in
-    ``src/host/his_io.F90``). A run of unknown length is taken to reach it.
+    ``src/host/his_io.F90``). A run of unknown length or time step is taken to reach
+    it.
     """
     if not _gpu_value(settings, "basic_output_settings", "wrt_file_rst"):
         return False
-    if seconds is None:
+    dt = _gpu_value(settings, "time_stepping", "dt")
+    if seconds is None or not dt:
         return True
     period = _gpu_value(settings, "basic_output_settings", "output_period_rst")
-    return seconds + _gpu_value(settings, "time_stepping", "dt") + 1e-8 >= period
+    return seconds + dt + 1e-8 >= period
 
 
 def _gpu_restart_layout(
@@ -2699,7 +2703,7 @@ def check_gpu_restart_size(
     writers
         Writer ranks of the job. With none, the restart is written without the buffer.
     grid
-        The location of the grid file; None when an earlier step makes it.
+        The location of the grid file; None when it is yet to be made.
     seconds
         How long the run is, in model time; None when not known. A run shorter than
         its restart period writes no restart.
