@@ -794,6 +794,150 @@ class TestRestoringData:
         mock_base_step.assert_called_once()
 
 
+class TestRestartSize:
+    """A tile too large to write its restart is refused once the grid is staged, before
+    the build; what cannot be told is logged.
+    """
+
+    @pytest.fixture
+    def grid(self, tmp_path: Path) -> ROMSModelGrid:
+        """A grid of 120 x 46 cells whose western half is land: of two tiles by x, the
+        model makes the first 87 columns wide.
+        """
+        mask = np.ones((48, 122))
+        mask[:, :61] = 0.0
+        path = tmp_path / "source_grid.nc"
+        xr.Dataset({"mask_rho": (("eta_rho", "xi_rho"), mask)}).to_netcdf(path)
+        return ROMSModelGrid(location=str(path))
+
+    @staticmethod
+    def build(
+        make_simulation: SimulationFactory,
+        grid: ROMSModelGrid,
+        release: str = GPU_NEW_RELEASE,
+        **overrides: Any,
+    ) -> ROMSGpuSimulation:
+        """Two tiles of 5,000 levels and 120 tracers, of which 71 columns are too many."""
+        size = {"llm": 120, "mmm": 46, "nz": 5000, "nt_passive": 120}
+        settings: dict[str, dict[str, Any]] = {
+            "param_settings": size,
+            "basic_output_settings": {
+                "wrt_file_rst": True,
+                "output_period_rst": 86400.0,
+            },
+        }
+        old = release == GPU_OLD_RELEASE
+        if old:
+            del size["nt_passive"]
+        namelist = V0_11_0_NAMELIST if old else V0_17_0_NAMELIST
+        return make_simulation(
+            n_procs=(2, 1),
+            nodes=1,
+            release=release,
+            namelist_text=namelist.read_text(),
+            model_grid=grid,
+            namelist_overrides=deep_merge(settings, overrides),
+        )
+
+    @staticmethod
+    def stage(sim: ROMSGpuSimulation) -> None:
+        assert sim.model_grid is not None
+        sim.model_grid.get(sim.fs_manager.input_datasets_dir)
+
+    @pytest.mark.usefixtures("gpu_system")
+    @pytest.mark.parametrize("step", ["setup", "attach"])
+    def test_setup_and_attach_refuse_once_the_base_class_has_staged(
+        self, make_simulation: SimulationFactory, grid: ROMSModelGrid, step: str
+    ) -> None:
+        """Before `build()`, so nothing is compiled for a run that would stop."""
+        sim = self.build(make_simulation, grid)
+
+        with (
+            mock.patch.object(
+                ROMSSimulation,
+                step,
+                autospec=True,
+                side_effect=lambda *_, **__: self.stage(sim),
+            ),
+            pytest.raises(NamelistConsistencyError, match="cells 1 to 87 along x"),
+        ):
+            getattr(sim, step)()
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"tile_settings": {"tile_balance": "explicit", "tile_xcut": [60]}},
+            {"basic_output_settings": {"wrt_file_rst": False}},
+            {"basic_output_settings": {"output_period_rst": 172800.0}},
+        ],
+        ids=["cuts-that-fit", "no-restarts", "shorter-than-the-period"],
+    )
+    def test_a_run_that_can_write_its_restarts_passes(
+        self,
+        make_simulation: SimulationFactory,
+        grid: ROMSModelGrid,
+        overrides: dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        sim = self.build(make_simulation, grid, **overrides)
+        self.stage(sim)
+
+        with caplog.at_level(logging.WARNING):
+            sim._check_restart_size()
+
+        assert "size of its restart" not in caplog.text
+
+    def test_the_run_length_follows_an_overridden_ntimes(
+        self, make_simulation: SimulationFactory, grid: ROMSModelGrid
+    ) -> None:
+        """`ntimes` replaces the run's dates, here with half a day."""
+        sim = self.build(
+            make_simulation, grid, time_stepping={"dt": 600.0, "ntimes": 72}
+        )
+        self.stage(sim)
+
+        sim._check_restart_size()  # no error
+
+    def test_a_grid_file_the_overrides_name_is_the_one_read(
+        self, make_simulation: SimulationFactory, grid: ROMSModelGrid, tmp_path: Path
+    ) -> None:
+        """All water, so the tiles are even."""
+        path = tmp_path / "other_grid.nc"
+        mask = np.ones((48, 122))
+        xr.Dataset({"mask_rho": (("eta_rho", "xi_rho"), mask)}).to_netcdf(path)
+        sim = self.build(make_simulation, grid, grid_settings={"grdname": str(path)})
+        self.stage(sim)
+
+        sim._check_restart_size()  # no error
+
+    @pytest.mark.parametrize(
+        ("release", "staged", "why"),
+        [
+            (GPU_NEW_RELEASE, False, "which is not on this machine"),
+            (GPU_OLD_RELEASE, True, "cannot count the tracers"),
+        ],
+        ids=["no-grid", "old-release"],
+    )
+    def test_what_cannot_be_told_is_logged(
+        self,
+        make_simulation: SimulationFactory,
+        grid: ROMSModelGrid,
+        caplog: pytest.LogCaptureFixture,
+        release: str,
+        staged: bool,
+        why: str,
+    ) -> None:
+        sim = self.build(make_simulation, grid, release)
+        if staged:
+            self.stage(sim)
+
+        with caplog.at_level(logging.WARNING):
+            sim._check_restart_size()
+
+        assert "Not checked against the GPU model's limits" in caplog.text
+        assert why in caplog.text
+
+
 class TestRestoringDataV0_2_0:
     """From 0.2.0 the namelist writes the restoring switches, so the model's own
     rules apply: a switch on needs its data, data with its switch off is a warning.

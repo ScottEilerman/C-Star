@@ -265,7 +265,7 @@ def _explicit_cuts(
         end - start < GPU_MIN_TILE_WIDTH for start, end in pairwise(cut)
     ):
         msg = (
-            f"tile_settings {key} {list(given)} does not cut {cells} cells into "
+            f"tile_settings {key} {list(cut[1:-1])} does not cut {cells} cells into "
             f"{tiles} tiles of at least {GPU_MIN_TILE_WIDTH}, which stops the model at "
             "start-up"
         )

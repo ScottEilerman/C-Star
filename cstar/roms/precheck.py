@@ -254,8 +254,8 @@ class NamelistConsistencyError(ValueError):
     ``"restart_period_divisible_by_dt"``, ``"averages_end_on_marbl_step"``,
     ``"file_name_lengths"``, ``"forcing_file_count"``, ``"gpu_features"``,
     ``"gpu_array_sizes"``, ``"gpu_record_sizes"``, ``"gpu_tracer_count"``,
-    ``"gpu_restart_size"``, ``"output_periods_divisible_by_dt"``, ``"marbl_step_ceiling"``, or
-    ``"output_written_in_window"``).
+    ``"gpu_restart_size"``, ``"output_periods_divisible_by_dt"``,
+    ``"marbl_step_ceiling"``, or ``"output_written_in_window"``).
     ``"file_name_lengths"`` reports every offending key in one error, so its
     ``section`` may join several group names with ``", "`` and its ``keys`` may
     span those groups; ``"gpu_features"``, ``"gpu_array_sizes"``, and
