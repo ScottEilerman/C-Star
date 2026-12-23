@@ -203,6 +203,10 @@ _SKIP = {
         # Reachable through the ``options`` passthrough; a typed field is a
         # follow-up for the same reason as ``min_discharge_m3s``.
         "spread_cells",
+        # Mean discharge below which small rivers share a cell with a river in
+        # ``spread_cells`` (None = no cell is shared). Reachable through the ``options``
+        # passthrough; a typed field is a follow-up for the same reason.
+        "spread_shares_below",
         # Corrections to the discharge, alkalinity and DIC of river stations near given
         # positions (None = none). Reachable through the ``options`` passthrough; a
         # typed field is a follow-up for the same reason as ``min_discharge_m3s``.
