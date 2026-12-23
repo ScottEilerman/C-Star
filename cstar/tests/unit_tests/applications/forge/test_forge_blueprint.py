@@ -4448,6 +4448,42 @@ def test_esper_regions_survive_the_resolver_and_a_saved_blueprint():
     assert without.content_hash() != cfg.content_hash()
 
 
+def test_a_step_reads_back_the_nested_lists_of_its_overridden_blueprint(tmp_path):
+    """A workplan step runs the file `OverrideTransform` writes, not the author's:
+    the corners of `esper_regions` and the nested lists of a river's `options` must
+    read back from it.
+    """
+    options = {
+        "indices": {"river_a": [[3, 4], [3, 5]]},
+        "station_adjustments": [
+            {
+                "name": "river a",
+                "lat": 61.5,
+                "lon": -20.25,
+                "within_km": 75.0,
+                "alk": [2140.0] * 5 + [1290.0] * 5 + [2140.0] * 2,
+                "dic": 1315.0,
+            }
+        ],
+    }
+    forcing = _esper_forcing_inputs(_ESPER_REGIONS, _ESPER_REGIONS)
+    forcing["forcing"]["river"] = [
+        {"source": {"name": "DAI"}, "include_bgc": True, "options": options}
+    ]
+    cfg = _build(forcing_inputs=forcing)
+    path = cfg.to_yaml(tmp_path / "forge_blueprint.yaml")
+    step = _override_step(path, tmp_path, run={"end_date": "2012-01-03T00:00:00"})
+
+    overridden = next(iter(OverrideTransform()(step)))
+
+    reloaded = ForgeBlueprint.from_yaml(overridden.blueprint_path)
+    assert reloaded.run.end_date == datetime(2012, 1, 3)
+    assert reloaded.forcing == cfg.forcing
+    regions = reloaded.forcing.boundary.bgc_sources[-1].source.esper_regions
+    assert regions[0].polygon == [tuple(c) for c in _ESPER_REGIONS[0]["polygon"]]
+    assert reloaded.forcing.river[0].options == options
+
+
 @pytest.mark.parametrize("unset", [None, []])
 def test_unset_esper_regions_leave_no_trace_in_saved_files_or_hashes(unset):
     plain = _build(forcing_inputs=_esper_forcing_inputs())
