@@ -163,6 +163,18 @@ def set_representer(
     return dumper.represent_list(list(data))
 
 
+def tuple_representer(
+    dumper: yaml.Dumper,
+    data: tuple,
+) -> yaml.SequenceNode:
+    """Create a representer for converting tuple values to a list representation.
+
+    Without it `yaml.Dumper` writes a ``!!python/tuple`` tag, which the safe loader
+    that reads the file back refuses.
+    """
+    return dumper.represent_list(list(data))
+
+
 def enum_representer(
     dumper: yaml.Dumper,
     data: enum.Enum,
@@ -244,6 +256,7 @@ def dump_yaml(model: SerializableModel) -> str:
     dumper = yaml.Dumper
     dumper.ignore_aliases = lambda *_args: True  # type: ignore[method-assign]
     dumper.add_representer(set, set_representer)
+    dumper.add_representer(tuple, tuple_representer)
     # class-specific representers registered above take precedence; this
     # catches enums declared by external applications
     dumper.add_multi_representer(enum.Enum, enum_representer)

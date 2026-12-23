@@ -1,0 +1,1 @@
+A workplan step whose blueprint has a field that holds tuples now runs, where C-Star could not read the blueprint file it had written itself (``could not determine a constructor for the tag 'tag:yaml.org,2002:python/tuple'``); among the bundled applications this is ``esper_regions`` in a Forge blueprint.

@@ -86,6 +86,33 @@ def test_serialization_yaml_unregistered_enums(tmp_path: Path) -> None:
     assert reloaded.level == Level.high
 
 
+def test_serialization_yaml_tuples(tmp_path: Path) -> None:
+    """Verify tuples at any depth are written as plain lists.
+
+    A field declared as a tuple holds one even when its file gave a list, and the
+    safe loader refuses the ``!!python/tuple`` tag that yaml writes by default.
+    """
+
+    class FakeModel(BaseModel):
+        corners: list[tuple[float, float]]
+        size: tuple[int, int]
+        anything: dict[str, t.Any]
+
+    serialize_to = tmp_path / "fake.yaml"
+    model = FakeModel(
+        corners=[(1.5, 2.0), (3.0, 4.0)], size=(5, 6), anything={"cells": [(7, 8)]}
+    )
+    serialize(serialize_to, model)
+
+    assert read_yaml_to_raw(serialize_to) == {
+        "corners": [[1.5, 2.0], [3.0, 4.0]],
+        "size": [5, 6],
+        "anything": {"cells": [[7, 8]]},
+    }
+    reloaded = deserialize(serialize_to, FakeModel)
+    assert (reloaded.corners, reloaded.size) == (model.corners, model.size)
+
+
 def test_serialization_workplan_no_data(
     tmp_path: Path,
 ) -> None:
