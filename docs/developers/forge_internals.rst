@@ -669,11 +669,11 @@ means that one for such a Forge blueprint.
   A run that writes no restart is not refused; a step that continues another counts its
   length from the restart. The check warns that it could not tell when the cuts follow a
   grid file that is not there yet, when the tracers cannot be counted, when the length
-  of the run is not known, and when the model may move its cuts because it estimates that a tile needs
-  more memory than the smallest GPU C-Star knows has (``GPU_SMALLEST_MEMORY_GB``);
-  ``tile_max_mem_gb`` then settles the limit. The cuts and the count are copied from the
-  model, so compare ``tile_cuts``, ``tile_mem_model``, ``tile_balance.F90`` and
-  ``init_staging`` when adding a release.
+  of the run is not known, and when the model may move its cuts because it estimates
+  that a tile needs more memory than the smallest GPU C-Star knows has
+  (``GPU_SMALLEST_MEMORY_GB``); ``tile_max_mem_gb`` then settles the limit. The cuts and
+  the count are copied from the model, so compare ``tile_cuts``, ``tile_mem_model``,
+  ``tile_balance.F90`` and ``init_staging`` when adding a release.
 - **Namelists.** ``GPU_NAMELIST_SCHEMA_REGISTRY`` in ``cstar/roms/namelist.py``
   is keyed on roms-marbl-gpu releases, and ``gpu_namelist_schema_for_ref``
   selects from it. Each release reads the namelist of one ucla-roms release:

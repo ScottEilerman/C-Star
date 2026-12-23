@@ -960,7 +960,9 @@ def test_restart_is_checked_on_the_grid_the_namelist_overrides_name(
     plan: Plan, tmp_path: Path, deferred: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`grdname` wins over the blueprint's grid, as at launch."""
-    grid = {"grid_settings": {"grdname": _half_land(tmp_path / "grid.nc")}}
+    grid: dict[str, t.Any] = {
+        "grid_settings": {"grdname": _half_land(tmp_path / "grid.nc")}
+    }
     if deferred:
         change = {"namelist_overrides": grid}
         settings = _large_tiles()
@@ -1106,7 +1108,7 @@ def test_workplan_check_judges_the_restart_of_a_step(
     cuts fit, and says when the grid file is not here.
     """
     grid = _half_land(tmp_path / "grid.nc")
-    runs: dict[str, tuple[str, Settings]] = {
+    runs: dict[str, tuple[str, dict[str, t.Any]]] = {
         "refused": (grid, {}),
         "passed": (grid, {"tile_settings": {"tile_balance": "uniform"}}),
         "unchecked": (str(tmp_path / "away.nc"), {}),
@@ -1135,7 +1137,7 @@ def test_blueprint_check_takes_the_length_from_ntimes(
     tmp_path: Path, ntimes: int, refused: bool
 ) -> None:
     """In steps of ten minutes, half a day and a day; the dates say a day."""
-    length = {"time_stepping": {"ntimes": ntimes, "dt": 600.0}}
+    length: dict[str, t.Any] = {"time_stepping": {"ntimes": ntimes, "dt": 600.0}}
     path = _restart_blueprint(tmp_path, "/away.nc", tiling=_ONE_TILE, **length)
 
     if refused:
@@ -1164,7 +1166,7 @@ def test_a_continued_run_is_judged_from_its_restart(
     folders = [tmp_path / name for name in ("first", "second")]
     for folder in folders:
         folder.mkdir()
-    even = {"tile_settings": {"tile_balance": "uniform"}}
+    even: dict[str, t.Any] = {"tile_settings": {"tile_balance": "uniform"}}
     first = _restart_blueprint(folders[0], "/away.nc", **even)
     second = _restart_blueprint(folders[1], "/away.nc", tiling=_ONE_TILE, dates=dates)
     later = {
