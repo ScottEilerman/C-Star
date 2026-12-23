@@ -63,6 +63,7 @@ from cstar.orchestration.serialization import deserialize, serialize
 from cstar.orchestration.tracking import TrackingRepository, WorkplanRun
 from cstar.pio.external_codebase import PIOExternalCodeBase
 from cstar.roms.file_system import RomsFileSystemManager
+from cstar.roms.gpu_tiles import _judged
 from cstar.roms.namelist import _LOGGED_NEWER_THAN_KNOWN, release_ref_for_remote
 from cstar.system.manager import _WARNED_SYSTEM, get_sysmgr
 from cstar.system.scheduler import SCHEDULER_SLURM
@@ -271,6 +272,18 @@ def _restore_log_levels() -> Generator[None]:
     for logger, level in levels:
         if logger.level != level:
             logger.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
+def _clear_judged_restarts() -> Generator[None]:
+    """Forget the GPU layouts judged so far around each unit test.
+
+    `judge_restart` keeps its answers for a grid file of one path, time and size, so
+    what one test's file gave would otherwise decide for another's.
+    """
+    _judged.cache_clear()
+    yield
+    _judged.cache_clear()
 
 
 @pytest.fixture(autouse=True)

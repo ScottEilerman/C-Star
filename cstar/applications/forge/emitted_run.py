@@ -45,11 +45,12 @@ EMITTED_RUN_SECTIONS: Final[tuple[str, ...]] = (
     "cdr_frc",
     "cdr_lite",
     "upscale_output",
+    "time_stepping",
 )
 """The Forge sections that decide what a run writes and which files it needs:
 those the GPU model's start-up checks read, and those behind the size of its
-output records, its boundary extraction and export, and its carbonate
-sensitivities."""
+output records, its boundary extraction and export, its carbonate sensitivities,
+and its time step."""
 
 _MONTHLY_SOURCES: Final = frozenset({"ERA5", "GLORYS"})
 """Sources whose records are daily or closer, which roms-tools writes as one file
@@ -182,6 +183,9 @@ def emitted_run(cfg: ForgeBlueprint) -> EmittedRun:
     }
     if cfg.tiling is not None:
         blueprint["tiling"] = cfg.tiling.model_dump()
+    if (grid := cfg.domain.grid_file) is not None:
+        # the run gets Forge's copy of it, with the same land mask
+        blueprint["grid"] = {"data": [{"location": grid.location}]}
     if (sensitivity := cfg.carbonate_sensitivity) is not None:
         blueprint["forcing"] = {
             "carbonate_sensitivity": {

@@ -1,13 +1,16 @@
 """Refusing, before anything runs, a plan the GPU model cannot run."""
 
 import typing as t
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pytest
 import typer
 import xarray as xr
 import yaml
+from typer.testing import CliRunner
 
 from cstar.applications.core import (
     EmittedRun,
@@ -19,6 +22,7 @@ from cstar.applications.ucla_roms_gpu.models import APP_NAME, UclaRomsGpuBluepri
 from cstar.applications.ucla_roms_gpu.workplan_check import emitted_run_warnings
 from cstar.base.utils import deep_merge
 from cstar.cli.blueprint.check import check
+from cstar.cli.workplan.check import app as workplan_check
 from cstar.roms.namelist import (
     RomsGpuNamelistV0_3_1,
     gpu_namelist_schema_for_ref,
@@ -837,3 +841,358 @@ def test_emitted_run_warnings(emitted: EmittedRun, expected: str | None) -> None
     else:
         (warning,) = warnings
         assert expected in warning
+
+
+def _large_tiles(balance: str = "wet") -> Settings:
+    """A daily restart of 120 x 46 cells, with 5,000 levels and 120 tracers: in two
+    tiles by x, 60 columns a tile fit and 71 do not.
+    """
+    size = {"llm": 120, "mmm": 46, "nz": 5000, "nt_passive": 120}
+    return {
+        **restarts(),
+        "param_settings": size,
+        "tile_settings": {"tile_balance": balance},
+    }
+
+
+_TWO_TILES = TILING | {"n_procs_y": 1}
+
+
+def _half_land(path: Path) -> str:
+    """Write a grid file whose western half is land, which the model gives a tile of 87
+    columns.
+    """
+    mask = np.ones((48, 122))
+    mask[:, :61] = 0.0
+    xr.Dataset({"mask_rho": (("eta_rho", "xi_rho"), mask)}).to_netcdf(path)
+    return str(path)
+
+
+def test_restart_of_tiles_that_follow_an_absent_grid_is_unchecked(plan: Plan) -> None:
+    """The grid file of a deferred step does not exist yet, which is said once."""
+    plan.step("model", T0, T0 + DAY, _large_tiles(), tiling=_TWO_TILES)
+
+    found = _found(plan, "model")
+
+    assert found.problems == ()
+    assert found.warnings == (
+        "Not checked against the GPU model's limits: the size of its restart (its "
+        "tiles follow the land mask of a grid file that is yet to be made).",
+    )
+
+
+@pytest.mark.parametrize(
+    ("tiles", "refused"),
+    [
+        ({"tile_balance": "uniform"}, False),
+        ({"tile_balance": "explicit", "tile_xcut": [60]}, False),
+        ({"tile_balance": "explicit", "tile_xcut": [71]}, True),
+    ],
+    ids=["uniform", "explicit", "explicit-too-large"],
+)
+def test_restart_of_tiles_a_deferred_step_sets_is_checked(
+    plan: Plan, tiles: dict[str, t.Any], refused: bool
+) -> None:
+    """Cuts that follow no land mask need only the size of the grid."""
+    change = _override("tile_settings", **tiles)
+    settings = _large_tiles()
+    plan.step("model", T0, T0 + DAY, settings, overrides=change, tiling=_TWO_TILES)
+
+    found = _found(plan, "model")
+
+    assert found.warnings == ()
+    assert ["cells 1 to 71 along x" in p for p in found.problems] == [True] * refused
+
+
+def test_restart_is_checked_on_the_grid_a_deferred_step_names(
+    plan: Plan, tmp_path: Path
+) -> None:
+    """A step may override its producer's grid with a file that is here."""
+    change = {"grid": {"data": [{"location": _half_land(tmp_path / "grid.nc")}]}}
+    settings = _large_tiles()
+    plan.step("model", T0, T0 + DAY, settings, overrides=change, tiling=_TWO_TILES)
+
+    (problem,) = _found(plan, "model").problems
+
+    assert "cells 1 to 87 along x" in problem
+
+
+@pytest.mark.parametrize(
+    ("change", "end"),
+    [
+        ({"basic_output_settings": {"wrt_file_rst": False}}, T0 + DAY),
+        ({}, T0 + DAY / 2),
+    ],
+    ids=["no-restarts", "shorter-than-the-period"],
+)
+def test_a_deferred_step_without_a_restart_has_none_to_check(
+    plan: Plan, change: Settings, end: datetime
+) -> None:
+    """A run that writes no restart is neither refused nor warned about."""
+    settings = deep_merge(_large_tiles("uniform"), change)
+    alone = TILING | {"n_procs_x": 1, "n_procs_y": 1}
+    plan.step("model", T0, end, settings, tiling=alone)
+
+    assert _found(plan, "model") == StepFindings("model")
+
+
+@pytest.mark.parametrize(
+    ("end", "ntimes", "refused"),
+    [(T0 + DAY, 72, False), (T0 + DAY / 2, 144, True), (T0 + DAY / 2, 143, True)],
+    ids=["half-a-day", "a-day", "a-step-before-the-day"],
+)
+def test_restart_of_a_deferred_step_that_sets_its_own_length(
+    plan: Plan, end: datetime, ntimes: int, refused: bool
+) -> None:
+    """An overridden `ntimes`, in steps of ten minutes, replaces the dates."""
+    alone = TILING | {"n_procs_x": 1, "n_procs_y": 1}
+    change = _override("time_stepping", ntimes=ntimes)
+    plan.step("model", T0, end, _large_tiles(), overrides=change, tiling=alone)
+
+    found = _found(plan, "model")
+
+    assert ["first restart" in p for p in found.problems] == [True] * refused
+    assert not any("restart" in warning for warning in found.warnings)
+
+
+@pytest.mark.parametrize("deferred", [True, False], ids=["deferred", "own"])
+def test_restart_is_checked_on_the_grid_the_namelist_overrides_name(
+    plan: Plan, tmp_path: Path, deferred: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`grdname` wins over the blueprint's grid, as at launch."""
+    grid: dict[str, t.Any] = {
+        "grid_settings": {"grdname": _half_land(tmp_path / "grid.nc")}
+    }
+    if deferred:
+        change = {"namelist_overrides": grid}
+        settings = _large_tiles()
+        plan.step("model", T0, T0 + DAY, settings, overrides=change, tiling=_TWO_TILES)
+        (problem,) = _found(plan, "model").problems
+    else:
+        with pytest.raises(typer.Exit):
+            check(str(_restart_blueprint(tmp_path, str(tmp_path / "away.nc"), **grid)))
+        problem = capsys.readouterr().err
+
+    assert "cells 1 to 87 along x" in problem
+
+
+def test_restart_of_uncounted_tracers_is_unchecked(plan: Plan) -> None:
+    """Named with what else needs the count."""
+    settings = _large_tiles("uniform")
+    settings["cdr_lite_settings"] = {"cdr_online_carbonate_sensitivity": True}
+    more = "in a file"
+    plan.step("model", T0, T0 + DAY, settings, uncounted=more, tiling=_TWO_TILES)
+
+    found = _found(plan, "model")
+
+    assert found.problems == ()
+    assert "the size of its restart (in a file)" in found.warnings[0]
+
+
+def test_restart_of_an_unknown_tiling_is_unchecked(plan: Plan) -> None:
+    """Named with the output records, which need the tiling too."""
+    plan.step("model", T0, T0 + DAY, _large_tiles(), tiling=None)
+
+    (warning,) = _found(plan, "model").warnings
+
+    assert (
+        "the size of its output records; the size of its restart (the blueprint it "
+        "will get does not fix the tiling)"
+    ) in warning
+
+
+@pytest.mark.parametrize(
+    ("settings", "uncounted", "expected"),
+    [
+        (_large_tiles(), "", "the size of its restart (its tiles follow the land mask"),
+        (
+            _large_tiles(),
+            "in a file",
+            "size of its output records; the size of its restart (in a file)",
+        ),
+        (
+            deep_merge(_large_tiles(), {"param_settings": {"llm": 200}}),
+            "",
+            "A step must override this to run the blueprint: The GPU model would stop",
+        ),
+    ],
+    ids=["no-grid", "uncounted", "too-large-for-any-cuts"],
+)
+def test_emitted_run_warns_of_its_restart(
+    settings: Settings, uncounted: str, expected: str
+) -> None:
+    """A producer is warned of a restart its run cannot write, or that is unknown."""
+    end = datetime(2010, 1, 1) + DAY
+    emitted = _emitted(settings, end=end, uncounted=uncounted)
+    blueprint = {**emitted.blueprint, "tiling": _TWO_TILES}
+
+    (warning,) = emitted_run_warnings(replace(emitted, blueprint=blueprint))
+
+    assert expected in warning
+
+
+def _restart_blueprint(
+    folder: Path,
+    grid: str,
+    *,
+    tiling: dict[str, t.Any] = _TWO_TILES,
+    dates: tuple[datetime, datetime] = (T0, T0 + DAY),
+    **overrides: t.Any,
+) -> Path:
+    """Write a GPU blueprint of the large tiles that runs on `grid`, for a day unless
+    `dates` says otherwise.
+    """
+    data = gpu_blueprint(folder, **deep_merge(_large_tiles(), overrides))
+    data["grid"] = {"data": [{"location": grid}]}
+    data["tiling"] = tiling
+    data["runtime_params"] = {"start_date": dates[0], "end_date": dates[1]}
+    path = folder / "toy.yaml"
+    path.write_text(yaml.safe_dump(data))
+    return path
+
+
+def _workplan(folder: Path, blueprint: Path, *others: dict[str, t.Any]) -> Path:
+    """Write a workplan whose first step runs `blueprint`."""
+    step = {"name": "model", "application": APP_NAME, "blueprint": str(blueprint)}
+    path = folder / "workplan.yaml"
+    text = {"name": "toy", "description": "toy", "steps": [step, *others]}
+    path.write_text(yaml.safe_dump(text))
+    return path
+
+
+def test_blueprint_check_refuses_a_restart_too_large(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`cstar blueprint check` reads the grid file and says what fits."""
+    blueprint = _restart_blueprint(tmp_path, _half_land(tmp_path / "grid.nc"))
+
+    with pytest.raises(typer.Exit):
+        check(str(blueprint))
+
+    printed = capsys.readouterr().err
+    assert "2 x 1 tiles (cells 1 to 87 along x and 1 to 46 along y)" in printed
+    assert "tile_xcut: [60]" in printed
+
+
+def test_blueprint_check_passes_the_cuts_it_proposes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The layout in the message, pasted into the blueprint, is accepted."""
+    cuts = {"tile_balance": "explicit", "tile_xcut": [60]}
+    grid = _half_land(tmp_path / "grid.nc")
+
+    check(str(_restart_blueprint(tmp_path, grid, tile_settings=cuts)))
+
+    assert "restart" not in capsys.readouterr().err
+
+
+def test_blueprint_check_prints_a_restart_it_could_not_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A grid file that is elsewhere is a warning."""
+    away = str(tmp_path / "away.nc")
+
+    check(str(_restart_blueprint(tmp_path, away)))
+
+    printed = capsys.readouterr().err
+    assert "Not checked against the GPU model's limits: the size of its restart" in (
+        printed
+    )
+    assert "away.nc, which is not on this machine" in printed
+
+
+def test_workplan_check_judges_the_restart_of_a_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`cstar workplan check` refuses a step with its own blueprint, passes one whose
+    cuts fit, and says when the grid file is not here.
+    """
+    grid = _half_land(tmp_path / "grid.nc")
+    runs: dict[str, tuple[str, dict[str, t.Any]]] = {
+        "refused": (grid, {}),
+        "passed": (grid, {"tile_settings": {"tile_balance": "uniform"}}),
+        "unchecked": (str(tmp_path / "away.nc"), {}),
+    }
+    found = {}
+    for name, (location, overrides) in runs.items():
+        caplog.clear()
+        folder = tmp_path / name
+        folder.mkdir()
+        plan = _workplan(folder, _restart_blueprint(folder, location, **overrides))
+        result = CliRunner().invoke(workplan_check, [str(plan)], color=False)
+        found[name] = (result.exit_code, result.output, caplog.text)
+
+    assert found["refused"][0] == 1
+    assert "cells 1 to 87 along x" in found["refused"][1]
+    assert found["passed"][0] == found["unchecked"][0] == 0
+    assert "restart" not in found["passed"][2]
+    assert "the size of its restart" in found["unchecked"][2]
+
+
+_ONE_TILE = TILING | {"n_procs_x": 1, "n_procs_y": 1}
+
+
+@pytest.mark.parametrize(("ntimes", "refused"), [(72, False), (144, True)])
+def test_blueprint_check_takes_the_length_from_ntimes(
+    tmp_path: Path, ntimes: int, refused: bool
+) -> None:
+    """In steps of ten minutes, half a day and a day; the dates say a day."""
+    length: dict[str, t.Any] = {"time_stepping": {"ntimes": ntimes, "dt": 600.0}}
+    path = _restart_blueprint(tmp_path, "/away.nc", tiling=_ONE_TILE, **length)
+
+    if refused:
+        with pytest.raises(typer.Exit):
+            check(str(path))
+    else:
+        check(str(path))
+
+
+@pytest.mark.parametrize(
+    ("dates", "refused"),
+    [
+        # 36 hours by its blueprint, 12 from the restart
+        ((T0, T0 + 1.5 * DAY), False),
+        # 12 hours by its blueprint, two days from the restart
+        ((T0 + 2.5 * DAY, T0 + 3 * DAY), True),
+    ],
+    ids=["shorter", "longer"],
+)
+def test_a_continued_run_is_judged_from_its_restart(
+    tmp_path: Path, dates: tuple[datetime, datetime], refused: bool
+) -> None:
+    """A step that continues another starts at that one's last restart, after a day
+    here, whatever start date its own blueprint has.
+    """
+    folders = [tmp_path / name for name in ("first", "second")]
+    for folder in folders:
+        folder.mkdir()
+    even: dict[str, t.Any] = {"tile_settings": {"tile_balance": "uniform"}}
+    first = _restart_blueprint(folders[0], "/away.nc", **even)
+    second = _restart_blueprint(folders[1], "/away.nc", tiling=_ONE_TILE, dates=dates)
+    later = {
+        "name": "later",
+        "application": APP_NAME,
+        "blueprint": str(second),
+        "depends_on": ["model"],
+        "directives": {"continue-from": {"step": "model"}},
+    }
+
+    plan = _workplan(tmp_path, first, later)
+    result = CliRunner().invoke(workplan_check, [str(plan)], color=False)
+
+    assert result.exit_code == int(refused), result.output
+    assert ("the largest of its 1 x 1 tiles" in result.output) is refused
+
+
+def test_a_run_of_unknown_length_is_not_refused(tmp_path: Path, plan: Plan) -> None:
+    """The restart it continues from is on another machine."""
+    change = {"continue-from": {"path": str(tmp_path / "away")}}
+    plan.step(
+        "model", T0, T0 + DAY, _large_tiles(), directives=change, tiling=_ONE_TILE
+    )
+
+    found = _found(plan, "model")
+
+    assert found.problems == ()
+    (warning,) = found.warnings
+    assert "its length is not known, and if it reaches a restart: The GPU" in warning

@@ -547,6 +547,21 @@ class PlannedRun:
         return self._date("end_date")
 
     @property
+    def seconds(self) -> float:
+        """How long the run is, in model time: `ntimes` steps when the step overrides
+        it, else from its start to its end.
+        """
+        steps = _mapping(
+            self._namelist_overrides.get("time_stepping", {}),
+            "its time_stepping override",
+        )
+        if "ntimes" in steps:
+            stepping = self.group("time_stepping")
+            what = f"the time stepping of step {self.name!r}"
+            return _positive(stepping, "ntimes", what) * _positive(stepping, "dt", what)
+        return (self.end - self.start).total_seconds()
+
+    @property
     def _continued(self) -> "PlannedRun | None":
         """The run of this workplan or another whose last restart this one starts from."""
         config = self._directive(ContinuanceDirective.key())

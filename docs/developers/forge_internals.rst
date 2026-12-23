@@ -648,6 +648,32 @@ means that one for such a Forge blueprint.
   holds the arithmetic and refuses a layout that does not fit when the blueprint is
   read. A run's tiling is in the blueprint its step ran and, as the launch command, in
   the step's log.
+- **Tile size.** A tile stages its restart in one buffer counted with a 32-bit integer,
+  so a run whose largest tile needs more than 2,147,483,647 numbers stops at its first
+  restart. By default (``tile_balance: wet``) the model cuts the grid so that every tile
+  has about as many wet cells, and a tile with much land is larger than the others.
+  ``cstar/roms/gpu_tiles.py`` works out the cuts as the model does, from the grid file's
+  ``mask_rho``, and Rule N of ``cstar.roms.precheck`` (``check_gpu_restart_size``)
+  refuses a tile over the limit in ``cstar blueprint check``,
+  ``cstar workplan check``, and when the step starts, before the build. The error lists
+  layouts that fit. Setting the cuts keeps the number of GPUs:
+
+  .. code-block:: yaml
+
+     namelist_overrides:
+       tile_settings:
+         tile_balance: explicit
+         tile_xcut: [100, 200, 300]
+         tile_ycut: [150]
+
+  A run that writes no restart is not refused; a step that continues another counts its
+  length from the restart. The check warns that it could not tell when the cuts follow a
+  grid file that is not there yet, when the tracers cannot be counted, when the length
+  of the run is not known, and when the model may move its cuts because it estimates
+  that a tile needs more memory than the smallest GPU C-Star knows has
+  (``GPU_SMALLEST_MEMORY_GB``); ``tile_max_mem_gb`` then settles the limit. The cuts and
+  the count are copied from the model, so compare ``tile_cuts``, ``tile_mem_model``,
+  ``tile_balance.F90`` and ``init_staging`` when adding a release.
 - **Namelists.** ``GPU_NAMELIST_SCHEMA_REGISTRY`` in ``cstar/roms/namelist.py``
   is keyed on roms-marbl-gpu releases, and ``gpu_namelist_schema_for_ref``
   selects from it. Each release reads the namelist of one ucla-roms release:

@@ -18,6 +18,7 @@ from cstar.applications.ucla_roms.planned_run import (
     PlanUnknownError,
 )
 from cstar.applications.ucla_roms_gpu.models import APP_NAME
+from cstar.base.utils import deep_merge
 from cstar.orchestration.orchestration import LiveStep, LiveWorkplan
 from cstar.orchestration.transforms import ExternalRuns
 from cstar.roms.namelist import gpu_namelist_schema_for_ref
@@ -25,6 +26,11 @@ from cstar.roms.outputs import BoundaryFile
 
 DAY = timedelta(days=1)
 T0 = datetime(2012, 1, 1)
+GRID = {
+    "param_settings": {"llm": 20, "mmm": 20, "nz": 10},
+    "time_stepping": {"dt": 600.0},
+}
+"""A small grid and a time step, which every producer fixes in advance."""
 TILING = {"n_procs_x": 2, "n_procs_y": 2, "nodes": 1, "writers_per_node": 1}
 _NAMELIST = Path(__file__).parents[1] / "roms/fixtures/gpu_namelist_template_0_3_1.nml"
 
@@ -61,7 +67,7 @@ class Plan:
             blueprint["tiling"] = dict(tiling)
         self.produced[producer] = EmittedRun(
             blueprint=blueprint,
-            settings=settings or {},
+            settings=deep_merge(GRID, settings or {}),
             namelist_schema=gpu_namelist_schema_for_ref("0.3.1"),
             forcing=forcing,
             uncounted_tracers=uncounted,

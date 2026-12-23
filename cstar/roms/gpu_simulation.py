@@ -86,6 +86,7 @@ from cstar.roms.precheck import (
     check_gpu_array_sizes,
     check_gpu_features,
     check_gpu_record_sizes,
+    check_gpu_restart_size,
     check_gpu_tracer_count,
 )
 from cstar.roms.simulation import IOLayout, ROMSSimulation
@@ -615,7 +616,9 @@ class ROMSGpuSimulation(ROMSSimulation):
 
         Switches to the GPU toolchain profile first, so a system without one
         fails before anything is staged; then stages as `ROMSSimulation.setup`
-        and checks the staged forcing's restoring data (`_check_restoring_data`).
+        and checks the staged forcing's restoring data (`_check_restoring_data`) and,
+        with the staged grid, that every tile can write its restart
+        (`_check_restart_size`), before anything is compiled.
 
         Parameters
         ----------
@@ -637,6 +640,8 @@ class ROMSGpuSimulation(ROMSSimulation):
             disagree so the run would fail or restore nothing (see
             `_check_restoring_data`, which also logs a warning for restoring data
             whose switch is off).
+        NamelistConsistencyError
+            If a tile is too large to write its restart (see `_check_restart_size`).
         """
         if build_reuse is not None:
             msg = (
@@ -647,6 +652,7 @@ class ROMSGpuSimulation(ROMSSimulation):
         self._gpu_environment()
         super().setup(clobber=clobber)
         self._check_restoring_data()
+        self._check_restart_size()
 
     def attach(self) -> None:
         """Adopt a previously staged and built working directory, in the system's
@@ -667,10 +673,13 @@ class ROMSGpuSimulation(ROMSSimulation):
             disagree so the run would fail or restore nothing (see
             `_check_restoring_data`, which also logs a warning for restoring data
             whose switch is off).
+        NamelistConsistencyError
+            If a tile is too large to write its restart (see `_check_restart_size`).
         """
         self._gpu_environment()
         super().attach()
         self._check_restoring_data()
+        self._check_restart_size()
 
     def _check_restoring_data(self) -> None:
         """Check the staged forcing's surface restoring data against the namelist.
@@ -759,6 +768,49 @@ class ROMSGpuSimulation(ROMSSimulation):
                 f"forcing cannot give: {'; '.join(problems)}. roms-marbl-gpu stops "
                 "at start-up on this. Add the variables to the forcing or switch "
                 "the restoring off."
+            )
+
+    def _check_restart_size(self) -> None:
+        """Check that every tile can write its restart (Rule N in
+        `cstar.roms.precheck`), which depends on the staged grid's land mask.
+
+        `cstar workplan check` cannot tell when an earlier step makes the grid, so
+        this is the first certain answer for such a run. What it cannot tell either,
+        it logs as a warning.
+
+        Raises
+        ------
+        NamelistConsistencyError
+            If the largest tile's restart record is more than the model can stage;
+            the message names layouts that fit.
+        """
+        nml = self._composed_namelist()
+        seconds = None
+        if nml.time_stepping.dt > 0:  # `roms_runtime_settings` refuses any other
+            self._derive_ntimes(nml)
+            seconds = nml.time_stepping.ntimes * nml.time_stepping.dt
+        # the staged grid, unless the overrides name another, as at launch
+        named = self.namelist_overrides.get("grid_settings", {}).get("grdname")
+        staged = self.model_grid._working_copy_files() if self.model_grid else []
+        grid = staged[0] if staged and not named else nml.grid_settings.grdname
+        layout = self.rank_layout
+        n_procs_x, n_procs_y = (
+            self.discretization.n_procs_x,
+            self.discretization.n_procs_y,
+        )
+        assert n_procs_x and n_procs_y, "__init__ requires both"
+        if unknown := check_gpu_restart_size(
+            nml,
+            schema=type(nml),
+            tiles=(n_procs_x, n_procs_y),
+            nodes=layout.nodes,
+            writers=layout.writers,
+            grid=str(self.fs_manager.run_dir / grid),
+            seconds=seconds,
+        ):
+            self.log.warning(
+                "Not checked against the GPU model's limits: the size of its restart "
+                f"({unknown})."
             )
 
     @property

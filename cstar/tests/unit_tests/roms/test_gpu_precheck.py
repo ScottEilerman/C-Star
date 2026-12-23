@@ -1,5 +1,6 @@
-"""Tests for Rules F, G, L, and M, `cstar.roms.precheck.check_gpu_features`,
-`check_gpu_array_sizes`, `check_gpu_tracer_count`, and `check_gpu_record_sizes`.
+"""Tests for Rules F, G, L, M, and N, `cstar.roms.precheck.check_gpu_features`,
+`check_gpu_array_sizes`, `check_gpu_tracer_count`, `check_gpu_record_sizes`, and
+`check_gpu_restart_size`.
 
 Rule F mirrors the GPU model's start-up checks of the namelist, one guard per era:
 v0.1.3-beta's ``src/host/feature_guard.F90`` (sixteen switches stop the run, five
@@ -11,8 +12,11 @@ calls as literals, so that a drift in the module's data shows up as a failing te
 
 import warnings
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pytest
+import xarray as xr
 
 from cstar.roms.namelist import (
     RomsGpuNamelistV0_2_0,
@@ -35,6 +39,7 @@ from cstar.roms.precheck import (
     check_gpu_array_sizes,
     check_gpu_features,
     check_gpu_record_sizes,
+    check_gpu_restart_size,
     check_gpu_tracer_count,
     gpu_passive_tracers,
     gpu_records,
@@ -1406,3 +1411,195 @@ def test_a_live_namelist_counts_like_its_mapping():
         "_rnd": 3,
     }
     assert gpu_records(nml.model_dump(), writers=1) == records
+
+
+def _restart(nx: int = 100, ny: int = 50, nz: int = 5000, **param) -> dict:
+    """A run of one tile that writes a restart a day, in steps of ten minutes."""
+    return {
+        "param_settings": {"llm": nx, "mmm": ny, "nz": nz, **param},
+        "basic_output_settings": {"wrt_file_rst": True, "output_period_rst": 86400.0},
+        "time_stepping": {"dt": 600.0},
+    }
+
+
+def _restart_check(settings, schema=V0_3_1, **run) -> str:
+    """Check a run of one tile and one writer; `run` changes the arguments."""
+    arguments: dict[str, Any] = {
+        "tiles": (1, 1),
+        "nodes": 1,
+        "writers": 1,
+        "grid": None,
+        "seconds": 86400.0,
+    }
+    return check_gpu_restart_size(settings, schema=schema, **(arguments | run))
+
+
+# 102 x 52 = 5,304 points: 25 2-D fields, 4 edge lines of 104 values, and 64 values
+_FLAT_NUMBERS = 25 * 5304 + 4 * 104 + 64
+
+
+@pytest.mark.parametrize(
+    ("settings", "fields_3d"),
+    [
+        # u, v, temp, and salt; two for MARBL's pH; then the tracers
+        (_restart(nt_passive=100), 6 + 100),
+        (_restart(nt_cdr_oae=40, nt_cdr_dor=5), 6 + 85),
+        (
+            _merge(
+                _restart(nt_bgc=32, nt_cdr_oae=40),
+                {"marbl_biogeochemistry_settings": {"use_marbl": True}},
+            ),
+            6 + 112,
+        ),
+        (
+            _merge(
+                _restart(nt_passive=100), {"calc_pflx_settings": {"calc_pflx": True}}
+            ),
+            6 + 100 + 3,
+        ),
+    ],
+    ids=["passive", "cdr-lite", "marbl", "pressure-fluxes"],
+)
+def test_the_restart_size_counts_the_run_s_fields(settings, fields_3d):
+    """The number in the error is the model's own count for the tile."""
+    with pytest.raises(NamelistConsistencyError) as raised:
+        _restart_check(settings)
+
+    numbers = _FLAT_NUMBERS + fields_3d * 5304 * 5000
+    assert f"needs {numbers:,}, " in str(raised.value)
+    assert raised.value.rule == "gpu_restart_size"
+    assert raised.value.section == "tile_settings"
+
+
+def test_a_periodic_grid_has_no_boundary_points():
+    """100 x 52 points when it is periodic along x."""
+    settings = _merge(
+        _restart(nt_passive=100), {"boundary_settings": {"ew_periodic": True}}
+    )
+
+    with pytest.raises(NamelistConsistencyError) as raised:
+        _restart_check(settings)
+
+    numbers = 25 * 5200 + 106 * 5200 * 5000 + 4 * 102 + 64
+    assert f"needs {numbers:,}, " in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("change", "run"),
+    [
+        ({"basic_output_settings": {"wrt_file_rst": False}}, {}),
+        ({}, {"writers": 0}),
+        # the first record is written a step before the day is over
+        ({}, {"seconds": 86400.0 - 1200.0}),
+    ],
+    ids=["no-restarts", "no-writers", "shorter-than-the-period"],
+)
+def test_a_run_that_stages_no_restart_is_not_refused(change, run):
+    """Whatever its size, and without a warning: there is nothing to check."""
+    settings = _merge(_restart(nt_passive=100), change)
+
+    assert _restart_check(settings, **run) == ""
+
+
+@pytest.mark.parametrize("seconds", [86400.0 - 600.0, 86400.0])
+def test_a_run_that_reaches_a_restart_is_refused(seconds):
+    """Also one that ends a step before the restart is due."""
+    with pytest.raises(NamelistConsistencyError, match="first restart"):
+        _restart_check(_restart(nt_passive=100), seconds=seconds)
+
+
+def test_a_run_of_unknown_length_is_not_refused():
+    """It may end before its first restart; one that fits needs no length."""
+    unknown = _restart_check(_restart(nt_passive=100), seconds=None)
+
+    assert unknown.startswith("its length is not known, and if it reaches a restart")
+    assert "of the limit" in unknown
+    assert _restart_check(_restart(nz=100), seconds=None) == ""
+
+
+def test_marbl_tracers_take_twice_the_memory(tmp_path):
+    """The model holds them in 8 bytes, which can move the ``wet`` cuts: a tile of
+    2,500 wet cells with 112 tracers needs 40.2 GB with MARBL and 23.5 without.
+    """
+    grid = tmp_path / "grid.nc"
+    mask = (("eta_rho", "xi_rho"), np.ones((52, 102)))
+    xr.Dataset({"mask_rho": mask}).to_netcdf(grid)
+    marbl = _merge(
+        _restart(nt_bgc=32, nt_cdr_oae=40),
+        {"marbl_biogeochemistry_settings": {"use_marbl": True}},
+    )
+    run = {"tiles": (2, 1), "grid": str(grid)}
+
+    assert _restart_check(_restart(nt_cdr_oae=40, nt_passive=32), **run) == ""
+    assert "it estimates 40.2 GB" in _restart_check(marbl, **run)
+
+
+def test_a_run_of_unknown_time_step_is_taken_to_reach_a_restart():
+    """Without `dt`, whether a run ends a step before its restart cannot be told."""
+    settings = _restart(nt_passive=100) | {"time_stepping": {}}
+
+    with pytest.raises(NamelistConsistencyError, match="first restart"):
+        _restart_check(settings, seconds=3600.0)
+
+
+def test_a_tracer_that_mirrors_the_salinity_is_counted():
+    """The model adds it when `nt_passive` is zero (``read_passive_namelist``)."""
+    mirror = {"passive_tracers": {"init_mode": "mirror_salt"}}
+
+    def count(settings) -> int:
+        return sum(count for _, count in gpu_passive_tracers(settings))
+
+    assert count(_restart()) == 0
+    assert count(_merge(_restart(), mirror)) == 1
+    assert count(_merge(_restart(nt_passive=3), mirror)) == 3
+
+
+@pytest.mark.parametrize(
+    ("settings", "run", "why"),
+    [
+        (_merge(_restart(), {"param_settings": {"llm": None}}), {}, "size of its grid"),
+        (_restart(nt_passive=50), {"uncounted": "in a file"}, "in a file"),
+        (_restart(nt_passive=100), {"schema": V0_1_3}, "releases before 0.2.0"),
+        (
+            _merge(_restart(), {"tile_settings": {"tile_balance": "even"}}),
+            {},
+            "tile_settings are not valid",
+        ),
+        (_restart(nt_passive=100), {"tiles": (2, 1)}, "yet to be made"),
+    ],
+    ids=["no-size", "uncounted-tracers", "old-release", "bad-settings", "no-grid"],
+)
+def test_a_restart_that_cannot_be_judged_is_said_to_be(settings, run, why):
+    """The reason is returned for the caller to show."""
+    assert why in _restart_check(settings, **run)
+
+
+@pytest.mark.parametrize("run", [{"uncounted": "in a file"}, {"schema": V0_1_3}])
+def test_uncounted_tracers_do_not_matter_to_a_small_grid(run):
+    """Even the most tracers the model runs would fit."""
+    assert _restart_check(_restart(nz=100), **run) == ""
+
+
+def test_too_many_known_tracers_are_refused_whatever_the_others():
+    """Those counted are the fewest the run has, and the error says so."""
+    with pytest.raises(NamelistConsistencyError, match="more tracers .* in a file"):
+        _restart_check(_restart(nt_passive=100), uncounted="in a file")
+
+
+def test_a_live_namelist_has_the_restart_of_its_mapping(v0_2_0_namelist):
+    """The check reads a namelist and its dump alike, `tile_settings` included."""
+    nml = v0_2_0_namelist
+    nml.param_settings.llm, nml.param_settings.mmm = 200, 50
+    nml.param_settings.nz, nml.param_settings.nt_passive = 5000, 100
+    nml.basic_output_settings.wrt_file_rst = True
+    nml.tile_settings.tile_balance = "explicit"
+    nml.tile_settings.tile_xcut = [120]
+
+    messages = []
+    for settings in (nml, nml.model_dump()):
+        with pytest.raises(NamelistConsistencyError) as raised:
+            _restart_check(settings, schema=V0_2_0, tiles=(2, 1))
+        messages.append(str(raised.value))
+
+    assert "cells 1 to 120 along x" in messages[0]
+    assert messages[0] == messages[1]
