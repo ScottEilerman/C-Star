@@ -11,6 +11,10 @@ number ``np_xi * np_eta`` and that every node keeps a compute rank, and stops at
 start-up printing the layout it expected otherwise (roms-marbl-gpu
 ``src/shared/comm.F90``, v0.1.3-beta).
 
+The writers work in groups, one file per group at a time. The model chooses the size
+of a group itself (see :func:`writers_per_file`), unless ``ROMS_GPU_IO_GROUP`` in the
+job's environment gives it.
+
 :class:`GpuRankLayout` holds that arithmetic. :func:`suggested_writers_per_node`
 sizes the writers from the history record, as roms-marbl-gpu's
 ``tools/gpu_layout.py --per-node`` (v0.1.3-beta) does.
@@ -36,8 +40,9 @@ GPU_WRITER_TARGET_SECONDS: Final = 15.0
 roms-marbl-gpu ``tools/gpu_layout.py`` at v0.1.3-beta."""
 
 GPU_MAX_WRITERS_PER_GROUP: Final = 4
-"""Most writers on one file: one file's bandwidth is limited, and more writers on
-it were slower. Mirrors the ``min(4, ...)`` in roms-marbl-gpu ``tools/gpu_layout.py``
+"""Most writers on one file when their number is not given: one file's bandwidth is
+limited, and more writers on it were slower. It bounds the model's own choice, not
+``ROMS_GPU_IO_GROUP``. Mirrors the ``min(4, ...)`` in roms-marbl-gpu ``tools/gpu_layout.py``
 at v0.1.3-beta."""
 
 GPU_MAX_WRITERS: Final = 16
@@ -80,7 +85,8 @@ class GpuRankLayout:
     uniform ranks-per-node launch gives, so the tiles must divide evenly over the
     nodes. The model itself checks only the compute-rank count and that every node
     keeps a compute rank (which ``tiles >= nodes`` gives here), not that the node
-    sizes are equal.
+    sizes are equal. It lowers a ``writers_per_file`` that does not divide the
+    writers without saying so, so that is refused here.
 
     Parameters
     ----------
@@ -90,21 +96,26 @@ class GpuRankLayout:
         Nodes in the job.
     writers_per_node
         Writer ranks on every node (``ROMS_GPU_NWRITERS``); ``0`` for none.
+    writers_per_file
+        Writer ranks that write one file together (``ROMS_GPU_IO_GROUP``); `None`
+        leaves it to the model (see :func:`writers_per_file`).
 
     Raises
     ------
     ValueError
-        If `tiles` or `nodes` is below 1, `writers_per_node` is negative, or
-        `tiles` does not divide evenly over `nodes`. One error lists every
-        violation.
+        If `tiles` or `nodes` is below 1, `writers_per_node` is negative,
+        `tiles` does not divide evenly over `nodes`, or `writers_per_file` is given
+        and is below 1, above the job's writers or not a divisor of them. One error
+        lists every violation.
     """
 
     tiles: int
     nodes: int
     writers_per_node: int
+    writers_per_file: int | None = None
 
     def __post_init__(self) -> None:
-        """Reject a layout the GPU model would stop on."""
+        """Reject a layout the GPU model would stop on or change."""
         problems: list[str] = []
         if self.tiles < 1:
             problems.append(f"{self.tiles} GPU tiles (np_xi x np_eta); need at least 1")
@@ -118,8 +129,41 @@ class GpuRankLayout:
                 f"over {self.nodes} nodes; choose a tile count that is a multiple "
                 "of the node count"
             )
+        if problem := self._writers_per_file_problem():
+            problems.append(problem)
         if problems:
             raise ValueError("\n".join(problems))
+
+    def _writers_per_file_problem(self) -> str | None:
+        """Say why the job's writers cannot be grouped by `writers_per_file`.
+
+        Returns
+        -------
+        str | None
+            The message, with the values that would fit; `None` when it is not
+            given, fits, or `nodes` or `writers_per_node` is itself invalid.
+        """
+        size = self.writers_per_file
+        if size is None:
+            return None
+        if size < 1:
+            return f"{size} writers per file; need at least 1"
+        if self.nodes < 1 or self.writers_per_node < 0:
+            return None
+        if self.writers == 0:
+            return (
+                f"{size} writers per file, but the run has no writers; set "
+                "writers_per_node to 1 or more, or leave writers_per_file out"
+            )
+        if self.writers % size == 0:
+            return None
+        why = "more than" if size > self.writers else "not a divisor of"
+        fits = [str(n) for n in range(1, self.writers + 1) if self.writers % n == 0]
+        return (
+            f"{size} writers per file is {why} the run's number of writers, "
+            f"{self.writers} ({self.writers_per_node} per node on {self.nodes} "
+            f"node(s)); with that number, writers_per_file can be {', '.join(fits)}"
+        )
 
     @property
     def tiles_per_node(self) -> int:
@@ -191,25 +235,32 @@ def history_record_gb(settings: RomsNamelistBase) -> float:
     return 4.0 * cells * (n3d * nz + n2d) / 1e9
 
 
-def writers_per_file(writers: int) -> int:
+def writers_per_file(writers: int, requested: int | None = None) -> int:
     """Writer ranks that write one output file together.
 
-    The model splits its writers into groups, one file per group at a time:
-    ``min(4, max(1, writers // 2))`` per group, lowered until it divides the
-    writers (``writer_groups`` in roms-marbl-gpu ``src/host/io_server.F90``,
-    v0.1.3-beta, without the ``ROMS_GPU_IO_GROUP`` override).
+    The model splits its writers into groups, one file per group at a time. A group
+    has `requested` writers (``ROMS_GPU_IO_GROUP``), kept between 1 and the number of
+    writers, or ``min(4, max(1, writers // 2))`` when that is not given; either is
+    lowered until it divides the writers (``writer_groups`` in roms-marbl-gpu
+    ``src/host/io_server.F90``, the same from v0.1.0-beta to 0.3.1).
 
     Parameters
     ----------
     writers
         Writer ranks in the whole job; ``0`` is taken as one, as the model does.
+    requested
+        The number asked for (`GpuRankLayout.writers_per_file`, which only accepts
+        one the model takes as it is); `None` for the model's own choice. A value in
+        the environment C-Star runs in is not looked at.
 
     Returns
     -------
     int
     """
     writers = max(writers, 1)
-    size = min(GPU_MAX_WRITERS_PER_GROUP, max(1, writers // 2))
+    if requested is None:
+        requested = min(GPU_MAX_WRITERS_PER_GROUP, max(1, writers // 2))
+    size = max(1, min(requested, writers))
     while writers % size:
         size -= 1
     return size

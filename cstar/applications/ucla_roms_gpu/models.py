@@ -88,6 +88,17 @@ class TilingParameterSet(ParameterSet):
     compute. One per node suits most runs; a large domain writing big history
     records may want more (C-Star warns when it judges the count too small)."""
 
+    writers_per_file: PositiveInt | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Writer ranks that write one output file together, each holding its share of
+    the file's variables. It must divide the run's writers
+    (`writers_per_node * nodes`). Omitted, the model decides: half of the writers,
+    at most 4, lowered until it divides them. A restart too large for the memory of
+    one writer's node needs more, on more than one node: with one writer on each of
+    2 nodes, the model gives a file one writer, and `writers_per_file: 2` shares it
+    between both."""
+
     @property
     def layout(self) -> GpuRankLayout:
         """The MPI rank layout of the run."""
@@ -95,6 +106,7 @@ class TilingParameterSet(ParameterSet):
             tiles=self.n_procs_x * self.n_procs_y,
             nodes=self.nodes,
             writers_per_node=self.writers_per_node,
+            writers_per_file=self.writers_per_file,
         )
 
     @property
@@ -107,7 +119,7 @@ class TilingParameterSet(ParameterSet):
 
     @model_validator(mode="after")
     def _validate_tiling(self) -> "TilingParameterSet":
-        """Reject a layout the GPU model would stop on.
+        """Reject a layout the GPU model would stop on or change.
 
         Named distinctly from `ParameterSet._model_validator` so the inherited
         locked/hash check is not shadowed and both validators run.
@@ -119,7 +131,7 @@ class TilingParameterSet(ParameterSet):
 class UclaRomsGpuBlueprint(Blueprint):
     """Blueprint schema for running a UCLA-ROMS simulation on GPUs with roms-marbl-gpu."""
 
-    schema_version: str = Field(default="2.0.1")
+    schema_version: str = Field(default="2.1.0")
     """The blueprint schema version."""
 
     application: str = Field(default=APP_NAME)
