@@ -136,6 +136,15 @@ every advection scheme and every release. :func:`gpu_passive_tracers` counts the
 Rule L, the rule is for the 0.17.0 vocabulary onward: v0.1.3-beta has the limit too,
 but a group C-Star does not read (``&passive_tracers``) can change its count.
 
+Rule N -- :func:`check_gpu_restart_size`: a tile of roms-marbl-gpu stages its restart
+record in one buffer whose size is a 32-bit integer, and a run with a larger tile stops
+when it writes its first restart. The size of the largest tile follows from the cuts the
+model makes, which :mod:`cstar.roms.gpu_tiles` works out, from the grid file's land mask
+unless the namelist sets them. The check also says when it cannot tell: the grid file is
+not there yet, or the model would move its cuts to fit a GPU's memory. A run with no
+writer ranks writes its restart without the buffer. For the 0.17.0 vocabulary onward,
+like Rules L and M.
+
 All are plain functions, not Pydantic ``model_validator``s -- they must not
 run on every model construction (old blueprints/tests would break), and Rules
 A and C need an explicit, caller-supplied set of active cppdefs to know which
@@ -160,15 +169,23 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Final
 
+from cstar.roms.gpu_tiles import (
+    GPU_STAGING_LIMIT,
+    CutSettings,
+    RestartLayout,
+    RestartRecord,
+    judge_restart,
+)
 from cstar.roms.namelist import (
     UCLA_ROMS_0_5_0,
     UCLA_ROMS_0_13_0,
     UCLA_ROMS_0_17_0,
     UCLA_ROMS_0_18_0,
+    GpuTileSettings,
     RomsNamelistBase,
     is_commit_hash,
     namelist_schema_release,
@@ -237,7 +254,7 @@ class NamelistConsistencyError(ValueError):
     ``"restart_period_divisible_by_dt"``, ``"averages_end_on_marbl_step"``,
     ``"file_name_lengths"``, ``"forcing_file_count"``, ``"gpu_features"``,
     ``"gpu_array_sizes"``, ``"gpu_record_sizes"``, ``"gpu_tracer_count"``,
-    ``"output_periods_divisible_by_dt"``, ``"marbl_step_ceiling"``, or
+    ``"gpu_restart_size"``, ``"output_periods_divisible_by_dt"``, ``"marbl_step_ceiling"``, or
     ``"output_written_in_window"``).
     ``"file_name_lengths"`` reports every offending key in one error, so its
     ``section`` may join several group names with ``", "`` and its ``keys`` may
@@ -2599,3 +2616,129 @@ def check_gpu_record_sizes(
             section=oversized[0].group,
             keys=oversized[0].keys,
         )
+
+
+def _gpu_run_writes_restart(
+    settings: RomsNamelistBase | Mapping[str, Any], seconds: float | None
+) -> bool:
+    """Whether a GPU run writes a restart: ``wrt_file_rst`` is on and the run reaches
+    the first record, one step before ``output_period_rst`` (``maybe_wrt_output`` in
+    ``src/host/his_io.F90``). A run of unknown length is taken to reach it.
+    """
+    if not _gpu_value(settings, "basic_output_settings", "wrt_file_rst"):
+        return False
+    if seconds is None:
+        return True
+    period = _gpu_value(settings, "basic_output_settings", "output_period_rst")
+    return seconds + _gpu_value(settings, "time_stepping", "dt") + 1e-8 >= period
+
+
+def _gpu_restart_layout(
+    settings: RomsNamelistBase | Mapping[str, Any], tiles: tuple[int, int]
+) -> RestartLayout | str:
+    """The grid, tiles, and restart record of a GPU run, or why they are not known."""
+    param = _section(settings, "param_settings")
+    size = [_section(param, key) for key in ("llm", "mmm", "nz")]
+    if not all(size):
+        return "the size of its grid is not known yet"
+    nx, ny, levels = (int(cells) for cells in size)
+    group = _section(settings, "tile_settings") or {}
+    try:
+        given = GpuTileSettings.model_validate(
+            group.model_dump() if isinstance(group, GpuTileSettings) else group
+        )
+    except ValueError as err:
+        return f"its tile_settings are not valid: {err}"
+    counts = gpu_passive_tracers(settings)
+    tracers = sum(count for _, count in counts)
+    return RestartLayout(
+        nx=nx,
+        ny=ny,
+        periodic_x=bool(_gpu_value(settings, "boundary_settings", "ew_periodic")),
+        periodic_y=bool(_gpu_value(settings, "boundary_settings", "ns_periodic")),
+        tiles_x=tiles[0],
+        tiles_y=tiles[1],
+        record=RestartRecord(
+            levels=levels,
+            tracers=tracers,
+            pressure_fluxes=bool(
+                _gpu_value(settings, "calc_pflx_settings", "calc_pflx")
+            ),
+        ),
+        cuts=CutSettings.of_run(
+            given, levels=levels, tracers=tracers, marbl=counts[0][1] > 0
+        ),
+    )
+
+
+def check_gpu_restart_size(
+    settings: RomsNamelistBase | Mapping[str, Any],
+    *,
+    schema: type[RomsNamelistBase],
+    tiles: tuple[int, int],
+    nodes: int,
+    writers: int,
+    grid: str | None,
+    seconds: float | None = None,
+    uncounted: str = "",
+) -> str:
+    """Raise ``NamelistConsistencyError`` if a tile's restart record is larger than
+    roms-marbl-gpu can stage (Rule N in the module docstring).
+
+    Parameters
+    ----------
+    settings
+        A complete namelist view, as for :func:`gpu_records`.
+    schema
+        The namelist schema of the pinned model release. The tracers of a release that
+        ``reads_cppdefs_opt`` (v0.1.3-beta) cannot be counted.
+    tiles
+        The number of tiles along x and along y.
+    nodes
+        The nodes of the run.
+    writers
+        Writer ranks of the job. With none, the restart is written without the buffer.
+    grid
+        The location of the grid file; None when an earlier step makes it.
+    seconds
+        How long the run is, in model time; None when not known. A run shorter than
+        its restart period writes no restart.
+    uncounted
+        Why ``settings`` does not count every tracer; empty when it does.
+
+    Returns
+    -------
+    str
+        Why the size could not be told; empty when every tile fits.
+
+    Raises
+    ------
+    NamelistConsistencyError
+        If the largest tile is over the limit. The error names the tile, its size, and
+        layouts that fit.
+    """
+    if writers == 0 or not _gpu_run_writes_restart(settings, seconds):
+        return ""
+    layout = _gpu_restart_layout(settings, tiles)
+    if isinstance(layout, str):
+        return layout
+    if schema.reads_cppdefs_opt:
+        uncounted = "C-Star cannot count the tracers of releases before 0.2.0"
+    if uncounted:
+        most = replace(layout.record, tracers=GPU_MAX_PASSIVE_TRACERS)
+        if replace(layout, record=most).fits_with_any_cuts:
+            return ""
+        # those counted are the fewest the run has
+        if schema.reads_cppdefs_opt or layout.least_numbers <= GPU_STAGING_LIMIT:
+            return uncounted
+        grid = None
+    verdict = judge_restart(layout, nodes=nodes, grid=grid)
+    if verdict.problem:
+        more = f"\nIt has more tracers than counted here: {uncounted}."
+        raise NamelistConsistencyError(
+            verdict.problem + (more if uncounted else ""),
+            rule="gpu_restart_size",
+            section="tile_settings",
+            keys=("tile_balance", "tile_xcut", "tile_ycut"),
+        )
+    return verdict.unknown
