@@ -141,7 +141,8 @@ record in one buffer whose size is a 32-bit integer, and a run with a larger til
 when it writes its first restart. The size of the largest tile follows from the cuts the
 model makes, which :mod:`cstar.roms.gpu_tiles` works out, from the grid file's land mask
 unless the namelist sets them. The check also says when it cannot tell: the grid file is
-not there yet, or the model would move its cuts to fit a GPU's memory. A run with no
+not there yet, the length of the run is not known, or the model would move its cuts to
+fit a GPU's memory. A run with no
 writer ranks writes its restart without the buffer. For the 0.17.0 vocabulary onward,
 like Rules L and M.
 
@@ -2625,8 +2626,7 @@ def _gpu_run_writes_restart(
 ) -> bool:
     """Whether a GPU run writes a restart: ``wrt_file_rst`` is on and the run reaches
     the first record, one step before ``output_period_rst`` (``maybe_wrt_output`` in
-    ``src/host/his_io.F90``). A run of unknown length or time step is taken to reach
-    it.
+    ``src/host/his_io.F90``). A run of unknown length or time step may reach it.
     """
     if not _gpu_value(settings, "basic_output_settings", "wrt_file_rst"):
         return False
@@ -2706,7 +2706,7 @@ def check_gpu_restart_size(
         The location of the grid file; None when it is yet to be made.
     seconds
         How long the run is, in model time; None when not known. A run shorter than
-        its restart period writes no restart.
+        its restart period writes no restart, so one of unknown length is not refused.
     uncounted
         Why ``settings`` does not count every tracer; empty when it does.
 
@@ -2737,6 +2737,9 @@ def check_gpu_restart_size(
             return uncounted
         grid = None
     verdict = judge_restart(layout, nodes=nodes, grid=grid)
+    if verdict.problem and seconds is None:
+        too_large = verdict.problem.splitlines()[0]
+        return f"its length is not known, and if it reaches a restart: {too_large}"
     if verdict.problem:
         more = f"\nIt has more tracers than counted here: {uncounted}."
         raise NamelistConsistencyError(

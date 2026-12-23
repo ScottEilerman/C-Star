@@ -388,6 +388,10 @@ class WetGrid:
     def _cost(self, weight: float) -> Any:
         """Return the cost of the first i columns and j rows, with land at `weight`.
         The last one is kept: every tiling that is tried starts from the same weight.
+
+        The model adds the cost up cell by cell, so that where two cuts cost the same,
+        its rounding can choose the other one. Of 11,000 random masks 4 were cut
+        differently, all on grids of a few dozen cells.
         """
         import numpy as np
 
@@ -546,7 +550,9 @@ def _share(numbers: int) -> str:
 def _with_more_tiles(
     layout: RestartLayout, wet: WetGrid | None, nodes: int
 ) -> Iterator[str]:
-    """Name, along each axis, the fewest tiles that fit and spread over the nodes."""
+    """Name, along each axis, the fewest tiles that fit and spread over the nodes, with
+    the GPUs they take. Whether a node has as many is not known here.
+    """
 
     def more_than(tiles: int, cells: int) -> range:
         most = min(GPU_MAX_TILE_CUTS, cells // GPU_MIN_TILE_WIDTH)
@@ -567,7 +573,11 @@ def _with_more_tiles(
             except TilesUnknownError:
                 continue
             if numbers <= GPU_STAGING_LIMIT:
-                yield f"{more.tiles_x} x {more.tiles_y} ({_share(numbers)} of the limit)"
+                yield (
+                    f"{more.tiles_x} x {more.tiles_y} on "
+                    f"{more.tiles_x * more.tiles_y} GPUs ({_share(numbers)} of the "
+                    "limit)"
+                )
                 break
 
 
@@ -615,7 +625,10 @@ def _problem(
     even = replace(layout, cuts=replace(layout.cuts, balance="uniform"))
     if more := " or ".join(_with_more_tiles(layout if wet else even, wet, nodes)):
         how = "" if wet else ", with tile_settings tile_balance: uniform"
-        lines.append(f"More tiles (tiling n_procs_x x n_procs_y) fit: {more}{how}.")
+        lines.append(
+            f"More tiles (tiling n_procs_x x n_procs_y) fit: {more}{how}. Raise the "
+            "nodes if a node has fewer GPUs than its share."
+        )
     even_cuts = tile_cuts(even, None)
     *_, numbers = even.largest(even_cuts)
     if numbers <= GPU_STAGING_LIMIT and even_cuts != cuts:
@@ -695,17 +708,17 @@ def judge_restart(
     if layout.fits_with_any_cuts:
         return RestartVerdict()
     path, version, no_mask = None, (0, 0), ""
-    if layout.cuts.balance == "wet":
-        if grid is None:
-            no_mask = (
-                "its tiles follow the land mask of a grid file that is yet to be made"
-            )
-        elif (file := Path(grid.removeprefix("file://")).expanduser()).is_file():
+    if layout.cuts.balance == "wet" and grid is None:
+        no_mask = "its tiles follow the land mask of a grid file that is yet to be made"
+    elif layout.cuts.balance == "wet" and grid is not None:
+        file = Path(grid.removeprefix("file://")).expanduser()
+        try:
             stat = file.stat()
-            path, version = file, (stat.st_mtime_ns, stat.st_size)
-        else:
+        except OSError:
             no_mask = (
                 f"its tiles follow the land mask of {grid}, which is not on this "
-                "machine"
+                "machine or cannot be read"
             )
+        else:
+            path, version = file, (stat.st_mtime_ns, stat.st_size)
     return _judged(layout, nodes, path, version, no_mask)

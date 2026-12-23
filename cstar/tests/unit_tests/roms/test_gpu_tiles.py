@@ -131,6 +131,31 @@ def test_land_weight_is_raised_to_meet_a_limit(limit: dict[str, float]) -> None:
     assert WetGrid(_east_wet()).cuts(2, 1, _settings(**limit)).x == (0, 14, 24)
 
 
+def test_wet_cuts_equal_those_of_the_model(tmp_path: Path) -> None:
+    """The cuts the model's own routine gives (roms-marbl-gpu 0.3.1, compiled with
+    gfortran) for a sea with a slanted coast and rows of islands, where the weight is
+    raised and the cuts move more than once.
+    """
+    x, y = np.meshgrid(np.arange(60), np.arange(48), indexing="ij")
+    wet = (4 * y > 3 * x) & ((x + 2 * y) % 11 > 1)
+
+    read = read_wet_grid(Path(_grid_file(tmp_path / "grid.nc", wet)), 60, 48)
+
+    assert read is not None
+    cuts = read.cuts(3, 4, _settings(land_weight=0.1, max_cells_ratio=1.5))
+    assert cuts == TileCuts((0, 18, 39, 60), (0, 14, 26, 37, 48))
+
+
+def test_the_mask_is_read_without_the_boundary_points(tmp_path: Path) -> None:
+    """Every interior cell is at its own place, by x, then y."""
+    wet = np.random.default_rng(1).random((20, 13)) < 0.5
+
+    read = read_wet_grid(Path(_grid_file(tmp_path / "grid.nc", wet)), 20, 13)
+
+    assert read is not None
+    np.testing.assert_array_equal(read._count, WetGrid(wet)._count)
+
+
 def test_a_limit_no_cuts_meet_ends_with_equal_cells() -> None:
     """The model stops raising the weight at 1, where land costs what water does."""
     cuts = WetGrid(_east_wet()).cuts(2, 1, _settings(max_memory_gb=1e-9, cell_kb=1.0))
@@ -319,7 +344,10 @@ def test_the_problem_proposes_what_fits(tmp_path: Path) -> None:
 
     # 66 to share: with three and four tiles the left one keeps 76 and 71 columns, and
     # with five 68 (6 + 8 = 14, which leaves 13 for each of the others)
-    assert "fit: 5 x 1 (0.972 of the limit) or 2 x 2 (0.620 of the limit)." in problem
+    assert (
+        "fit: 5 x 1 on 5 GPUs (0.972 of the limit) or 2 x 2 on 4 GPUs (0.620 of the "
+        "limit). Raise the nodes"
+    ) in problem
     assert (
         "namelist_overrides: {tile_settings: {tile_balance: explicit, tile_xcut: [60]}}"
     ) in problem
@@ -332,9 +360,9 @@ def test_proposed_tiles_spread_over_the_nodes() -> None:
     alone = judge_restart(layout, nodes=1, grid=None).problem
     shared = judge_restart(layout, nodes=2, grid=None).problem
 
-    assert "3 x 1 (" in alone
-    assert "4 x 1 (" in shared
-    assert "3 x 1 (" not in shared
+    assert "3 x 1 on 3 GPUs (" in alone
+    assert "4 x 1 on 4 GPUs (" in shared
+    assert "3 x 1 on" not in shared
 
 
 @pytest.mark.parametrize("grid", [None, "/away/grid.nc", "https://example.com/grid.nc"])
@@ -352,6 +380,21 @@ def test_an_absent_grid_file_leaves_only_what_holds_for_any_cuts(
     assert (grid or "yet to be made") in may_fit.unknown
     assert "wherever the grid is cut" in never_fits.problem
     assert always_fits.problem == always_fits.unknown == ""
+
+
+def test_a_grid_file_that_may_not_be_read_is_not_judged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folder of someone else's is a reason, not a crash."""
+
+    def refuse(self: Path, **_: Any) -> None:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "stat", refuse)
+
+    verdict = judge_restart(_layout((120, 46), (2, 1)), nodes=1, grid="/theirs/g.nc")
+
+    assert "/theirs/g.nc, which is not on this machine or cannot be" in verdict.unknown
 
 
 def test_an_absent_grid_file_does_not_matter_to_other_cuts() -> None:

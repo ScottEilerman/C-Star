@@ -14,7 +14,9 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
+import xarray as xr
 
 from cstar.roms.namelist import (
     RomsGpuNamelistV0_2_0,
@@ -1427,6 +1429,7 @@ def _restart_check(settings, schema=V0_3_1, **run) -> str:
         "nodes": 1,
         "writers": 1,
         "grid": None,
+        "seconds": 86400.0,
     }
     return check_gpu_restart_size(settings, schema=schema, **(arguments | run))
 
@@ -1498,11 +1501,37 @@ def test_a_run_that_stages_no_restart_is_not_refused(change, run):
     assert _restart_check(settings, **run) == ""
 
 
-@pytest.mark.parametrize("seconds", [None, 86400.0 - 600.0, 86400.0])
+@pytest.mark.parametrize("seconds", [86400.0 - 600.0, 86400.0])
 def test_a_run_that_reaches_a_restart_is_refused(seconds):
-    """Also one that ends a step before the restart is due, or of unknown length."""
+    """Also one that ends a step before the restart is due."""
     with pytest.raises(NamelistConsistencyError, match="first restart"):
         _restart_check(_restart(nt_passive=100), seconds=seconds)
+
+
+def test_a_run_of_unknown_length_is_not_refused():
+    """It may end before its first restart; one that fits needs no length."""
+    unknown = _restart_check(_restart(nt_passive=100), seconds=None)
+
+    assert unknown.startswith("its length is not known, and if it reaches a restart")
+    assert "of the limit" in unknown
+    assert _restart_check(_restart(nz=100), seconds=None) == ""
+
+
+def test_marbl_tracers_take_twice_the_memory(tmp_path):
+    """The model holds them in 8 bytes, which can move the ``wet`` cuts: a tile of
+    2,500 wet cells with 112 tracers needs 40.2 GB with MARBL and 23.5 without.
+    """
+    grid = tmp_path / "grid.nc"
+    mask = (("eta_rho", "xi_rho"), np.ones((52, 102)))
+    xr.Dataset({"mask_rho": mask}).to_netcdf(grid)
+    marbl = _merge(
+        _restart(nt_bgc=32, nt_cdr_oae=40),
+        {"marbl_biogeochemistry_settings": {"use_marbl": True}},
+    )
+    run = {"tiles": (2, 1), "grid": str(grid)}
+
+    assert _restart_check(_restart(nt_cdr_oae=40, nt_passive=32), **run) == ""
+    assert "it estimates 40.2 GB" in _restart_check(marbl, **run)
 
 
 def test_a_run_of_unknown_time_step_is_taken_to_reach_a_restart():

@@ -4,9 +4,8 @@ The model finds these only once it runs, after the build and the queue: a featur
 does not have, more tracers than it advects, an output record with more variables
 than its writer holds, a tile too large to write its restart, more forcing files than it
 reads, and carbonate sensitivities that do not span the run. The first three follow from
-the namelist (:func:`namelist_problems`), and the restart also from the grid file's land
-mask (:func:`restart_problems`); the others also need the run window and what other steps
-write, so they are checked against the workplan (:func:`workplan_findings`).
+the namelist (:func:`namelist_problems`); the others also need the run window and what
+other steps write, so they are checked against the workplan (:func:`workplan_findings`).
 """
 
 import typing as t
@@ -300,28 +299,8 @@ def settings_warnings(settings: _Settings) -> list[str]:
     ]
 
 
-def _blueprint_restart_problems(
-    blueprint: UclaRomsGpuBlueprint, settings: _Settings
-) -> list[str]:
-    """Check the restart of a blueprint's own namelist, over its own dates."""
-    overrides = blueprint.namelist_overrides
-    dates = blueprint.runtime_params
-    seconds = (dates.end_date - dates.start_date).total_seconds()
-    if "ntimes" in overrides.get("time_stepping", {}):
-        stepping = settings["time_stepping"]
-        seconds = stepping["ntimes"] * stepping["dt"]
-    named = overrides.get("grid_settings", {}).get("grdname")
-    return restart_problems(
-        settings,
-        blueprint.namelist_schema,
-        blueprint.tiling,
-        grid=str(named or blueprint.grid.data[0].location),
-        seconds=seconds,
-    )
-
-
 def blueprint_findings(blueprint: UclaRomsGpuBlueprint) -> tuple[list[str], list[str]]:
-    """Check a blueprint's own namelist, and its restart against its grid file.
+    """Check a blueprint's own namelist.
 
     Parameters
     ----------
@@ -331,15 +310,15 @@ def blueprint_findings(blueprint: UclaRomsGpuBlueprint) -> tuple[list[str], list
     Returns
     -------
     tuple[list[str], list[str]]
-        The problems and the warnings. A namelist or a grid file that cannot be read
-        here is a warning: the same checks run when the step starts.
+        The problems and the warnings. A namelist that cannot be read here is a
+        warning: the same checks run when the step starts.
     """
     try:
         settings = blueprint_settings(blueprint)
     except InvalidNamelistError as err:
         return [str(err)], []
     except PlanUnknownError as err:
-        what = f"{_FEATURES}; {_TRACERS}; {_RECORDS}; {_RESTART}"
+        what = f"{_FEATURES}; {_TRACERS}; {_RECORDS}"
         return [], [_unchecked(what, err)]
     schema = blueprint.namelist_schema
     writers = blueprint.tiling.layout.writers
@@ -350,12 +329,7 @@ def blueprint_findings(blueprint: UclaRomsGpuBlueprint) -> tuple[list[str], list
             "in groups C-Star does not read"
         )
         warnings.append(_unchecked(f"{_TRACERS}; {_RECORDS}", why))
-    problems = namelist_problems(settings, schema, writers=writers)
-    try:
-        problems += _blueprint_restart_problems(blueprint, settings)
-    except PlanUnknownError as err:
-        warnings.append(_unchecked(_RESTART, err))
-    return problems, warnings
+    return namelist_problems(settings, schema, writers=writers), warnings
 
 
 def _unchecked(what: str, why: object) -> str:
@@ -403,8 +377,8 @@ def _deferred_tracer_problems(run: PlannedRun) -> list[str]:
     return problems
 
 
-def _deferred_tiling(run: PlannedRun) -> TilingParameterSet:
-    """Return the tiling of a step whose blueprint is yet to be written."""
+def _planned_tiling(run: PlannedRun) -> TilingParameterSet:
+    """Return the tiling of a step, which a deferred one may not have yet."""
     if not (tiling := run.blueprint.get("tiling")):
         msg = "the blueprint it will get does not fix the tiling"
         raise PlanUnknownError(msg)
@@ -419,7 +393,7 @@ def _deferred_record_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
     """Check the output records of a step whose blueprint is yet to be written."""
     if run.uncounted_tracers:
         raise PlanUnknownError(run.uncounted_tracers)
-    writers = _deferred_tiling(run).layout.writers
+    writers = _planned_tiling(run).layout.writers
     return (
         record_problems(run.settings, run.schema, writers=writers),
         settings_warnings(run.settings),
@@ -427,20 +401,24 @@ def _deferred_record_findings(run: PlannedRun) -> tuple[list[str], list[str]]:
 
 
 def _named_grid(blueprint: Mapping[str, t.Any]) -> str | None:
-    """Return the grid file of a blueprint that is yet to be written: one that the
-    producer was given, or that a step's overrides name. `None` when there is none.
+    """Return the grid file a run will read: the one its namelist overrides name, else
+    the blueprint's. `None` when a producer is yet to make it.
     """
+    overrides = blueprint.get("namelist_overrides") or {}
+    if named := (overrides.get("grid_settings") or {}).get("grdname"):
+        return str(named)
     try:
         return str(blueprint["grid"]["data"][0]["location"])
     except (KeyError, IndexError, TypeError):
         return None
 
 
-def _deferred_restart_problems(run: PlannedRun) -> list[str]:
-    """Check the restart of a step whose blueprint is yet to be written."""
+def _planned_restart_problems(run: PlannedRun) -> list[str]:
+    """Check the restart of a step, over the run it will make: one that continues
+    another starts at that one's last restart, not on its blueprint's start date.
+    """
     if not run.group("basic_output_settings").get("wrt_file_rst"):
         return []
-    named = run.group("grid_settings").get("grdname")
     try:
         seconds = run.seconds
     except PlanUnknownError:
@@ -448,8 +426,8 @@ def _deferred_restart_problems(run: PlannedRun) -> list[str]:
     return restart_problems(
         run.settings,
         run.schema,
-        _deferred_tiling(run),
-        grid=str(named) if named else _named_grid(run.blueprint),
+        _planned_tiling(run),
+        grid=_named_grid(run.blueprint),
         seconds=seconds,
         uncounted=run.uncounted_tracers,
     )
@@ -711,11 +689,10 @@ def workplan_findings(workplan: LiveWorkplan) -> list[StepFindings]:
                     lambda planned: (_deferred_tracer_problems(planned), []),
                 ),
                 (_RECORDS, _deferred_record_findings),
-                (
-                    _RESTART,
-                    lambda planned: (_deferred_restart_problems(planned), []),
-                ),
             ]
+        checks.append(
+            (_RESTART, lambda planned: (_planned_restart_problems(planned), []))
+        )
         for what, check in checks:
             try:
                 found, noted = check(run)
