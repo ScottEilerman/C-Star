@@ -185,6 +185,15 @@ run's restart file.
   declares the optional ``$schema`` key that names the schema a blueprint follows.
 
 
+Repeat Year Blueprint
+~~~~~~~~~~~~~~~~~~~~~
+
+The `repeat_year` blueprint copies one year of a run's carbonate sensitivity
+files to later years.
+
+- :download:`Repeat Year Blueprint Schema v1.0.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/repeat_year/repeat_year_schema.1.0.0.json>`
+
+
 Upscaler Blueprint
 ~~~~~~~~~~~~~~~~~~
 

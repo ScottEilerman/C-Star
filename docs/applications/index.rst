@@ -27,6 +27,10 @@ applications that ship with C-Star are:
    run's restart into initial conditions for a child grid, the second turns a
    child's boundary fluxes into carbon dioxide removal forcing for the parent.
    See :doc:`transformations/index`.
+``repeat_year``
+   Copies one year of a run's carbonate sensitivities to later years, for a
+   CDR-LiTE run that is longer than the run that wrote them. See
+   :doc:`transformations/repeat_year`.
 ``cdr_metrics`` and ``plotter``
    Analyses of a run's output: the CO2 uptake and efficiency of a carbon
    dioxide removal release, and a small plotting demonstration. See

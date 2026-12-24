@@ -23,6 +23,7 @@ from cstar.applications.hello_world import HelloWorldBlueprint
 from cstar.applications.nest_ic import NestIcBlueprint
 from cstar.applications.ocean_metrics import OceanMetricsBlueprint
 from cstar.applications.plotter import PlotterBlueprint
+from cstar.applications.repeat_year import RepeatYearBlueprint
 from cstar.applications.ucla_roms.models import UclaRomsBlueprint
 from cstar.applications.ucla_roms_gpu.models import UclaRomsGpuBlueprint
 from cstar.applications.upscaler import UpscalerBlueprint
@@ -181,6 +182,17 @@ def _compress(tmp_path: Path) -> Blueprint:
     )
 
 
+def _repeat_year(tmp_path: Path) -> Blueprint:
+    return RepeatYearBlueprint(
+        name="test-repeat-year",
+        description="A test repeat_year blueprint.",
+        working_dir=tmp_path / "work",
+        sources=[tmp_path / "control"],
+        source_year=2014,
+        years=[2015, 2016],
+    )
+
+
 FACTORIES: dict[str, Callable[[Path], Blueprint]] = {
     "plotter": _plotter,
     "ucla_roms": _ucla_roms,
@@ -192,6 +204,7 @@ FACTORIES: dict[str, Callable[[Path], Blueprint]] = {
     "carbonate_process_model": _carbonate_process_model,
     "ocean_metrics": _ocean_metrics,
     "compress": _compress,
+    "repeat_year": _repeat_year,
 }
 """Factories building a minimal valid blueprint at its current schema version."""
 
