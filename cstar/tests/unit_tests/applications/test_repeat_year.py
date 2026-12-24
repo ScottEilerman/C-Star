@@ -647,6 +647,25 @@ def test_a_wrong_copy_never_gets_its_name(
     assert not list((tmp_path / "work" / "output").glob("*.nc"))
 
 
+def test_a_missing_time_stays_missing(tmp_path: Path) -> None:
+    """A fill value small enough that adding to it would change it."""
+    start, end = datetime(2014, 1, 1), datetime(2015, 1, 1)
+
+    def small_fill(ds: netCDF4.Dataset) -> None:
+        ds.renameVariable("avg_begin_time", "unused")
+        var = ds.createVariable("avg_begin_time", "f8", ("time",), fill_value=-999.0)
+        var.units = "seconds"
+        var[:] = np.full(len(ds.dimensions["time"]), -999.0)
+
+    path = _write(
+        _name(tmp_path / "in", start), _segment_times(start, end), edit=small_fill
+    )
+
+    written = _run(_blueprint(tmp_path, sources=[path], years=[2015]))
+
+    assert {r["avg_begin_time"] for r in _records(written)} == {-999.0}
+
+
 def test_compression_keeps_the_sensitivities_exact() -> None:
     protected = get_application("repeat_year").protected_variables()
 
