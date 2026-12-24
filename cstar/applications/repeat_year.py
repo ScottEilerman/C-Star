@@ -199,8 +199,15 @@ def _find_files(sources: Sequence[Path]) -> list[CarbonateSensitivityFile]:
             else:
                 msg = f"no file or folder at source {source}"
                 raise CstarError(msg)
-        except (FileNotFoundError, ValueError) as err:
+        except FileNotFoundError as err:
             raise CstarError(str(err)) from err
+        except ValueError as err:  # a file name the pattern or the date refuses
+            msg = (
+                f"{source} is not, or holds a file that is not, a whole "
+                f"{CarbonateSensitivityFile.LABEL} file named "
+                f"<base>{CarbonateSensitivityFile.SUFFIX}.<14-digit timestamp>.nc: {err}"
+            )
+            raise CstarError(msg) from err
     for file in files:
         if file.is_partitioned:
             msg = f"{file.path} is not a whole {CarbonateSensitivityFile.LABEL} file"

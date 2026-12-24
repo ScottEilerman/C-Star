@@ -587,6 +587,27 @@ def test_refuses_a_piece_of_a_partitioned_file(tmp_path: Path) -> None:
     _refused(tmp_path, [path], str(path), "not a whole")
 
 
+@pytest.mark.parametrize(
+    ("name", "in_folder"),
+    [
+        ("toy_cdrgas.20149999000000.nc", False),
+        ("toy_cdrgas.20149999000000.nc", True),
+        ("toy_cdrgas.2014.nc", False),
+        ("toy_cdrgas.2014.nc", True),
+        ("toy_cdrgas.20140101000000.nc4", False),
+    ],
+)
+def test_a_refused_file_name_is_told_with_its_path(
+    tmp_path: Path, name: str, in_folder: bool
+) -> None:
+    folder = tmp_path / "source"
+    folder.mkdir()
+    (folder / name).write_bytes(b"")
+    source = folder if in_folder else folder / name
+
+    _refused(tmp_path, [source], f"{source} is not", "14-digit timestamp")
+
+
 def test_a_run_stopped_while_writing_leaves_no_copy(tmp_path: Path) -> None:
     folders = _control(tmp_path)
     real = repeat_year._Sources.value
