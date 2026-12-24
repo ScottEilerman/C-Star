@@ -113,7 +113,8 @@ files only when the producing run has MARBL enabled and its namelist sets
 ``do_cdr_gas_exch_output`` to true (``cdr_gas_exch_output_settings`` in the
 blueprint's ``namelist_overrides``; ``cdr_gas_exch_output`` in a forge output
 spec), so the step the directive reads from must be a UCLA-ROMS run with MARBL and
-that option on. The files found there replace any ``forcing.carbonate_sensitivity``
+that option on, or a :ref:`repeat_year <repeat-year>` step that copies the files
+of one. The files found there replace any ``forcing.carbonate_sensitivity``
 entries already in the blueprint.
 
 .. code-block:: yaml

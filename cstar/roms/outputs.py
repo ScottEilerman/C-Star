@@ -692,6 +692,16 @@ class TimestampedOutputFile(BaseModel):
         return self._ts
 
     @property
+    def base(self) -> str:
+        """Return the file's path up to its suffix.
+
+        Returns
+        -------
+        str
+        """
+        return self._base
+
+    @property
     def is_partitioned(self) -> bool:
         """Return `True` if the file belongs to a partitioned dataset.
 

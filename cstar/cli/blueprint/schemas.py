@@ -84,6 +84,7 @@ def all_applications() -> list[str]:
         "carbonate_process_model",
         "ocean_metrics",
         "compress",
+        "repeat_year",
     ]
 
 

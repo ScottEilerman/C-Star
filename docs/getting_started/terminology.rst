@@ -18,8 +18,8 @@ Applications and blueprints
         files and settings for a simulation and writes the UCLA-ROMS
         blueprint that runs it.
 
-      Smaller applications (``nest_ic``, ``upscaler``, ``cdr_metrics``,
-      ``plotter``, ``hello_world``) support nesting and CDR workflows and
+      Smaller applications (``nest_ic``, ``upscaler``, ``repeat_year``,
+      ``cdr_metrics``, ``plotter``, ``hello_world``) support nesting and CDR workflows and
       serve as examples for :doc:`writing your own <../developers/custom_applications>`.
       See :doc:`../applications/index`.
 
