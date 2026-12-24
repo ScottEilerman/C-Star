@@ -6,9 +6,9 @@ year again. ucla-roms repeats a series only with one fixed length, which drifts
 by a day at a leap year, so this application writes dated copies.
 """
 
+import calendar
 import contextlib
 import os
-import re
 import statistics
 import typing as t
 from collections.abc import Iterator, Sequence
@@ -39,7 +39,7 @@ from cstar.roms.input_dataset import (
     CARBONATE_SENSITIVITY_VARIABLES,
     read_model_reference_date,
 )
-from cstar.roms.outputs import CarbonateSensitivityFile
+from cstar.roms.outputs import TIMESTAMP_GLOB, CarbonateSensitivityFile
 
 APP_NAME: t.Final[str] = "repeat_year"
 """The unique identifier for the repeat_year application type."""
@@ -184,31 +184,26 @@ class _Sources:
         self._ds = self._path = None
 
 
-def _find_files(sources: Sequence[Path]) -> list[Path]:
+def _find_files(sources: Sequence[Path]) -> list[CarbonateSensitivityFile]:
     """The `_cdrgas` files of the sources, in the order given."""
     # deferred: the resolver imports much of Forge
     from cstar.applications.forge.resolve import find_carbonate_sensitivity_files
 
-    files: list[Path] = []
+    files: list[CarbonateSensitivityFile] = []
     for source in sources:
-        if source.is_dir():
-            try:
-                found = find_carbonate_sensitivity_files(source)
-            except (FileNotFoundError, ValueError) as err:
-                raise CstarError(str(err)) from err
-            files.extend(f.path for f in found)
-        elif source.is_file():
-            files.append(source)
-        else:
-            msg = f"no file or folder at source {source}"
-            raise CstarError(msg)
-    for path in files:
-        match = re.match(CarbonateSensitivityFile.PATTERN, path.name)
-        if match is None or match.group(3) is not None:
-            msg = (
-                f"{path} is not a whole {CarbonateSensitivityFile.LABEL} file, named "
-                f"<base>{CarbonateSensitivityFile.SUFFIX}.<14-digit timestamp>.nc"
-            )
+        try:
+            if source.is_dir():
+                files.extend(find_carbonate_sensitivity_files(source))
+            elif source.is_file():
+                files.append(CarbonateSensitivityFile(path=source))
+            else:
+                msg = f"no file or folder at source {source}"
+                raise CstarError(msg)
+        except (FileNotFoundError, ValueError) as err:
+            raise CstarError(str(err)) from err
+    for file in files:
+        if file.is_partitioned:
+            msg = f"{file.path} is not a whole {CarbonateSensitivityFile.LABEL} file"
             raise CstarError(msg)
     return files
 
@@ -256,6 +251,14 @@ def _scan(path: Path) -> tuple[_Layout, list[_Record]]:
         variables: dict[str, tuple[str, tuple[str, ...], str]] = {}
         for name, var in ds.variables.items():
             on_time = "time" in var.dimensions
+            if name in _TIME_VARIABLES and var.dimensions != ("time",):
+                msg = f"{path}: {name} is not on `time` alone: {var.dimensions}"
+                raise CstarError(msg)
+            if name == "time" or (
+                on_time and name.endswith("_time") and name not in _TIME_VARIABLES
+            ):
+                msg = f"{path}: {name} is a time variable this application cannot move"
+                raise CstarError(msg)
             if on_time and var.dimensions[0] != "time":
                 msg = f"{path}: {name} does not have `time` as its first dimension"
                 raise CstarError(msg)
@@ -265,12 +268,8 @@ def _scan(path: Path) -> tuple[_Layout, list[_Record]]:
             if not on_time:
                 continue
             units = str(getattr(var, "units", ""))
-            if name in _TIME_VARIABLES:
-                if var.dimensions != ("time",) or units not in _UNITS_PER_DAY:
-                    msg = f"{path}: {name} is not a time in seconds or days: {units!r}"
-                    raise CstarError(msg)
-            elif name.endswith("_time"):
-                msg = f"{path}: {name} is a time variable this application cannot move"
+            if name in _TIME_VARIABLES and units not in _UNITS_PER_DAY:
+                msg = f"{path}: {name} is not a time in seconds or days: {units!r}"
                 raise CstarError(msg)
             variables[name] = (str(var.dtype), var.dimensions, units)
 
@@ -433,7 +432,7 @@ def _copy_dates(
     list[tuple[timedelta, _Record]]
         The whole number of days each record moves by, in the order of the copy.
     """
-    leap = [_is_leap(y) for y in (source_year, year)]
+    leap = [calendar.isleap(y) for y in (source_year, year)]
     end = datetime(source_year + 1, 1, 1)
     moves: list[tuple[timedelta, _Record]] = []
     for record in records:
@@ -448,11 +447,6 @@ def _copy_dates(
             leap_day = datetime(year, 2, 29).date()
             moves.append((leap_day - when.date(), record))
     return sorted(moves, key=lambda move: move[1].when + move[0])
-
-
-def _is_leap(year: int) -> bool:
-    """Whether a year has a 29 February."""
-    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
 
 
 def _moved(value: np.ndarray, var: netCDF4.Variable, days: int) -> np.ndarray:
@@ -547,7 +541,7 @@ def _check_copy(
     ------
     CstarError
         If its times do not strictly increase, or a record differs from its
-        source in a sensitivity.
+        source in a sensitivity, or in a time by other than its move.
     """
     with contextlib.closing(_open(path)) as copy, _reading(path):
         for name in (_TIME, _ALK_TIME):
@@ -555,7 +549,19 @@ def _check_copy(
             if len(times) != len(moves) or not np.all(np.diff(times) > 0):
                 msg = f"{path}: {name} does not hold {len(moves)} increasing times"
                 raise CstarError(msg)
-        for position, (_, record) in enumerate(moves):
+        for position, (shift, record) in enumerate(moves):
+            for name in (_TIME, _ALK_TIME):
+                source = sources.value(record, name)
+                units = sources.dataset(record.path)[name].units
+                moved = source + source.dtype.type(
+                    (shift // _DAY) * _UNITS_PER_DAY[units]
+                )
+                if copy[name][position] != moved:
+                    msg = (
+                        f"{path}: {name} of record {position} is not {record.when} "
+                        f"of {record.path} moved by {shift // _DAY} days"
+                    )
+                    raise CstarError(msg)
             for name in _FIELDS:
                 written = np.asarray(copy[name][position])
                 source = sources.value(record, name)
@@ -604,7 +610,7 @@ class RepeatYearRunner(BlueprintRunner[RepeatYearBlueprint]):
         blueprint = self.blueprint
         source_year = blueprint.source_year
         files = _find_files(blueprint.sources)
-        layout, chosen = _source_year(files, source_year)
+        layout, chosen = _source_year([f.path for f in files], source_year)
         _require_whole(chosen.records, source_year)
         log.info(
             "Source year %d: %d records. Left out %d with the time of an earlier "
@@ -616,35 +622,73 @@ class RepeatYearRunner(BlueprintRunner[RepeatYearBlueprint]):
         )
 
         output_dir = JobFileSystemManager(blueprint.effective_working_dir).output_dir
-        output_dir.mkdir(parents=True, exist_ok=True)
+        end = datetime(source_year + 1, 1, 1)
+        if (final := chosen.records[-1].when) != end:
+            log.warning(
+                "The source year %d ends at %s, not at %s: the copy of each year ends "
+                "that much early, and a run that ends on 1 January is refused at its "
+                "start.",
+                source_year,
+                final,
+                end,
+            )
         used = dict.fromkeys(record.path for record in chosen.records)
-        match = re.match(CarbonateSensitivityFile.PATTERN, next(iter(used)).name)
-        assert match is not None
-        base = match.group(1)
+        named = next(f for f in files if f.path in used)
+        base = Path(named.base).name
+
+        planned = []
+        for year in blueprint.years:
+            moves = _copy_dates(chosen.records, source_year, year)
+            shift, first = moves[0]
+            path = CarbonateSensitivityFile.from_parts(
+                base, first.when + shift, directory=output_dir
+            ).path
+            planned.append((year, path, moves))
+        _refuse_other_copies(output_dir, [path for _, path, _ in planned])
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         written = []
         sources = _Sources()
         try:
-            for year in blueprint.years:
-                moves = _copy_dates(chosen.records, source_year, year)
-                shift, first = moves[0]
-                stamp = (first.when + shift).strftime(CarbonateSensitivityFile.FMT_TS)
-                name = f"{base}{CarbonateSensitivityFile.SUFFIX}.{stamp}.nc"
-                path = output_dir / name
-                partial = output_dir / (name + PARTIAL_SUFFIX)
+            for year, path, moves in planned:
+                partial = path.with_name(path.name + PARTIAL_SUFFIX)
                 attrs = {
                     "repeated_from_year": source_year,
                     "repeated_source_files": ", ".join(str(p) for p in used),
                     "repeated_by": f"cstar-ocean {cstar.__version__}",
                 }
-                _write_copy(partial, moves, layout, sources, attrs)
-                _check_copy(partial, moves, sources)
-                os.replace(partial, path)
+                try:
+                    _write_copy(partial, moves, layout, sources, attrs)
+                    _check_copy(partial, moves, sources)
+                    os.replace(partial, path)
+                except (OSError, RuntimeError) as err:
+                    msg = f"{partial} cannot be written: {err}"
+                    raise CstarError(msg) from err
                 log.info("Wrote %s: %d records of %d.", path, len(moves), year)
                 written.append(path)
         finally:
             sources.close()
         return written
+
+
+def _refuse_other_copies(folder: Path, planned: Sequence[Path]) -> None:
+    """Refuse a folder that holds `_cdrgas` files other than those to be written.
+
+    A reader of the folder would take them for copies of this run.
+
+    Raises
+    ------
+    CstarError
+        If there are such files. None is removed.
+    """
+    pattern = f"*{CarbonateSensitivityFile.SUFFIX}.{TIMESTAMP_GLOB}*.nc"
+    if others := sorted(set(folder.rglob(pattern)) - set(planned)):
+        msg = (
+            f"{folder} already holds {CarbonateSensitivityFile.LABEL} files that this "
+            f"run does not write: {', '.join(map(str, others))}. Move them, or use "
+            "another run."
+        )
+        raise CstarError(msg)
 
 
 @register_application
@@ -676,7 +720,7 @@ class RepeatYearApplication(
         # a manager on a placeholder root only spells the layout; it touches no disk
         fs = JobFileSystemManager(Path("/"))
         output = fs.output_dir.relative_to(fs.root_dir)
-        name = f"*{CarbonateSensitivityFile.SUFFIX}.??????????????.nc"
+        name = f"*{CarbonateSensitivityFile.SUFFIX}.{TIMESTAMP_GLOB}.nc"
         return [
             ArtifactSpec(
                 kind=ArtifactKind.gas_exchange, pattern=(output / name).as_posix()

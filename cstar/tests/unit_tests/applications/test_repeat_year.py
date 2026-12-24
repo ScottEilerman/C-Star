@@ -80,6 +80,7 @@ def _write(
     reference: str | None = "Time since 2000/01/01",
     edit: Any = None,
     nx: int = 4,
+    storage: dict[str, Any] | None = None,
 ) -> Path:
     """Write a `_cdrgas` file of records at `times`."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +121,9 @@ def _write(
         for name, shift in (("ddic_dco2", 0.0), ("ddic_dalk", 0.5)):
             if name in drop:
                 continue
-            var = ds.createVariable(name, "f8", ("time", "eta_rho", "xi_rho"))
+            var = ds.createVariable(
+                name, "f8", ("time", "eta_rho", "xi_rho"), **(storage or {})
+            )
             var.long_name = f"made-up {name}"
             var[:] = np.stack(
                 [_field(t, offset + shift)[:, :nx] for t, _ in times]
@@ -301,39 +304,27 @@ def test_leap_source_to_common_year(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(("second_offset", "differing"), [(100.0, 1), (0.0, 0)])
 def test_first_of_doubled_records_is_kept_and_counted(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, second_offset: float, differing: int
 ) -> None:
-    """Of the closing and opening instant of two segments the first is copied, and
-    the log says that the other differed.
-    """
-    folders = _control(tmp_path, second_offset=100.0)
+    """Two segments hold the instant at which one ends and the next starts."""
+    folders = _control(tmp_path, second_offset=second_offset)
 
     with mock.patch.object(repeat_year.log, "info") as info:
         written = _run(_blueprint(tmp_path, sources=folders, years=[2015]))
 
-    boundary = datetime(2015, 7, 1)
     assert np.array_equal(
-        _by_date(written)[boundary]["ddic_dco2"],
+        _by_date(written)[datetime(2015, 7, 1)]["ddic_dco2"],
         _field(datetime(2014, 7, 1), 0.0),
         equal_nan=True,
     )
-    message, *args = info.call_args_list[0].args
-    assert (message % tuple(args)).endswith(
-        "Left out 1 with the time of an earlier one, 1 of which differ from it."
+    expected = (
+        f"Left out 1 with the time of an earlier one, {differing} of which differ "
+        "from it."
     )
-
-
-def test_identical_doubles_do_not_count_as_differing(tmp_path: Path) -> None:
-    folders = _control(tmp_path)
-
-    with mock.patch.object(repeat_year.log, "info") as info:
-        _run(_blueprint(tmp_path, sources=folders, years=[2015]))
-
-    message, *args = info.call_args_list[0].args
-    assert (message % tuple(args)).endswith(
-        "Left out 1 with the time of an earlier one, 0 of which differ from it."
-    )
+    logged = [c.args[0] % c.args[1:] for c in info.call_args_list]
+    assert any(line.endswith(expected) for line in logged), logged
 
 
 def test_times_off_by_a_rounding_fall_on_their_date(tmp_path: Path) -> None:
@@ -621,14 +612,16 @@ def test_a_run_stopped_while_writing_leaves_no_copy(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "value", "match"),
+    ("name", "change", "match"),
     [
         ("ddic_dalk", 7.0, "ddic_dalk of record 3 differs"),
-        ("ddic_dco2_time", 0.0, "increasing times"),
+        ("ddic_dco2_time", -5000.0, "increasing times"),
+        ("ddic_dco2_time", 0.01, "ddic_dco2_time of record 3 is not"),
+        ("ddic_dalk_time", 0.01, "ddic_dalk_time of record 3 is not"),
     ],
 )
 def test_a_wrong_copy_never_gets_its_name(
-    tmp_path: Path, name: str, value: float, match: str
+    tmp_path: Path, name: str, change: float, match: str
 ) -> None:
     folders = _control(tmp_path)
     real = repeat_year._write_copy
@@ -636,7 +629,7 @@ def test_a_wrong_copy_never_gets_its_name(
     def spoil(path: Path, *args: Any) -> None:
         real(path, *args)
         with netCDF4.Dataset(path, "a") as ds:
-            ds[name][3] = value
+            ds[name][3] += change
 
     with (
         mock.patch.object(repeat_year, "_write_copy", spoil),
@@ -664,6 +657,149 @@ def test_a_missing_time_stays_missing(tmp_path: Path) -> None:
     written = _run(_blueprint(tmp_path, sources=[path], years=[2015]))
 
     assert {r["avg_begin_time"] for r in _records(written)} == {-999.0}
+
+
+def test_segments_that_meet_on_28_february_copied_to_a_leap_year(
+    tmp_path: Path,
+) -> None:
+    """The 28th has an instant at 00:00, held twice, and a mean at noon."""
+    cuts = [datetime(2014, 1, 1), datetime(2014, 2, 28), datetime(2015, 1, 1)]
+    paths = [
+        _write(
+            _name(tmp_path / f"seg{i}", start),
+            _segment_times(start, end),
+            offset=100.0 * i,
+        )
+        for i, (start, end) in enumerate(pairwise(cuts))
+    ]
+
+    written = _run(_blueprint(tmp_path, sources=paths, years=[2016]))
+
+    records = _records(written)
+    dates = [_date(r["ddic_dco2_time"]) for r in records]
+    assert dates == sorted(set(dates))
+    assert [d for d in dates if (d.month, d.day) == (2, 29)] == [
+        datetime(2016, 2, 29),
+        datetime(2016, 2, 29, 12),
+    ]
+    found = _by_date(written)
+    for hour, offset in ((0, 0.0), (12, 100.0)):
+        for day in (28, 29):
+            assert np.array_equal(
+                found[datetime(2016, 2, day, hour)]["ddic_dco2"],
+                _field(datetime(2014, 2, 28, hour), offset),
+                equal_nan=True,
+            )
+
+
+def test_refuses_files_with_other_reference_dates(tmp_path: Path) -> None:
+    first, second = _control(tmp_path)
+    start = datetime(2014, 7, 1)
+    _write(
+        _name(second, start),
+        _segment_times(start, datetime(2015, 1, 1)),
+        reference="Time since 2001/01/01",
+    )
+
+    with pytest.raises(CstarError, match="differ in reference date"):
+        _run(_blueprint(tmp_path, sources=[first, second]))
+
+
+def test_copy_keeps_chunks_and_compression(tmp_path: Path) -> None:
+    start, end = datetime(2014, 1, 1), datetime(2015, 1, 1)
+    storage = {"zlib": True, "complevel": 7, "chunksizes": (2, 3, 2)}
+    path = _write(
+        _name(tmp_path / "in", start), _segment_times(start, end), storage=storage
+    )
+
+    (written,) = _run(_blueprint(tmp_path, sources=[path], years=[2015]))
+
+    with netCDF4.Dataset(written) as ds:
+        var = ds["ddic_dco2"]
+        assert var.chunking() == [2, 3, 2]
+        assert var.filters()["zlib"]
+        assert var.filters()["complevel"] == 7
+
+
+def test_refuses_a_folder_with_copies_of_other_years(tmp_path: Path) -> None:
+    folders = _control(tmp_path)
+    _run(_blueprint(tmp_path, sources=folders, years=[2015, 2016]))
+    before = {p.name: p.stat().st_mtime_ns for p in _outputs(tmp_path)}
+
+    with pytest.raises(CstarError, match=r"20160101120000\.nc") as error:
+        _run(_blueprint(tmp_path, sources=folders, years=[2015]))
+
+    assert "20150101120000" not in str(error.value)
+    assert {p.name: p.stat().st_mtime_ns for p in _outputs(tmp_path)} == before
+
+    # the same years again replace their own files
+    assert len(_run(_blueprint(tmp_path, sources=folders, years=[2015, 2016]))) == 2
+
+
+@pytest.mark.parametrize(("omit", "warned"), [((), 0), ((datetime(2015, 1, 1),), 1)])
+def test_warns_of_a_year_that_ends_before_1_january(
+    tmp_path: Path, omit: Sequence[datetime], warned: int
+) -> None:
+    folders = _control(tmp_path, omit=omit)
+
+    with mock.patch.object(repeat_year.log, "warning") as warning:
+        _run(_blueprint(tmp_path, sources=folders, years=[2015]))
+
+    assert warning.call_count == warned
+    for call in warning.call_args_list:
+        assert "not at 2015-01-01 00:00:00" in call.args[0] % call.args[1:]
+
+
+def test_an_error_while_writing_names_the_file(tmp_path: Path) -> None:
+    folders = _control(tmp_path)
+
+    with (
+        mock.patch.object(
+            repeat_year, "_define", side_effect=RuntimeError("NetCDF: HDF error")
+        ),
+        pytest.raises(CstarError, match=r"20150101120000\.nc\.partial cannot be"),
+    ):
+        _run(_blueprint(tmp_path, sources=folders, years=[2015]))
+
+
+def _move_off_time(name: str, dims: tuple[str, ...]) -> Any:
+    """Replace a variable by one of the same name on other dimensions."""
+
+    def edit(ds: netCDF4.Dataset) -> None:
+        ds.createDimension("other", len(ds.dimensions["time"]))
+        ds.renameVariable(name, "unused")
+        ds.createVariable(name, "f8", dims).units = "days"
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("edit", "match"),
+    [
+        (_move_off_time("ddic_dco2_time", ("other",)), "not on `time` alone"),
+        (_move_off_time("ocean_time", ("other",)), "not on `time` alone"),
+        (_move_off_time("ddic_dco2", ("eta_rho", "xi_rho")), "is not on `time`"),
+        (
+            lambda ds: ds.createVariable("time", "f8", ("time",)),
+            "time is a time variable",
+        ),
+        (
+            lambda ds: ds.createVariable("odd", "f8", ("eta_rho", "time")),
+            "as its first dimension",
+        ),
+    ],
+)
+def test_refuses_variables_it_cannot_copy(
+    tmp_path: Path, edit: Any, match: str
+) -> None:
+    start, end = datetime(2014, 1, 1), datetime(2015, 1, 1)
+    path = _write(_name(tmp_path / "in", start), _segment_times(start, end), edit=edit)
+    # the reference date is read from `ocean_time`, so give it back one
+    with netCDF4.Dataset(path, "a") as ds:
+        ds["ocean_time"].long_name = "Time since 2000/01/01"
+
+    with pytest.raises(CstarError, match=match):
+        _run(_blueprint(tmp_path, sources=[path]))
 
 
 def test_compression_keeps_the_sensitivities_exact() -> None:

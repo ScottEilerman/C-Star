@@ -1041,7 +1041,8 @@ class CarbonateSensitivityDirective(OverrideDirective):
     `;` (surrounding whitespace ignored); the `_cdrgas` files from every listed
     source are combined, in the order given, and every listed source must
     contain such files. The producing step must be a MARBL run whose namelist
-    sets `do_cdr_gas_exch_output` for ROMS to write them. Before the run starts,
+    sets `do_cdr_gas_exch_output` for ROMS to write them, or a `repeat_year`
+    step that copies the files of one. Before the run starts,
     `verify` refuses files whose records leave a gap or do not span the step's
     `start_date` to `end_date`.
     """
