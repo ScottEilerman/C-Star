@@ -346,7 +346,7 @@ def test_times_off_by_a_rounding_fall_on_their_date(tmp_path: Path) -> None:
         for name in ("ddic_dco2_time", "ddic_dalk_time"):
             for i in (0, -1):
                 n = len(ds.dimensions["time"])
-                ds[name][i % n] = np.nextafter(ds[name][i % n], np.inf)
+                ds[name][i % n] += 1e-8  # days: about a millisecond
 
     path = _write(_name(tmp_path / "in", start), _segment_times(start, end), edit=nudge)
 
