@@ -11,7 +11,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from cstar.applications.forge.blueprint import NestedChild
+from cstar.applications.forge.blueprint import CdrSpec, NestedChild
 from cstar.applications.forge.engine import (
     blueprint_problems,
     process_forge_blueprint,
@@ -348,39 +348,80 @@ def _configured(cfg: ForgeBlueprint, tmp_path: Path) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("stored", [False, True], ids=["as-resolved", "extract-off"])
-@pytest.mark.parametrize("parent", [False, True], ids=["alone", "parent"])
-@pytest.mark.parametrize(
-    ("bgc_mode", "forced"),
-    [
-        ("marbl", False),
-        ("marbl", True),
-        ("cdr_lite", True),
-        ("none", False),
-        ("none", True),
-    ],
-)
-def test_settings_as_made_are_what_configure_build_leaves(
-    tmp_path: Path, bgc_mode: str, forced: bool, parent: bool, stored: bool
-) -> None:
-    """The switches, periods and counts of every output stream."""
+def test_marbl_switched_on_where_none_is_built_is_named_first() -> None:
+    """The switch also turns on the CDR output, whose files do not divide here."""
+    with pytest.raises(ValueError, match="cppdefs.marbl is on"):
+        _resolve(
+            "roms-marbl-0.18-default",
+            bgc_mode="none",
+            forcing_inputs=_PHYSICS_ONLY_FORCING,
+            compile_time_overrides={"cppdefs": {"marbl": True}},
+            cdr={"mode": "simple", "cdr_forcing": _cdr_lite_forcing(_release())},
+            run_time_overrides={
+                "ocean_vars": _HALF_YEAR,
+                "cdr_output": {"output_period": _DAY, "nrpf": 31},
+            },
+        )
+
+
+def _cdr_case(bgc_mode: str, mode: str) -> ForgeBlueprint:
     over: dict[str, Any] = {"bgc_mode": bgc_mode}
     if bgc_mode != "marbl":
         over["forcing_inputs"] = _PHYSICS_ONLY_FORCING
-    if forced:
+    if mode == "upscaled":
+        over["cdr"] = {"mode": "upscaled"}
+        over["run_time_overrides"] = {"param": {"nt_cdr_oae": 1}}
+    elif mode != "none":
         release = _cdr_lite_release if bgc_mode == "cdr_lite" else _release
-        over["cdr"] = {
-            "mode": "simple",
-            "cdr_forcing": _cdr_lite_forcing(release()),
-        }
+        over["cdr"] = {"mode": "simple", "cdr_forcing": _cdr_lite_forcing(release())}
     cfg = _resolve("roms-marbl-0.18-default", **over)
+    if mode == "yaml":
+        cdr = cfg.cdr.model_copy(update={"mode": "yaml"})
+        cfg = cfg.model_copy(update={"cdr": cdr})
+    elif mode == "netcdf":
+        spec = {
+            "mode": "netcdf",
+            "cdr_forcing_file": {"location": "cdr.nc", "content_hash": "0" * 64},
+        }
+        cfg = cfg.model_copy(update={"cdr": CdrSpec.model_validate(spec)})
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("parent", "extracts"),
+    [(False, False), (True, False), (True, True)],
+    ids=["alone", "parent-extract-off", "parent"],
+)
+@pytest.mark.parametrize(
+    ("bgc_mode", "mode"),
+    [
+        ("marbl", "none"),
+        ("marbl", "simple"),
+        ("marbl", "yaml"),
+        ("marbl", "netcdf"),
+        ("cdr_lite", "simple"),
+        ("cdr_lite", "yaml"),
+        ("cdr_lite", "netcdf"),
+        ("cdr_lite", "upscaled"),
+        ("none", "none"),
+        ("none", "simple"),
+        ("none", "yaml"),
+        ("none", "netcdf"),
+    ],
+)
+def test_settings_as_made_are_what_configure_build_leaves(
+    tmp_path: Path, bgc_mode: str, mode: str, parent: bool, extracts: bool
+) -> None:
+    """The switches, periods and counts of every output stream."""
+    cfg = _cdr_case(bgc_mode, mode)
     if parent:
-        cfg = _parent(cfg)
-        cfg.model_settings.setdefault("extract_data", {})["nrpf"] = 31
-    if stored:
-        cfg.model_settings.setdefault("extract_data", {})["do_extract"] = False
-    # a hand edit the make puts right
+        cfg = _parent(cfg, 1800.0)
+        extract = cfg.model_settings["extract_data"]
+        extract.update(do_extract=extracts, nrpf=24)
+        assert extract["extract_period"] != 1800.0
+    # hand edits the make puts right
     cfg.model_settings["cppdefs"]["cdr_forcing"] = False
+    cfg.model_settings["cdr_output"]["do_cdr_output"] = False
     tier = run_time_settings_for_ref(cfg.code.roms.branch or cfg.code.roms.commit)
 
     made = settings_as_made(

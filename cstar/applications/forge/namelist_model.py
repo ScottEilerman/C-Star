@@ -958,15 +958,28 @@ def check_output_streams_divide_rst(
     tier) selects the namelist schema whose rows apply (the ``sflx`` gate grew
     in ucla-roms 0.13.0); ``None`` checks against the newest one.
     """
-    _check_output_streams_divide_rst(
-        settings,
-        cppdefs,
-        schema=(
-            None
-            if settings_cls is None
-            else _NAMELIST_SCHEMA_BY_RUN_TIME_SETTINGS[settings_cls]
-        ),
-    )
+    try:
+        _check_output_streams_divide_rst(
+            settings,
+            cppdefs,
+            schema=(
+                None
+                if settings_cls is None
+                else _NAMELIST_SCHEMA_BY_RUN_TIME_SETTINGS[settings_cls]
+            ),
+        )
+    except NamelistConsistencyError as exc:
+        if exc.section != "extract_data_settings":
+            raise
+        # generation writes the period, so name what an author can change
+        raise NamelistConsistencyError(
+            f"{exc} The extraction period is domain.nest_period (the child "
+            "DomainSpec metadata 'period'): change that, or the extract_data "
+            "overrides.",
+            rule=exc.rule,
+            section=exc.section,
+            keys=exc.keys,
+        ) from exc
 
 
 def settings_as_made(
@@ -1053,26 +1066,11 @@ def check_settings_output_streams(
         settings_cls,
         cppdefs=cppdefs if cppdefs_to_namelist else None,
     )
-    try:
-        check_output_streams_divide_rst(
-            sections,
-            cppdefs_for_precheck(
-                cppdefs, settings.get("upscale_output", {}), settings_cls
-            ),
-            settings_cls=settings_cls,
-        )
-    except NamelistConsistencyError as exc:
-        if exc.section != "extract_data_settings":
-            raise
-        # generation writes the period, so name what an author can change
-        raise NamelistConsistencyError(
-            f"{exc} The extraction period is domain.nest_period (the child "
-            "DomainSpec metadata 'period'): change that, or the extract_data "
-            "overrides.",
-            rule=exc.rule,
-            section=exc.section,
-            keys=exc.keys,
-        ) from exc
+    check_output_streams_divide_rst(
+        sections,
+        cppdefs_for_precheck(cppdefs, settings.get("upscale_output", {}), settings_cls),
+        settings_cls=settings_cls,
+    )
 
 
 def check_marbl_step_averages(

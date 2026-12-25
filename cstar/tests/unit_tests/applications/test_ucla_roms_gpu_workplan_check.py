@@ -1356,7 +1356,7 @@ def test_output_stream_of_a_blueprint(
 
 @pytest.mark.parametrize(
     ("stream", "stops"),
-    [("his", True), ("avg", True), ("upscale", False), ("random", False)],
+    [("his", True), ("avg", True), ("random", False)],
 )
 def test_release_that_does_not_check_the_streams(stream: str, stops: bool) -> None:
     """``v0.1.3-beta`` makes no such check: what was refused for it still is, in
@@ -1368,6 +1368,15 @@ def test_release_that_does_not_check_the_streams(stream: str, stops: bool) -> No
 
     assert bool(problems) == stops
     assert all("ucla-roms" in p and "roms-marbl-gpu" not in p for p in problems)
+
+
+def test_boundary_export_of_that_release_passes_as_before() -> None:
+    """Its keys differ from the later ones."""
+    upscale = {"do_upscale": True, "output_period_uscl": 86400.0, "nrpf_uscl": 7}
+    settings = deep_merge(restarts(), {"upscale_settings": upscale})
+    schema = gpu_namelist_schema_for_ref("v0.1.3-beta")
+
+    assert output_stream_problems(settings, schema) == []
 
 
 def _after_a_make(

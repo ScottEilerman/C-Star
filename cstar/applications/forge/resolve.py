@@ -1679,6 +1679,15 @@ def build_forge_blueprint(
     # missing the processing-filled sections (title/grid/initial/forcing/
     # s_coord/reference_date_settings, populated later at generate_inputs()/
     # executor time) -- none of which affect any output-stream field.
+    # MARBL switched on where none is built is the clearer problem: it also turns
+    # on a stream above. The forcing rules follow once the forcing is built.
+    check_forcing_coverage(
+        None,
+        cppdefs=settings["cppdefs"],
+        marbl_code=bgc_mode == "marbl",
+        open_boundaries=open_boundaries,
+        is_child=grid_kwargs_parent is not None,
+    )
     check_settings_output_streams(precheck_settings, settings_cls)
     if application == GPU_APP_NAME:
         _check_gpu_target(

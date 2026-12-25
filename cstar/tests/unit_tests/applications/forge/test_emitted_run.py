@@ -1,5 +1,6 @@
 """Describing the run a Forge blueprint will emit, before Forge generates it."""
 
+import copy
 import typing as t
 from datetime import datetime
 
@@ -70,9 +71,21 @@ def test_tracer_counts_follow_the_releases(
     param = emitted.settings["param_settings"]
     assert (param["nt_cdr_oae"], param["nt_cdr_dor"]) == expected
     assert emitted.uncounted_tracers == ""
-    # with MARBL the make leaves the stream as stored; without, it switches it on
-    lite_output = emitted.settings["cdr_lite_output_settings"]["do_cdr_lite_output"]
-    assert lite_output is not cfg.model_settings["cppdefs"]["marbl"]
+    # with MARBL the make leaves the stream as stored
+    assert cfg.model_settings["cppdefs"]["marbl"]
+    assert not emitted.settings["cdr_lite_output_settings"]["do_cdr_lite_output"]
+
+
+def test_the_make_switches_the_cdr_lite_stream_on_without_marbl(
+    cfg: ForgeBlueprint,
+) -> None:
+    lite = _with_cdr(cfg, "simple", [_release("ALK")])
+    settings = copy.deepcopy(lite.model_settings)
+    settings["cppdefs"]["marbl"] = False
+
+    emitted = emitted_run(lite.model_copy(update={"model_settings": settings}))
+
+    assert emitted.settings["cdr_lite_output_settings"]["do_cdr_lite_output"]
 
 
 def test_tracer_counts_match_the_generated_forcing(cfg: ForgeBlueprint) -> None:
