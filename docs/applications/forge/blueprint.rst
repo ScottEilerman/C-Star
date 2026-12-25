@@ -244,7 +244,8 @@ Processing
 The ``application: forge`` field routes the blueprint to Forge, which runs
 three stages: stage the source data, generate the input files, and configure
 the build (render ``cppdefs.opt`` and ``namelist.nml`` and write the
-UCLA-ROMS blueprint). ``cstar forge run`` runs the same stages with Forge's full option set:
+UCLA-ROMS blueprint). ``cstar forge run`` runs the same stages with Forge's
+full option set:
 
 .. code-block:: console
 

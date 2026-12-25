@@ -97,7 +97,6 @@ def _settings_after_generation(
         settings,
         cdr_mode=cfg.cdr.mode,
         settings_cls=tier,
-        nest_period=cfg.domain.nest_period if cfg.domain.is_parent else None,
     )
     return made, uncounted
 

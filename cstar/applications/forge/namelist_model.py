@@ -972,10 +972,10 @@ def check_output_streams_divide_rst(
         if exc.section != "extract_data_settings":
             raise
         # generation writes the period, so name what an author can change
+        broken = str(exc).split(" Adjust ")[0]
         raise NamelistConsistencyError(
-            f"{exc} The extraction period is domain.nest_period (the child "
-            "DomainSpec metadata 'period'): change that, or the extract_data "
-            "overrides.",
+            f"{broken} Adjust domain.nest_period (the child DomainSpec metadata "
+            "'period') or the records per file, extract_data.nrpf in the overrides.",
             rule=exc.rule,
             section=exc.section,
             keys=exc.keys,
@@ -996,8 +996,9 @@ def settings_as_made(
     MARBL, an active CDR forcing writes ``cdr_output``; and ``cppdefs.cdr_forcing``
     follows the CDR forcing and streams. A parent writes its extraction every
     ``nest_period``; whether it writes it at all is the stored ``do_extract``,
-    which overrides what generation sets. A missing CDR output section is added,
-    its other values being the defaults.
+    which overrides what generation sets. A missing CDR-LiTE output section is
+    added with its defaults; a missing ``cdr_output`` section gets its switch
+    alone, and :func:`check_settings_output_streams` asks for the rest.
 
     Parameters
     ----------
@@ -1060,6 +1061,14 @@ def check_settings_output_streams(
     """
     if not output_precheck_applies_to(settings_cls):
         return
+    if "cdr_output" in settings_cls.model_fields and settings.get("cdr_output") == {
+        "do_cdr_output": True
+    }:
+        raise ValueError(
+            "The make turns the cdr_output stream on (MARBL with an active CDR "
+            "forcing) and the cdr_output section does not give its values: give "
+            "do_avg, monthly_averages, output_period and nrpf."
+        )
     cppdefs = settings.get("cppdefs") or {}
     sections = canonical_output_sections_for_precheck(
         dict(settings),

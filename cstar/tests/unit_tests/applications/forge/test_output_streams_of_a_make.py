@@ -348,6 +348,16 @@ def _configured(cfg: ForgeBlueprint, tmp_path: Path) -> dict[str, Any]:
     }
 
 
+def test_a_missing_cdr_output_section_is_named() -> None:
+    """The make turns its output on, and it needs the other values."""
+    bp = _with_forcing()
+    settings = {k: v for k, v in bp.model_settings.items() if k != "cdr_output"}
+
+    (problem,) = blueprint_problems(bp.model_copy(update={"model_settings": settings}))
+
+    assert problem.startswith("The make turns the cdr_output stream on")
+
+
 def test_marbl_switched_on_where_none_is_built_is_named_first() -> None:
     """The switch also turns on the CDR output, whose files do not divide here."""
     with pytest.raises(ValueError, match="cppdefs.marbl is on"):

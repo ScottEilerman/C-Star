@@ -1264,7 +1264,7 @@ def test_bgc_stream_without_marbl_passes(plan: Plan) -> None:
 
 @pytest.mark.parametrize(
     ("tuning", "words"),
-    [(True, "roms-marbl-gpu stops at start-up"), (False, "ucla-roms")],
+    [(True, "roms-marbl-gpu stops at start-up"), (False, "C-Star's launch refuses")],
     ids=["model", "launch-only"],
 )
 def test_sponge_tune_output_is_named_by_who_stops(
@@ -1280,8 +1280,8 @@ def test_sponge_tune_output_is_named_by_who_stops(
 
     assert "sponge_tune_settings.nrpf_sponge (2)" in problem
     assert words in problem
-    assert ("ucla-roms" in problem) != tuning
-    assert ("roms-marbl-gpu" in problem) == tuning
+    assert "ucla-roms" not in problem
+    assert ("wrt_sponge: false" in problem) != tuning
 
 
 def test_every_stream_is_checked_or_refused() -> None:
@@ -1367,7 +1367,9 @@ def test_release_that_does_not_check_the_streams(stream: str, stops: bool) -> No
     problems = output_stream_problems(_two_day_files(stream), schema)
 
     assert bool(problems) == stops
-    assert all("ucla-roms" in p and "roms-marbl-gpu" not in p for p in problems)
+    assert all(
+        "C-Star's launch refuses" in p and "ucla-roms" not in p for p in problems
+    )
 
 
 def test_boundary_export_of_that_release_passes_as_before() -> None:

@@ -174,11 +174,11 @@ def output_stream_problems(
 ) -> list[str]:
     """Say when the files of an output stream do not divide the restart period.
 
-    From 0.2.0 roms-marbl-gpu stops at start-up on any stream it writes. It does
-    not on ``v0.1.3-beta``, where the history, average and boundary export files
-    are checked for C-Star's launch, which stops the run; so is the sponge tuning
-    output that the model ignores with ``apply_sponge_tune`` off. A stream that is
-    off is never a problem.
+    From 0.2.0 roms-marbl-gpu stops at start-up on any stream it writes; the
+    sponge tuning output it ignores with ``apply_sponge_tune`` off is refused by
+    C-Star's launch. ``v0.1.3-beta`` makes no such check: its history and average
+    files are checked for C-Star's launch, and its boundary export is not checked
+    here. A stream that is off is never a problem.
 
     Parameters
     ----------
@@ -206,8 +206,9 @@ def output_stream_problems(
             )
         )
 
+    launch = "C-Star's launch refuses the run"
     if schema.reads_cppdefs_opt:
-        return refusals(("basic_output_settings", "upscale_settings"))
+        return refusals(("basic_output_settings", "upscale_settings"), stops=launch)
 
     def on(group: str, key: str) -> bool:
         return bool((settings.get(group) or {}).get(key))
@@ -224,8 +225,13 @@ def output_stream_problems(
     )
     if found or sponge:
         return found
-    # in the words of C-Star's launch, which checks what the model ignores here
-    return refusals(("basic_output_settings", "sponge_tune_settings"))
+    # C-Star's launch checks what the model ignores here
+    ignored = refusals(("basic_output_settings", "sponge_tune_settings"), stops=launch)
+    return [
+        f"{problem} roms-marbl-gpu does not write this output with apply_sponge_tune "
+        "off, so sponge_tune_settings wrt_sponge: false settles it."
+        for problem in ignored
+    ]
 
 
 def namelist_problems(

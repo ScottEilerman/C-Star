@@ -652,12 +652,13 @@ def blueprint_problems(cfg: ForgeBlueprint, *, configure: bool = True) -> list[s
     against the run-time schema of the pinned ucla-roms release and requires
     ``code.templates_compile_time`` where that release reads
     ``cppdefs.opt`` (:func:`~cstar.applications.forge.blueprint.compile_time_templates_problem`),
-    checks that the file length of each output stream the make will leave on divides
-    the restart period
-    (:func:`~cstar.applications.forge.namelist_model.check_settings_output_streams`),
     then runs :func:`check_forcing_coverage`, :func:`check_marbl_bgc_inputs`,
     :func:`check_cdr_releases` and :func:`check_derived_overrides`, and the child
-    rules of :func:`nested_children_problems`. Each reads only
+    rules of :func:`nested_children_problems`. Last, if the settings validated, it
+    checks that the file length of each output stream the make will leave on divides
+    the restart period
+    (:func:`~cstar.applications.forge.namelist_model.check_settings_output_streams`).
+    Each reads only
     the blueprint; the checks that need source data or the grid run later, during
     generation. A commit-hash ``code.roms`` pin is first resolved to its release tag
     (:func:`~cstar.roms.namelist.release_ref_for_remote`, a treeless clone of
@@ -665,6 +666,14 @@ def blueprint_problems(cfg: ForgeBlueprint, *, configure: bool = True) -> list[s
 
     ``process_forge_blueprint`` raises :class:`InvalidForgeBlueprintError` on these,
     and ``cstar blueprint check`` reports them.
+
+    Parameters
+    ----------
+    cfg : ForgeBlueprint
+        The blueprint.
+    configure : bool
+        Whether the run goes on to the build configuration, which refuses such a
+        stream. If not, the stream check only logs a warning.
 
     Returns
     -------
