@@ -1396,6 +1396,7 @@ def _after_a_make(
     text = {"name": "toy", "description": "toy", "steps": [make, run]}
     workplan.write_text(yaml.safe_dump(text))
     result = CliRunner().invoke(workplan_check, [str(workplan)])
+    assert "Step 'make'" not in result.output, result.output
     return result.output
 
 
@@ -1427,7 +1428,11 @@ def test_deferred_step_of_an_online_sensitivity_run_passes(tmp_path: Path) -> No
 def test_deferred_parent_extracts_unless_the_blueprint_says_not(
     tmp_path: Path, stored: bool
 ) -> None:
-    blueprint = _made(extract_data={"do_extract": stored, "nrpf": 31})
+    """The make restarts every 31 records of an hour; the step, every day."""
+    blueprint = _made(
+        ocean_vars={"output_period_rst": 31 * 3600.0 * 2},
+        extract_data={"do_extract": stored, "nrpf": 31},
+    )
     child = NestedChild.model_validate(
         {"grid_kwargs": {"nx": 8, "ny": 8, "N": 3, "theta_s": 5.0, "theta_b": 2.0}}
     )
@@ -1435,7 +1440,10 @@ def test_deferred_parent_extracts_unless_the_blueprint_says_not(
         update={"children": {"child": child}, "nest_period": 3600.0}
     )
 
-    printed = _after_a_make(tmp_path, blueprint.model_copy(update={"domain": domain}))
+    parent = blueprint.model_copy(update={"domain": domain})
+    restart = {"basic_output_settings": {"output_period_rst": 86400}}
+
+    printed = _after_a_make(tmp_path, parent, restart)
 
     assert ("nrpf_extract (31)" in printed) == stored
 
@@ -1457,7 +1465,10 @@ def test_deferred_step_writes_the_cdr_output_the_make_turns_on(
         "model_reference_date": "2000-01-01T00:00:00",
         "releases": [release],
     }
-    blueprint = _made(cdr_output={"do_cdr_output": False, "nrpf": 2})
+    blueprint = _made(
+        ocean_vars={"output_period_rst": 4 * 86400.0},
+        cdr_output={"do_cdr_output": False, "nrpf": 2},
+    )
     cdr = blueprint.cdr.model_validate({"mode": "simple", "cdr_forcing": forcing})
     blueprint = blueprint.model_copy(update={"cdr": cdr})
     blueprint.model_settings["cdr_output"]["output_period"] = 86400.0

@@ -379,6 +379,8 @@ def test_settings_as_made_are_what_configure_build_leaves(
         cfg.model_settings.setdefault("extract_data", {})["nrpf"] = 31
     if stored:
         cfg.model_settings.setdefault("extract_data", {})["do_extract"] = False
+    # a hand edit the make puts right
+    cfg.model_settings["cppdefs"]["cdr_forcing"] = False
     tier = run_time_settings_for_ref(cfg.code.roms.branch or cfg.code.roms.commit)
 
     made = settings_as_made(
