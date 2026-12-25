@@ -54,7 +54,6 @@ from cstar.applications.forge.blueprint import (
 from cstar.applications.forge.file_system import ForgeFileSystemManager
 from cstar.applications.forge.host import HostPaths
 from cstar.applications.forge.namelist_model import (
-    NamelistConsistencyError,
     RunTimeSettingsV0_12_0,
     check_cdr_releases,
     check_forcing_coverage,
@@ -677,17 +676,25 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
             # A non-semver pin warned on the validation above.
             warnings.simplefilter("ignore", UserWarning)
             settings_cls = run_time_settings_for_ref(roms_ref)
+        settings = cfg.model_settings
+        if cfg.domain.children and settings.get("extract_data") is not None:
+            # generation writes the period itself (GENERATION_DERIVED_LEAF_KEYS)
+            extract = {
+                **settings["extract_data"],
+                "extract_period": cfg.domain.nest_period,
+            }
+            settings = {**settings, "extract_data": extract}
         try:
             check_settings_output_streams(
                 settings_as_made(
-                    cfg.model_settings,
+                    settings,
                     cdr_mode=cfg.cdr.mode,
                     settings_cls=settings_cls,
                 ),
                 settings_cls,
                 cppdefs_to_namelist=True,
             )
-        except NamelistConsistencyError as exc:
+        except ValueError as exc:
             problems.append(str(exc))
     # Loading already refused a release tag; a commit hash is decided here, once
     # it is resolved to its release.

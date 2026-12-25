@@ -10,6 +10,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
+from cstar.applications.forge.blueprint import NestedChild
 from cstar.applications.forge.engine import blueprint_problems, process_forge_blueprint
 from cstar.base.exceptions import InvalidForgeBlueprintError
 from cstar.cli.workplan.check import app as workplan_check
@@ -19,6 +20,7 @@ from cstar.tests.unit_tests.applications.forge.test_early_refusals import (
 )
 from cstar.tests.unit_tests.applications.forge.test_forge_blueprint import (
     _build_cdr_lite,
+    _cdr_lite_forcing,
 )
 
 if TYPE_CHECKING:
@@ -123,22 +125,54 @@ def test_the_cdr_lite_stream_the_make_turns_on() -> None:
     assert "cdr_lite_output_settings.nrpf_cdr_lite (31)" in problem
 
 
-@pytest.mark.parametrize("mode", ["simple", "none"])
-def test_the_cdr_stream_an_active_forcing_turns_on(mode: str) -> None:
+def _with_forcing(model: str = "roms-marbl-0.18-default") -> ForgeBlueprint:
+    """A MARBL blueprint with an active CDR forcing."""
+    cdr = {"mode": "simple", "cdr_forcing": _cdr_lite_forcing()}
+    for release in cdr["cdr_forcing"]["releases"]:
+        release["lat"], release["lon"] = 55.0, 0.0
+    return _resolve(model, cdr=cdr)
+
+
+@pytest.mark.parametrize("forced", [True, False], ids=["forcing", "no-forcing"])
+def test_the_cdr_stream_an_active_forcing_turns_on(forced: bool) -> None:
     bp = _edit(
-        _resolve(),
+        _with_forcing() if forced else _resolve(),
         ocean_vars={**_HALF_YEAR, "wrt_file_his": False, "wrt_file_avg": False},
         cdr_output={"do_cdr_output": False, "output_period": _DAY, "nrpf": 31},
     )
-    bp = bp.model_copy(update={"cdr": bp.cdr.model_copy(update={"mode": mode})})
 
     problems = blueprint_problems(bp)
 
-    if mode == "none":
+    if not forced:
         assert problems == []
     else:
         (problem,) = problems
         assert "cdr_output_settings.nrpf_cdr (31)" in problem
+
+
+@pytest.mark.parametrize(("nest_period", "stops"), [(_DAY, True), (1800.0, False)])
+def test_the_extraction_period_is_the_domain_one(
+    nest_period: float, stops: bool
+) -> None:
+    """Generation writes ``extract_period`` from the domain, whatever the settings
+    hold: 24 records a file.
+    """
+    child = {"grid_kwargs": {"nx": 8, "ny": 8, "N": 3}}
+    bp = _edit(
+        _resolve(),
+        ocean_vars={**_HALF_YEAR, "wrt_file_his": False, "wrt_file_avg": False},
+        extract_data={"do_extract": True, "extract_period": 7.0, "nrpf": 24},
+    )
+    domain = bp.domain.model_copy(
+        update={
+            "children": {"child": NestedChild.model_validate(child)},
+            "nest_period": nest_period,
+        }
+    )
+
+    problems = blueprint_problems(bp.model_copy(update={"domain": domain}))
+
+    assert any("nrpf_extract (24)" in p for p in problems) == stops
 
 
 @pytest.mark.parametrize("built", [True, False])
@@ -160,13 +194,11 @@ def test_an_active_forcing_compiles_the_cdr_stream_of_an_older_release() -> None
     the make switches on.
     """
     bp = _edit(
-        _resolve("roms-marbl-0.15-default"),
+        _with_forcing("roms-marbl-0.15-default"),
         ocean_vars={**_HALF_YEAR, "wrt_file_his": False, "wrt_file_avg": False},
         cdr_output={"do_cdr_output": True, "output_period": _DAY, "nrpf": 31},
         cppdefs={"cdr_forcing": False},
     )
-    bp = bp.model_copy(update={"cdr": bp.cdr.model_copy(update={"mode": "simple"})})
-
     (problem,) = blueprint_problems(bp)
 
     assert "cdr_output_settings.nrpf_cdr (31)" in problem
