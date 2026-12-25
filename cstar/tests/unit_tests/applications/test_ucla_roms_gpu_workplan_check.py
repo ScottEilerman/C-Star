@@ -18,8 +18,10 @@ from cstar.applications.core import (
     StepFindings,
     get_application,
 )
+from cstar.applications.forge.blueprint import ForgeBlueprint, NestedChild
 from cstar.applications.ucla_roms_gpu.models import APP_NAME, UclaRomsGpuBlueprint
 from cstar.applications.ucla_roms_gpu.workplan_check import (
+    _STREAM_GROUPS,
     emitted_run_warnings,
     output_stream_problems,
 )
@@ -29,6 +31,10 @@ from cstar.cli.workplan.check import app as workplan_check
 from cstar.roms.namelist import (
     RomsGpuNamelistV0_3_1,
     gpu_namelist_schema_for_ref,
+)
+from cstar.roms.precheck import _GPU_STOP_SWITCHES_V0_2_0, _STREAM_CHECKS
+from cstar.tests.unit_tests.applications.forge.test_resolve_gpu import (
+    _resolve as _gpu_forge,
 )
 from cstar.tests.unit_tests.applications.test_planned_run import (
     DAY,
@@ -1202,7 +1208,8 @@ def test_a_run_of_unknown_length_is_not_refused(tmp_path: Path, plan: Plan) -> N
 
 
 _TWO_DAY_FILES: dict[str, tuple[str, str, str]] = {
-    # stream: (group, switch, the end of the period and record-count keys)
+    # stream: (group, switch, the end of the period and record-count keys);
+    # `workplan check` refused his, avg and upscale before it checked the rest
     "his": ("basic_output_settings", "wrt_file_his", "his"),
     "avg": ("basic_output_settings", "wrt_file_avg", "avg"),
     "bgc_his": ("bgc_settings", "wrt_bgc_his", "bgc_his"),
@@ -1244,26 +1251,53 @@ def test_output_stream(plan: Plan, stream: str, on: bool) -> None:
     else:
         (problem,) = problems
         assert f"{group}.nrpf_{key} (2) * {group}.output_period_{key}" in problem
-        assert problem.startswith("The GPU model stops at start-up")
+        assert "ucla-roms" not in problem
+        assert "roms-marbl-gpu stops at start-up" in problem
+
+
+def test_bgc_stream_without_marbl_passes(plan: Plan) -> None:
+    settings = deep_merge(_two_day_files("bgc_his"), _marbl(0, on=False))
+    plan.step("run", T0, T0 + DAY, settings)
+
+    assert _found(plan, "run").problems == ()
 
 
 @pytest.mark.parametrize(
-    ("settings", "gate"),
-    [
-        (_two_day_files("bgc_his"), _marbl(0, on=False)),
-        (
-            _two_day_files("sponge"),
-            {"sponge_tune_settings": {"apply_sponge_tune": False}},
-        ),
-    ],
-    ids=["bgc-without-marbl", "sponge-without-tuning"],
+    ("tuning", "words"),
+    [(True, "roms-marbl-gpu stops at start-up"), (False, "ucla-roms")],
+    ids=["model", "launch-only"],
 )
-def test_stream_the_model_does_not_write_passes(
-    plan: Plan, settings: Settings, gate: Settings
+def test_sponge_tune_output_is_named_by_who_stops(
+    plan: Plan, tuning: bool, words: str
 ) -> None:
-    plan.step("run", T0, T0 + DAY, deep_merge(settings, gate))
+    """The model ignores ``wrt_sponge`` with ``apply_sponge_tune`` off; C-Star's
+    launch does not.
+    """
+    gate = {"sponge_tune_settings": {"apply_sponge_tune": tuning}}
+    plan.step("run", T0, T0 + DAY, deep_merge(_two_day_files("sponge"), gate))
 
-    assert _found(plan, "run").problems == ()
+    (problem,) = _found(plan, "run").problems
+
+    assert "sponge_tune_settings.nrpf_sponge (2)" in problem
+    assert words in problem
+    assert ("ucla-roms" in problem) != tuning
+    assert ("roms-marbl-gpu" in problem) == tuning
+
+
+def test_every_stream_is_checked_or_refused() -> None:
+    """A stream C-Star comes to know is checked here, or is one the model refuses."""
+    schema = gpu_namelist_schema_for_ref("0.3.1")
+    refused = {(s.group, s.key) for s in _GPU_STOP_SWITCHES_V0_2_0}
+
+    missed = [
+        (check.section, switch)
+        for check in _STREAM_CHECKS
+        if check.section in schema.model_fields and check.section not in _STREAM_GROUPS
+        for switch in check.gate_fields
+        if (check.section, switch) not in refused
+    ]
+
+    assert missed == []
 
 
 def test_stream_of_a_feature_the_model_lacks_is_refused_once(plan: Plan) -> None:
@@ -1275,50 +1309,158 @@ def test_stream_of_a_feature_the_model_lacks_is_refused_once(plan: Plan) -> None
     assert "forcing output is not available" in problem
 
 
-@pytest.mark.parametrize(("days", "stops"), [(3, True), (4, False)])
-def test_restart_period_of_the_step_overrides_counts(
-    plan: Plan, days: int, stops: bool
-) -> None:
+def test_restart_period_of_the_step_overrides_counts(plan: Plan) -> None:
     """Two-day files do not divide the produced daily restart; the step's own
     period decides.
     """
-    override = _override("basic_output_settings", output_period_rst=days * 86400)
-    plan.step("run", T0, T0 + DAY, _two_day_files("his"), overrides=override)
+    for name, days in (("three", 3), ("four", 4)):
+        override = _override("basic_output_settings", output_period_rst=days * 86400)
+        plan.step(name, T0, T0 + DAY, _two_day_files("random"), overrides=override)
 
-    assert bool(_found(plan, "run").problems) == stops
+    assert _found(plan, "three").problems
+    assert _found(plan, "four").problems == ()
 
 
 def test_first_of_two_streams_is_reported(plan: Plan) -> None:
-    both = deep_merge(_two_day_files("his"), _two_day_files("avg"))
+    both = deep_merge(_two_day_files("random"), _two_day_files("cdr_lite"))
     plan.step("run", T0, T0 + DAY, both)
 
     (problem,) = _found(plan, "run").problems
 
-    assert "nrpf_his" in problem
-    assert "nrpf_avg" not in problem
+    assert "nrpf_random" in problem
+    assert "nrpf_cdr_lite" not in problem
 
 
 @pytest.mark.parametrize(("records", "stops"), [(2, True), (1, False)])
 def test_output_stream_of_a_blueprint(
     tmp_path: Path, records: int, stops: bool
 ) -> None:
-    output = {
-        "wrt_file_rst": True,
-        "output_period_rst": 86400,
-        "wrt_file_his": True,
-        "output_period_his": 86400,
-        "nrpf_his": records,
+    output = {"wrt_file_rst": True, "output_period_rst": 86400}
+    random = {
+        "do_random": True,
+        "output_period_random": 86400,
+        "nrpf_random": records,
     }
     blueprint = UclaRomsGpuBlueprint.model_validate(
-        gpu_blueprint(tmp_path, basic_output_settings=output)
+        gpu_blueprint(
+            tmp_path,
+            basic_output_settings=output,
+            random_output_settings=random,
+        )
     )
 
     problems = get_application(APP_NAME).blueprint_problems(blueprint)
 
-    assert [("nrpf_his (2)" in p) for p in problems] == ([True] if stops else [])
+    assert [("nrpf_random (2)" in p) for p in problems] == ([True] if stops else [])
 
 
-def test_release_that_does_not_check_the_streams_passes() -> None:
+@pytest.mark.parametrize(
+    ("stream", "stops"),
+    [("his", True), ("avg", True), ("upscale", False), ("random", False)],
+)
+def test_release_that_does_not_check_the_streams(stream: str, stops: bool) -> None:
+    """``v0.1.3-beta`` makes no such check: what was refused for it still is, in
+    the words of C-Star's launch, and nothing more.
+    """
     schema = gpu_namelist_schema_for_ref("v0.1.3-beta")
 
-    assert output_stream_problems(_two_day_files("his"), schema) == []
+    problems = output_stream_problems(_two_day_files(stream), schema)
+
+    assert bool(problems) == stops
+    assert all("ucla-roms" in p and "roms-marbl-gpu" not in p for p in problems)
+
+
+def _after_a_make(
+    tmp_path: Path,
+    blueprint: ForgeBlueprint,
+    settings: dict[str, t.Any] | None = None,
+) -> str:
+    """What `cstar workplan check` says of a run step that waits for `blueprint`
+    to be made, and overrides `settings` of the result.
+    """
+    blueprint.to_yaml(tmp_path / "forge.yaml")
+    make = {
+        "name": "make",
+        "application": "forge",
+        "blueprint": str(tmp_path / "forge.yaml"),
+    }
+    run: dict[str, t.Any] = {
+        "name": "run",
+        "application": APP_NAME,
+        "blueprint": {"from_step": "make"},
+        "depends_on": ["make"],
+    }
+    if settings:
+        run["blueprint_overrides"] = {"namelist_overrides": settings}
+    workplan = tmp_path / "workplan.yaml"
+    text = {"name": "toy", "description": "toy", "steps": [make, run]}
+    workplan.write_text(yaml.safe_dump(text))
+    result = CliRunner().invoke(workplan_check, [str(workplan)])
+    return result.output
+
+
+def _made(**edits: dict[str, t.Any]) -> ForgeBlueprint:
+    """A GPU Forge blueprint without history output, its `edits` made by hand."""
+    blueprint = _gpu_forge("roms-marbl-gpu-0.3.1-default")
+    quiet = {"wrt_file_his": False, "wrt_file_avg": False}
+    edits["ocean_vars"] = {**quiet, **edits.get("ocean_vars", {})}
+    settings = dict(blueprint.model_settings)
+    for section, values in edits.items():
+        settings[section] = {**(settings.get(section) or {}), **values}
+    return blueprint.model_copy(update={"model_settings": settings})
+
+
+def test_deferred_step_of_an_online_sensitivity_run_passes(tmp_path: Path) -> None:
+    """With MARBL the make leaves the CDR-LiTE output off."""
+    blueprint = _made(
+        ocean_vars={"output_period_rst": 21600.0},
+        cdr_lite={"cdr_online_carbonate_sensitivity": True},
+        cdr_lite_output={"output_period": 3600.0, "nrpf": 24},
+        cppdefs={"cdr_lite": True},
+        param={"nt_cdr_oae": 1},
+    )
+
+    assert "nrpf_cdr_lite" not in _after_a_make(tmp_path, blueprint)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_deferred_parent_extracts_unless_the_blueprint_says_not(
+    tmp_path: Path, stored: bool
+) -> None:
+    blueprint = _made(extract_data={"do_extract": stored, "nrpf": 31})
+    child = NestedChild.model_validate(
+        {"grid_kwargs": {"nx": 8, "ny": 8, "N": 3, "theta_s": 5.0, "theta_b": 2.0}}
+    )
+    domain = blueprint.domain.model_copy(
+        update={"children": {"child": child}, "nest_period": 3600.0}
+    )
+
+    printed = _after_a_make(tmp_path, blueprint.model_copy(update={"domain": domain}))
+
+    assert ("nrpf_extract (31)" in printed) == stored
+
+
+def test_deferred_step_writes_the_cdr_output_the_make_turns_on(
+    tmp_path: Path,
+) -> None:
+    release = {
+        "name": "a",
+        "lat": 55.0,
+        "lon": 0.0,
+        "depth": 0.0,
+        "tracer_fluxes": {"ALK": 1.0},
+        "times": ["2012-01-01T00:00:00", "2012-01-02T00:00:00"],
+    }
+    forcing = {
+        "start_time": "2012-01-01T00:00:00",
+        "end_time": "2012-01-02T00:00:00",
+        "model_reference_date": "2000-01-01T00:00:00",
+        "releases": [release],
+    }
+    blueprint = _made(cdr_output={"do_cdr_output": False, "nrpf": 2})
+    cdr = blueprint.cdr.model_validate({"mode": "simple", "cdr_forcing": forcing})
+    blueprint = blueprint.model_copy(update={"cdr": cdr})
+    blueprint.model_settings["cdr_output"]["output_period"] = 86400.0
+    restart = {"basic_output_settings": {"output_period_rst": 3 * 86400}}
+
+    assert "nrpf_cdr (2)" in _after_a_make(tmp_path, blueprint, restart)

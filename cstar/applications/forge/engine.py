@@ -618,7 +618,32 @@ def nested_children_problems(
     return problems
 
 
-def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
+def _output_stream_problems(cfg: ForgeBlueprint, roms_ref: str | None) -> list[str]:
+    """The output stream whose files do not divide the restart period, on the
+    settings as the end of the make will have them: it refuses them there, once
+    every input is made.
+    """
+    with warnings.catch_warnings():
+        # A non-semver pin warned on the settings validation.
+        warnings.simplefilter("ignore", UserWarning)
+        settings_cls = run_time_settings_for_ref(roms_ref)
+    try:
+        check_settings_output_streams(
+            settings_as_made(
+                cfg.model_settings,
+                cdr_mode=cfg.cdr.mode,
+                settings_cls=settings_cls,
+                nest_period=cfg.domain.nest_period if cfg.domain.is_parent else None,
+            ),
+            settings_cls,
+            cppdefs_to_namelist=True,
+        )
+    except ValueError as exc:
+        return [str(exc)]
+    return []
+
+
+def blueprint_problems(cfg: ForgeBlueprint, *, configure: bool = True) -> list[str]:
     """The settings problems that refuse ``cfg`` before any source data is staged.
 
     The first problem is a ``code.roms_tools`` pin the installed roms-tools does not
@@ -668,34 +693,6 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
             )
         except ValueError as exc:
             problems.append(str(exc))
-    if not settings_problems:
-        # Each output stream's file length against the restart period, on the
-        # settings as the end of the make will have them: it refuses them there,
-        # once every input is made.
-        with warnings.catch_warnings():
-            # A non-semver pin warned on the validation above.
-            warnings.simplefilter("ignore", UserWarning)
-            settings_cls = run_time_settings_for_ref(roms_ref)
-        settings = cfg.model_settings
-        if cfg.domain.children and settings.get("extract_data") is not None:
-            # generation writes the period itself (GENERATION_DERIVED_LEAF_KEYS)
-            extract = {
-                **settings["extract_data"],
-                "extract_period": cfg.domain.nest_period,
-            }
-            settings = {**settings, "extract_data": extract}
-        try:
-            check_settings_output_streams(
-                settings_as_made(
-                    settings,
-                    cdr_mode=cfg.cdr.mode,
-                    settings_cls=settings_cls,
-                ),
-                settings_cls,
-                cppdefs_to_namelist=True,
-            )
-        except ValueError as exc:
-            problems.append(str(exc))
     # Loading already refused a release tag; a commit hash is decided here, once
     # it is resolved to its release.
     if templates_problem := compile_time_templates_problem(
@@ -740,6 +737,18 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
         roms_ref=roms_ref,
         use_pio=cfg.use_pio,
     )
+    if not settings_problems:
+        # Last, so that a clearer problem above is listed first.
+        stream_problems = _output_stream_problems(cfg, roms_ref)
+        if configure:
+            problems += stream_problems
+        else:
+            for problem in stream_problems:
+                logger.warning(
+                    "This run stops before the build configuration and goes on, "
+                    "but a whole make would be refused: %s",
+                    problem,
+                )
     return problems
 
 
@@ -852,7 +861,11 @@ def process_forge_blueprint(
 
     for warning in blueprint_pin_check(cfg).warnings(cfg.name):
         logger.warning(warning)
-    problems = blueprint_problems(cfg) if validate else _roms_tools_pin_problems(cfg)
+    if validate:
+        # a run that stops before configure_build never meets the stream check
+        problems = blueprint_problems(cfg, configure=configure and only_inputs is None)
+    else:
+        problems = _roms_tools_pin_problems(cfg)
     if problems:
         raise InvalidForgeBlueprintError(problems)
 

@@ -86,7 +86,6 @@ from cstar.applications.forge.engine import (
 # the executor can share it.
 from cstar.applications.forge.namelist_model import (
     BgcMode,
-    NamelistConsistencyError,
     bgc_mode_from_cppdefs,
     cdr_nz_chd_from_file,
     cdr_releases_time_interpolation,
@@ -1680,22 +1679,7 @@ def build_forge_blueprint(
     # missing the processing-filled sections (title/grid/initial/forcing/
     # s_coord/reference_date_settings, populated later at generate_inputs()/
     # executor time) -- none of which affect any output-stream field.
-    try:
-        check_settings_output_streams(precheck_settings, settings_cls)
-    except NamelistConsistencyError as exc:
-        if exc.section == "extract_data_settings":
-            # The extract values are resolver-derived (child DomainSpec
-            # metadata 'period' x a seeded nrpf) -- name that knob
-            # explicitly, since it's what the author actually edits, and
-            # the general message above doesn't know it exists.
-            raise NamelistConsistencyError(
-                f"{exc} Adjust the child DomainSpec metadata 'period' or "
-                "the extract_data overrides.",
-                rule=exc.rule,
-                section=exc.section,
-                keys=exc.keys,
-            ) from exc
-        raise
+    check_settings_output_streams(precheck_settings, settings_cls)
     if application == GPU_APP_NAME:
         _check_gpu_target(
             settings,

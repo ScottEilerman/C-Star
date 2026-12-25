@@ -22,6 +22,7 @@ from cstar.applications.forge.namelist_model import (
     namelist_ref_for_application,
     namelist_schema_for,
     run_time_settings_for_ref,
+    settings_as_made,
 )
 from cstar.applications.ucla_roms_gpu.models import APP_NAME as GPU_APP_NAME
 from cstar.roms.namelist import (
@@ -72,14 +73,14 @@ def _tracer_counts(releases: list[Any]) -> dict[str, int]:
     return {"nt_cdr_oae": pairs, "nt_cdr_dor": len(lite) - pairs}
 
 
-def _settings_after_generation(cfg: ForgeBlueprint) -> tuple[dict[str, Any], str]:
-    """Return the stored settings with the values generation will write, as far as
-    the blueprint fixes them, and why the CDR tracers cannot be counted (or "").
+def _settings_after_generation(
+    cfg: ForgeBlueprint, tier: type
+) -> tuple[dict[str, Any], str]:
+    """Return the stored settings as the make leaves them, as far as the blueprint
+    fixes them, and why the CDR tracers cannot be counted (or "").
     """
     settings = copy.deepcopy({"cppdefs": {}, **cfg.model_settings})
     derived = known_derived_values(cfg)
-    if cfg.domain.is_parent:
-        derived["extract_data"]["do_extract"] = True
     derived["river_frc"] = {"river_source": bool(cfg.forcing.river)}
     uncounted = ""
     if cfg.cdr.mode != "none":
@@ -89,13 +90,16 @@ def _settings_after_generation(cfg: ForgeBlueprint) -> tuple[dict[str, Any], str
         derived["param"].update(_tracer_counts(releases))
     elif cfg.cdr.mode == "netcdf" and settings["cppdefs"].get("cdr_lite"):
         uncounted = "the CDR tracers are read off the CDR forcing file"
-    if settings["cppdefs"].get("cdr_lite"):
-        # Forge switches the stream on: nothing else holds the tracers' results
-        derived["cdr_lite_output"] = {"do_cdr_lite_output": True}
     for section, values in derived.items():
         if values:
             settings.setdefault(section, {}).update(values)
-    return settings, uncounted
+    made = settings_as_made(
+        settings,
+        cdr_mode=cfg.cdr.mode,
+        settings_cls=tier,
+        nest_period=cfg.domain.nest_period if cfg.domain.is_parent else None,
+    )
+    return made, uncounted
 
 
 def _written_settings(
@@ -174,7 +178,7 @@ def emitted_run(cfg: ForgeBlueprint) -> EmittedRun:
         schema = (gpu_namelist_schema_for_ref if is_gpu else namelist_schema_for_ref)(
             pin
         )
-    settings, uncounted = _settings_after_generation(cfg)
+    settings, uncounted = _settings_after_generation(cfg, tier)
     blueprint: dict[str, Any] = {
         "runtime_params": {
             "start_date": cfg.run.start_date,

@@ -154,55 +154,78 @@ def tracer_problems(settings: _Settings, schema: type[RomsNamelistBase]) -> list
     return _refusals(lambda: check_gpu_tracer_count(settings))
 
 
+_STREAM_GROUPS: t.Final = (
+    "basic_output_settings",
+    "bgc_settings",
+    "cdr_output_settings",
+    "cdr_lite_output_settings",
+    "cdr_gas_exch_output_settings",
+    "random_output_settings",
+    "sponge_tune_settings",
+    "upscale_settings",
+    "extract_data_settings",
+)
+"""The namelist groups of the output streams roms-marbl-gpu 0.2.0 has; the other
+streams C-Star knows are features it refuses."""
+
+
 def output_stream_problems(
     settings: _Settings, schema: type[RomsNamelistBase]
 ) -> list[str]:
-    """Say when the file length of an output stream the GPU model writes does not
-    divide the restart period, on which the model stops at start-up.
+    """Say when the files of an output stream do not divide the restart period.
+
+    From 0.2.0 roms-marbl-gpu stops at start-up on any stream it writes. It does
+    not on ``v0.1.3-beta``, where the history, average and boundary export files
+    are checked for C-Star's launch, which stops the run; so is the sponge tuning
+    output that the model ignores with ``apply_sponge_tune`` off. A stream that is
+    off is never a problem.
 
     Parameters
     ----------
     settings : Mapping[str, Mapping[str, Any]]
         Every value the run's namelist will hold, by group.
     schema : type[RomsNamelistBase]
-        The namelist schema of the pinned model release. A release that reads
-        ``cppdefs.opt`` (v0.1.3-beta) does not make this check, and passes.
+        The namelist schema of the pinned model release.
 
     Returns
     -------
     list[str]
-        The first stream that breaks the rule, if any.
+        The message for the first such stream, or nothing.
     """
+
+    def refusals(groups: t.Iterable[str], **words: str) -> list[str]:
+        streams = {group: settings.get(group) or {} for group in groups}
+        # every switch compiled in: the namelist alone gates a stream
+        built = dict.fromkeys(("marbl", "marbl_diags", "cdr_forcing"), True)
+        built["upscaling"] = True
+        if schema.reads_cppdefs_opt:
+            built = {"marbl": True, "upscaling": True}
+        return _refusals(
+            lambda: check_output_streams_divide_rst(
+                streams, built, schema=schema, **words
+            )
+        )
+
     if schema.reads_cppdefs_opt:
-        return []
+        return refusals(("basic_output_settings", "upscale_settings"))
 
     def on(group: str, key: str) -> bool:
         return bool((settings.get(group) or {}).get(key))
 
-    # the streams of the model's `check_output_divides_rst` calls (src/host/), each
-    # behind its own switch
-    groups = [
-        "basic_output_settings",
-        "cdr_output_settings",
-        "cdr_lite_output_settings",
-        "cdr_gas_exch_output_settings",
-        "random_output_settings",
-        "upscale_settings",
-        "extract_data_settings",
-    ]
-    if on("marbl_biogeochemistry_settings", "use_marbl"):
-        groups.append("bgc_settings")
-    if on("sponge_tune_settings", "apply_sponge_tune"):
-        groups.append("sponge_tune_settings")
-    streams = {group: settings.get(group) or {} for group in groups}
-    # one build has every stream: the switches above decide
-    built = dict.fromkeys(("marbl", "marbl_diags", "cdr_forcing", "upscaling"), True)
-    return [
-        f"The GPU model stops at start-up on this output stream: {problem}"
-        for problem in _refusals(
-            lambda: check_output_streams_divide_rst(streams, built, schema=schema)
-        )
-    ]
+    unread = set()
+    if not on("marbl_biogeochemistry_settings", "use_marbl"):
+        unread.add("bgc_settings")
+    sponge = on("sponge_tune_settings", "apply_sponge_tune")
+    if not sponge:
+        unread.add("sponge_tune_settings")
+    found = refusals(
+        (group for group in _STREAM_GROUPS if group not in unread),
+        stops="roms-marbl-gpu stops at start-up",
+    )
+    if found or sponge:
+        return found
+    # in the words of C-Star's launch, which checks what the model ignores here
+    return refusals(("basic_output_settings", "sponge_tune_settings"))
 
 
 def namelist_problems(

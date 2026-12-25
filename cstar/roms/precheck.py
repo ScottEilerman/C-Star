@@ -742,6 +742,7 @@ def check_output_streams_divide_rst(
     cppdefs: Mapping[str, Any] | None = None,
     *,
     schema: type[RomsNamelistBase] | None = None,
+    stops: str = "ucla-roms >= 0.5.0 aborts at startup",
 ) -> None:
     """Raise ``NamelistConsistencyError`` if any enabled ucla-roms output
     stream's file rollover frequency (``nrpf * output_period``) would not
@@ -779,6 +780,8 @@ def check_output_streams_divide_rst(
         gate changed between releases (``sflx``). Defaults to
         ``type(settings)`` for a live ``RomsNamelistBase``; ``None`` otherwise
         counts as the newest schema, as a branch pin does.
+    stops
+        Who stops on such a stream, as the message says it.
 
     Notes
     -----
@@ -833,7 +836,7 @@ def check_output_streams_divide_rst(
                 f"{check.section}.{check.period_field} ({period} s) = "
                 f"{newfile_freq} s must be positive and evenly divide "
                 f"basic_output_settings.output_period_rst ({output_period_rst} s): "
-                f"ucla-roms >= 0.5.0 aborts at startup otherwise "
+                f"{stops} otherwise "
                 f"(check_output_divides_rst, stream '{check.label}', "
                 f"partial-file prevention). Adjust {check.section}."
                 f"{check.nrpf_field} or {check.section}.{check.period_field}.",

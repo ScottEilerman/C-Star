@@ -59,6 +59,12 @@ OutputSpec (``specs/OutputSpec/<name>.yaml``)
    partially written file. ``monthly-restarts`` restarts at month starts, and
    its stream cadences are not tied to the restart period.
 
+   .. _forge-output-files:
+
+   With restarts on, the length of a file of each output stream that is on
+   (records per file times output period) has to divide the restart period.
+   With ``monthly_restarts``, this holds before ucla-roms 0.17.0 only.
+
 CdrSpec (``specs/CdrSpec/<name>.yaml``)
    Optional carbon dioxide removal forcing. Nothing is bundled; the wizard's
    Run setup section creates one from a netCDF file or by hand.

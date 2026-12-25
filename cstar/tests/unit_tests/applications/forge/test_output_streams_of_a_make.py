@@ -5,22 +5,38 @@ a make starts, not when its inputs have all been made.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
 from cstar.applications.forge.blueprint import NestedChild
-from cstar.applications.forge.engine import blueprint_problems, process_forge_blueprint
+from cstar.applications.forge.engine import (
+    blueprint_problems,
+    process_forge_blueprint,
+    split_model_settings,
+)
+from cstar.applications.forge.executor import ForgeExecutor
+from cstar.applications.forge.host import HostPaths
+from cstar.applications.forge.input_generator import extract_data_settings
+from cstar.applications.forge.namelist_model import (
+    canonical_output_sections_for_precheck,
+    run_time_settings_for_ref,
+    settings_as_made,
+)
 from cstar.base.exceptions import InvalidForgeBlueprintError
 from cstar.cli.workplan.check import app as workplan_check
+from cstar.roms.precheck import _STREAM_CHECKS
 from cstar.tests.unit_tests.applications.forge.test_early_refusals import (
     _merge,
     _resolve,
 )
 from cstar.tests.unit_tests.applications.forge.test_forge_blueprint import (
+    _PHYSICS_ONLY_FORCING,
     _build_cdr_lite,
     _cdr_lite_forcing,
+    _cdr_lite_release,
 )
 
 if TYPE_CHECKING:
@@ -29,6 +45,7 @@ if TYPE_CHECKING:
     from cstar.applications.forge.blueprint import ForgeBlueprint
 
 _DAY = 86400.0
+_CHILD = {"nx": 8, "ny": 8, "N": 3, "theta_s": 5.0, "theta_b": 2.0, "hc": 250.0}
 _HALF_YEAR = {"wrt_file_rst": True, "output_period_rst": 181 * _DAY}
 
 
@@ -125,6 +142,13 @@ def test_the_cdr_lite_stream_the_make_turns_on() -> None:
     assert "cdr_lite_output_settings.nrpf_cdr_lite (31)" in problem
 
 
+def _release() -> dict[str, Any]:
+    """A release for a build with MARBL, or without any BGC."""
+    release = _cdr_lite_release()
+    release.pop("tracer_set", None)
+    return release
+
+
 def _with_forcing(model: str = "roms-marbl-0.18-default") -> ForgeBlueprint:
     """A MARBL blueprint with an active CDR forcing."""
     cdr = {"mode": "simple", "cdr_forcing": _cdr_lite_forcing()}
@@ -173,6 +197,7 @@ def test_the_extraction_period_is_the_domain_one(
     problems = blueprint_problems(bp.model_copy(update={"domain": domain}))
 
     assert any("nrpf_extract (24)" in p for p in problems) == stops
+    assert all("domain.nest_period" in p for p in problems)
 
 
 @pytest.mark.parametrize("built", [True, False])
@@ -202,3 +227,178 @@ def test_an_active_forcing_compiles_the_cdr_stream_of_an_older_release() -> None
     (problem,) = blueprint_problems(bp)
 
     assert "cdr_output_settings.nrpf_cdr (31)" in problem
+
+
+def _parent(bp: ForgeBlueprint, nest_period: float = 3600.0) -> ForgeBlueprint:
+    child = {"grid_kwargs": _CHILD}
+    domain = bp.domain.model_copy(
+        update={
+            "children": {"child": NestedChild.model_validate(child)},
+            "nest_period": nest_period,
+        }
+    )
+    return bp.model_copy(update={"domain": domain})
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_parent_extracts_unless_its_settings_say_not(stored: bool) -> None:
+    """The stored switch wins over the one generation sets."""
+    bp = _resolve()
+    settings = _merge(
+        bp.model_settings,
+        {"ocean_vars": {**_HALF_YEAR, "wrt_file_his": False, "wrt_file_avg": False}},
+    )
+    settings["extract_data"] = {**settings["extract_data"], "do_extract": stored}
+    bp = _parent(bp.model_copy(update={"model_settings": settings}), 7000.0)
+
+    problems = blueprint_problems(bp)
+
+    assert any("nrpf_extract" in p for p in problems) == stored
+
+
+@pytest.mark.parametrize(
+    ("stream", "section", "extra"),
+    [
+        (
+            "nrpf_cdr_gas",
+            "cdr_gas_exch_output",
+            {"do_cdr_gas_exch_output": True},
+        ),
+        ("nrpf_cdr", "cdr_output", {"do_cdr_output": True}),
+    ],
+    ids=["gas-exchange", "cdr"],
+)
+def test_a_cdr_stream_switches_on_the_cppdef_an_older_release_needs(
+    stream: str, section: str, extra: dict[str, bool]
+) -> None:
+    """No CDR forcing: the stream alone makes the make set ``cdr_forcing``."""
+    bp = _edit(
+        _resolve("roms-marbl-0.15-default"),
+        ocean_vars={**_HALF_YEAR, "wrt_file_his": False, "wrt_file_avg": False},
+        cppdefs={"cdr_forcing": False},
+        **{section: {**extra, "output_period": _DAY, "nrpf": 31}},
+    )
+
+    (problem,) = blueprint_problems(bp)
+
+    assert f"{stream} (31)" in problem
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"only_inputs": ["grid"]}, {"configure": False}],
+    ids=["only-inputs", "no-configure"],
+)
+def test_a_run_that_never_configures_the_build_warns(
+    options: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    class Stop(Exception):
+        pass
+
+    def factory(*_: Any, **__: Any) -> Any:
+        raise Stop
+
+    with pytest.raises(Stop):
+        process_forge_blueprint(_history(31), executor_factory=factory, **options)
+
+    assert "nrpf_his (31)" in caplog.text
+
+
+def test_a_clearer_problem_is_listed_first() -> None:
+    """``cppdefs.marbl`` on in a blueprint that builds no MARBL."""
+    bp = _history(31)
+    bp = bp.model_copy(update={"code": bp.code.model_copy(update={"marbl": None})})
+
+    first, second = blueprint_problems(bp)
+
+    assert "cppdefs.marbl is on" in first
+    assert "nrpf_his (31)" in second
+
+
+def _configured(cfg: ForgeBlueprint, tmp_path: Path) -> dict[str, Any]:
+    """The settings `configure_build` leaves, on stand-ins for what generation
+    writes.
+    """
+    host = HostPaths(working_dir=tmp_path, source_data_cache=tmp_path, system="test")
+    executor = "cstar.applications.forge.executor"
+    with patch(f"{executor}.rt.Grid"), patch(f"{executor}.rt.align_grids"):
+        builder = ForgeExecutor.from_forge_blueprint(cfg, host=host)
+    builder._settings_run_time.update(
+        grid={"grid_file": "grid.nc"},
+        s_coord={"theta_s": 5.0, "theta_b": 2.0, "tcline": 250.0},
+        initial={"initial_file": "ic.nc"},
+        forcing={"surface_forcing_path": "frc.nc"},
+    )
+    if cfg.domain.is_parent:
+        child = {"N": 3, "theta_s": 5.0, "theta_b": 2.0, "hc": 250.0}
+        builder._settings_run_time.setdefault("extract_data", {}).update(
+            extract_data_settings("d", {"child": child}, cfg.domain.nest_period)
+        )
+    if cfg.model_settings["cppdefs"].get("cdr_lite"):
+        builder._settings_run_time["param"]["nt_cdr_oae"] = 1
+    run, compiled = split_model_settings(cfg)
+    with (
+        patch(f"{executor}.render_roms_settings") as render,
+        patch(f"{executor}.write_roms_namelist"),
+    ):
+        render.return_value = {"location": str(tmp_path), "filter": {"files": ["a"]}}
+        builder.configure_build(compile_time_settings=compiled, run_time_settings=run)
+    return builder._settings_run_time | {
+        "cppdefs": builder._settings_compile_time["cppdefs"]
+    }
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["as-resolved", "extract-off"])
+@pytest.mark.parametrize("parent", [False, True], ids=["alone", "parent"])
+@pytest.mark.parametrize(
+    ("bgc_mode", "forced"),
+    [
+        ("marbl", False),
+        ("marbl", True),
+        ("cdr_lite", True),
+        ("none", False),
+        ("none", True),
+    ],
+)
+def test_settings_as_made_are_what_configure_build_leaves(
+    tmp_path: Path, bgc_mode: str, forced: bool, parent: bool, stored: bool
+) -> None:
+    """The switches, periods and counts of every output stream."""
+    over: dict[str, Any] = {"bgc_mode": bgc_mode}
+    if bgc_mode != "marbl":
+        over["forcing_inputs"] = _PHYSICS_ONLY_FORCING
+    if forced:
+        release = _cdr_lite_release if bgc_mode == "cdr_lite" else _release
+        over["cdr"] = {
+            "mode": "simple",
+            "cdr_forcing": _cdr_lite_forcing(release()),
+        }
+    cfg = _resolve("roms-marbl-0.18-default", **over)
+    if parent:
+        cfg = _parent(cfg)
+        cfg.model_settings.setdefault("extract_data", {})["nrpf"] = 31
+    if stored:
+        cfg.model_settings.setdefault("extract_data", {})["do_extract"] = False
+    tier = run_time_settings_for_ref(cfg.code.roms.branch or cfg.code.roms.commit)
+
+    made = settings_as_made(
+        cfg.model_settings,
+        cdr_mode=cfg.cdr.mode,
+        settings_cls=tier,
+        nest_period=cfg.domain.nest_period if cfg.domain.is_parent else None,
+    )
+    left = _configured(cfg, tmp_path)
+
+    def streams(settings: dict[str, Any]) -> dict[str, Any]:
+        groups = canonical_output_sections_for_precheck(dict(settings), tier)
+        return {
+            f"{check.section}.{key}": (groups.get(check.section) or {}).get(key)
+            for check in _STREAM_CHECKS
+            if check.section in groups
+            for key in (*check.gate_fields, check.period_field, check.nrpf_field)
+        }
+
+    assert streams(made) == streams(left)
+    assert bool(made["cppdefs"].get("cdr_forcing")) == bool(
+        left["cppdefs"].get("cdr_forcing")
+    )

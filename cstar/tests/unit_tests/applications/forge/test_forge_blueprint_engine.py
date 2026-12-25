@@ -434,7 +434,8 @@ class TestClobber:
     def test_a_refused_blueprint_deletes_nothing(self, clobber_step, monkeypatch):
         root, host = clobber_step
         monkeypatch.setattr(
-            "cstar.applications.forge.engine.blueprint_problems", lambda cfg: ["bad"]
+            "cstar.applications.forge.engine.blueprint_problems",
+            lambda cfg, **_: ["bad"],
         )
 
         with pytest.raises(Exception, match="bad"):

@@ -177,6 +177,11 @@ any data, and lists every problem it finds:
    The blueprint `wio-toy-example` has invalid values:
      Forge would ignore these unknown settings keys: botom_drag (did you mean bottom_drag?).
 
+One of these checks is that the files of every output stream that is on
+:ref:`divide the restart period <forge-output-files>`. A run with
+``--only-inputs`` or ``--no-configure`` writes no model blueprint and only warns
+about it.
+
 .. _forge-roms-tools-pin:
 
 Pinning roms-tools
@@ -239,14 +244,7 @@ Processing
 The ``application: forge`` field routes the blueprint to Forge, which runs
 three stages: stage the source data, generate the input files, and configure
 the build (render ``cppdefs.opt`` and ``namelist.nml`` and write the
-UCLA-ROMS blueprint).
-
-With restarts written every fixed period, the length of a file of each output
-stream that is on (records per file times output period) has to divide that
-period. ``cstar blueprint check``, ``cstar workplan check`` and the start of
-the run refuse a blueprint that breaks this, before any data is staged.
-
-``cstar forge run`` runs the same stages with Forge's full option set:
+UCLA-ROMS blueprint). ``cstar forge run`` runs the same stages with Forge's full option set:
 
 .. code-block:: console
 

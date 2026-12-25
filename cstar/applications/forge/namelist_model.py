@@ -974,15 +974,17 @@ def settings_as_made(
     *,
     cdr_mode: str,
     settings_cls: type[_RunTimeSettingsCommon],
+    nest_period: float | None = None,
 ) -> dict[str, Any]:
-    """Return a copy of forge's ``settings`` with the output switches a make turns
-    on by itself, as ``configure_build`` leaves them.
+    """Return a copy of forge's ``settings`` with the output streams as a make
+    leaves them: what generation writes and ``configure_build`` turns on.
 
     A build without MARBL whose tracers are CDR-LiTE writes their stream; with
     MARBL, an active CDR forcing writes ``cdr_output``; and ``cppdefs.cdr_forcing``
-    follows the CDR forcing and streams. The CDR-LiTE section is added when
-    `settings` has none, its other values being the defaults; ``cdr_output`` is
-    not.
+    follows the CDR forcing and streams. A parent writes its extraction every
+    ``nest_period``; whether it writes it at all is the stored ``do_extract``,
+    which overrides what generation sets. A missing CDR output section is added,
+    its other values being the defaults.
 
     Parameters
     ----------
@@ -992,6 +994,9 @@ def settings_as_made(
         The mode of the CDR forcing; ``"none"`` when there is none.
     settings_cls : type
         The run-time settings tier of the effective ref.
+    nest_period : float or None
+        The domain's extraction period for a parent; None for a domain without
+        children, or for settings that already hold the generated values.
     """
     cppdefs = dict(settings.get("cppdefs") or {})
     made = {**settings, "cppdefs": cppdefs}
@@ -1000,8 +1005,11 @@ def settings_as_made(
     if bgc_mode == "cdr_lite":
         lite = made.get("cdr_lite_output") or {}
         made["cdr_lite_output"] = {**lite, "do_cdr_lite_output": True}
-    if cdr_active and bgc_mode == "marbl" and made.get("cdr_output") is not None:
-        made["cdr_output"] = {**made["cdr_output"], "do_cdr_output": True}
+    if cdr_active and bgc_mode == "marbl":
+        cdr = made.get("cdr_output") or {}
+        made["cdr_output"] = {**cdr, "do_cdr_output": True}
+    if nest_period is not None and made.get("extract_data") is not None:
+        made["extract_data"] = {**made["extract_data"], "extract_period": nest_period}
     # MARBL or not is for the other rules to refuse; here only the cppdef is asked
     streams_need_cdr = check_cdr_output_sections(
         made, bgc_mode_is_marbl=True, settings_cls=settings_cls
@@ -1040,15 +1048,31 @@ def check_settings_output_streams(
     if not output_precheck_applies_to(settings_cls):
         return
     cppdefs = settings.get("cppdefs") or {}
-    check_output_streams_divide_rst(
-        canonical_output_sections_for_precheck(
-            dict(settings),
-            settings_cls,
-            cppdefs=cppdefs if cppdefs_to_namelist else None,
-        ),
-        cppdefs_for_precheck(cppdefs, settings.get("upscale_output", {}), settings_cls),
-        settings_cls=settings_cls,
+    sections = canonical_output_sections_for_precheck(
+        dict(settings),
+        settings_cls,
+        cppdefs=cppdefs if cppdefs_to_namelist else None,
     )
+    try:
+        check_output_streams_divide_rst(
+            sections,
+            cppdefs_for_precheck(
+                cppdefs, settings.get("upscale_output", {}), settings_cls
+            ),
+            settings_cls=settings_cls,
+        )
+    except NamelistConsistencyError as exc:
+        if exc.section != "extract_data_settings":
+            raise
+        # generation writes the period, so name what an author can change
+        raise NamelistConsistencyError(
+            f"{exc} The extraction period is domain.nest_period (the child "
+            "DomainSpec metadata 'period'): change that, or the extract_data "
+            "overrides.",
+            rule=exc.rule,
+            section=exc.section,
+            keys=exc.keys,
+        ) from exc
 
 
 def check_marbl_step_averages(
