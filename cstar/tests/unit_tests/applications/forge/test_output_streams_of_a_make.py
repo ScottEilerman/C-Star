@@ -152,3 +152,20 @@ def test_a_stream_the_cppdefs_switch_off_is_not_counted(built: bool) -> None:
     problems = [p for p in blueprint_problems(bp) if "nrpf_diag" in p]
 
     assert bool(problems) == built
+
+
+def test_an_active_forcing_compiles_the_cdr_stream_of_an_older_release() -> None:
+    """Before ucla-roms 0.17.0 the stream also needs cppdefs.cdr_forcing, which
+    the make switches on.
+    """
+    bp = _edit(
+        _resolve("roms-marbl-0.15-default"),
+        ocean_vars={**_HALF_YEAR, "wrt_file_his": False, "wrt_file_avg": False},
+        cdr_output={"do_cdr_output": True, "output_period": _DAY, "nrpf": 31},
+        cppdefs={"cdr_forcing": False},
+    )
+    bp = bp.model_copy(update={"cdr": bp.cdr.model_copy(update={"mode": "simple"})})
+
+    (problem,) = blueprint_problems(bp)
+
+    assert "cdr_output_settings.nrpf_cdr (31)" in problem
