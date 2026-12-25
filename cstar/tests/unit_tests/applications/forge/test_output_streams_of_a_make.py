@@ -4,14 +4,12 @@ a make starts, not when its inputs have all been made.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
-from cstar.applications.forge.blueprint import ForgeBlueprint
 from cstar.applications.forge.engine import blueprint_problems, process_forge_blueprint
 from cstar.base.exceptions import InvalidForgeBlueprintError
 from cstar.cli.workplan.check import app as workplan_check
@@ -22,6 +20,11 @@ from cstar.tests.unit_tests.applications.forge.test_early_refusals import (
 from cstar.tests.unit_tests.applications.forge.test_forge_blueprint import (
     _build_cdr_lite,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from cstar.applications.forge.blueprint import ForgeBlueprint
 
 _DAY = 86400.0
 _HALF_YEAR = {"wrt_file_rst": True, "output_period_rst": 181 * _DAY}
@@ -92,9 +95,7 @@ def test_refused_before_anything_is_made() -> None:
 
 
 @pytest.mark.parametrize("records", [31, 1])
-def test_workplan_check(
-    tmp_path: Path, records: int
-) -> None:
+def test_workplan_check(tmp_path: Path, records: int) -> None:
     blueprint = tmp_path / "forge.yaml"
     _history(records).to_yaml(blueprint)
     step = {"name": "make", "application": "forge", "blueprint": str(blueprint)}
