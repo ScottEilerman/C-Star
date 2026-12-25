@@ -54,13 +54,16 @@ from cstar.applications.forge.blueprint import (
 from cstar.applications.forge.file_system import ForgeFileSystemManager
 from cstar.applications.forge.host import HostPaths
 from cstar.applications.forge.namelist_model import (
+    NamelistConsistencyError,
     RunTimeSettingsV0_12_0,
     check_cdr_releases,
     check_forcing_coverage,
     check_gpu_settings,
     check_marbl_bgc_inputs,
+    check_settings_output_streams,
     namelist_ref_for_application,
     run_time_settings_for_ref,
+    settings_as_made,
     validate_run_time_sections,
 )
 from cstar.applications.forge.stack import blueprint_pin_check
@@ -625,6 +628,9 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
     against the run-time schema of the pinned ucla-roms release and requires
     ``code.templates_compile_time`` where that release reads
     ``cppdefs.opt`` (:func:`~cstar.applications.forge.blueprint.compile_time_templates_problem`),
+    checks that the file length of each output stream the make will leave on divides
+    the restart period
+    (:func:`~cstar.applications.forge.namelist_model.check_settings_output_streams`),
     then runs :func:`check_forcing_coverage`, :func:`check_marbl_bgc_inputs`,
     :func:`check_cdr_releases` and :func:`check_derived_overrides`, and the child
     rules of :func:`nested_children_problems`. Each reads only
@@ -662,6 +668,26 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
                 pin,
             )
         except ValueError as exc:
+            problems.append(str(exc))
+    if not settings_problems:
+        # Each output stream's file length against the restart period, on the
+        # settings as the end of the make will have them: it refuses them there,
+        # once every input is made.
+        with warnings.catch_warnings():
+            # A non-semver pin warned on the validation above.
+            warnings.simplefilter("ignore", UserWarning)
+            settings_cls = run_time_settings_for_ref(roms_ref)
+        try:
+            check_settings_output_streams(
+                settings_as_made(
+                    cfg.model_settings,
+                    cdr_mode=cfg.cdr.mode,
+                    settings_cls=settings_cls,
+                ),
+                settings_cls,
+                cppdefs_to_namelist=True,
+            )
+        except NamelistConsistencyError as exc:
             problems.append(str(exc))
     # Loading already refused a release tag; a commit hash is decided here, once
     # it is resolved to its release.

@@ -1,9 +1,10 @@
 """Check a planned GPU run against the limits roms-marbl-gpu stops on.
 
 The model finds these only once it runs, after the build and the queue: a feature it
-does not have, more tracers than it advects, an output record with more variables
+does not have, an output stream whose files do not divide the restart period, more
+tracers than it advects, an output record with more variables
 than its writer holds, a tile too large to write its restart, more forcing files than it
-reads, and carbonate sensitivities that do not span the run. The first three follow from
+reads, and carbonate sensitivities that do not span the run. The first four follow from
 the namelist (:func:`namelist_problems`); the others also need the run window and what
 other steps write, so they are checked against the workplan (:func:`workplan_findings`).
 """
@@ -153,32 +154,55 @@ def tracer_problems(settings: _Settings, schema: type[RomsNamelistBase]) -> list
     return _refusals(lambda: check_gpu_tracer_count(settings))
 
 
-def boundary_export_problems(
+def output_stream_problems(
     settings: _Settings, schema: type[RomsNamelistBase]
 ) -> list[str]:
-    """Say when the boundary export (the ``_uscl`` files) does not fit the restarts.
+    """Say when the file length of an output stream the GPU model writes does not
+    divide the restart period, on which the model stops at start-up.
 
     Parameters
     ----------
     settings : Mapping[str, Mapping[str, Any]]
         Every value the run's namelist will hold, by group.
     schema : type[RomsNamelistBase]
-        The namelist schema of the pinned model release.
+        The namelist schema of the pinned model release. A release that reads
+        ``cppdefs.opt`` (v0.1.3-beta) does not make this check, and passes.
 
     Returns
     -------
     list[str]
+        The first stream that breaks the rule, if any.
     """
-    streams = {
-        group: settings.get(group) or {}
-        for group in ("basic_output_settings", "upscale_settings")
-    }
-    # the model writes it in every build, given MARBL or CDR-LiTE tracers
-    # (`feature_problems` asks for those)
-    built = {"upscaling": True, "marbl": True}
-    return _refusals(
-        lambda: check_output_streams_divide_rst(streams, built, schema=schema)
-    )
+    if schema.reads_cppdefs_opt:
+        return []
+
+    def on(group: str, key: str) -> bool:
+        return bool((settings.get(group) or {}).get(key))
+
+    # the streams of the model's `check_output_divides_rst` calls (src/host/), each
+    # behind its own switch
+    groups = [
+        "basic_output_settings",
+        "cdr_output_settings",
+        "cdr_lite_output_settings",
+        "cdr_gas_exch_output_settings",
+        "random_output_settings",
+        "upscale_settings",
+        "extract_data_settings",
+    ]
+    if on("marbl_biogeochemistry_settings", "use_marbl"):
+        groups.append("bgc_settings")
+    if on("sponge_tune_settings", "apply_sponge_tune"):
+        groups.append("sponge_tune_settings")
+    streams = {group: settings.get(group) or {} for group in groups}
+    # one build has every stream: the switches above decide
+    built = dict.fromkeys(("marbl", "marbl_diags", "cdr_forcing", "upscaling"), True)
+    return [
+        f"The GPU model stops at start-up on this output stream: {problem}"
+        for problem in _refusals(
+            lambda: check_output_streams_divide_rst(streams, built, schema=schema)
+        )
+    ]
 
 
 def namelist_problems(
@@ -201,7 +225,7 @@ def namelist_problems(
     """
     problems = (
         feature_problems(settings, schema)
-        + boundary_export_problems(settings, schema)
+        + output_stream_problems(settings, schema)
         + tracer_problems(settings, schema)
         + record_problems(settings, schema, writers=writers)
     )
@@ -353,7 +377,7 @@ def _deferred_feature_problems(run: PlannedRun) -> list[str]:
             "param_settings": {k: v for k, v in param if k not in counts}
         }
     problems = feature_problems(settings, run.schema)
-    problems += boundary_export_problems(settings, run.schema)
+    problems += output_stream_problems(settings, run.schema)
     if advection := run.group("tracer_advection_settings"):
         numerics = run.group("numerics_settings")
         problems += tracer_advection_problems(

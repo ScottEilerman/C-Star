@@ -1,0 +1,3 @@
+``cstar blueprint check``, ``cstar workplan check`` and ``submit``, and every Forge run now refuse, before any job or input, output files that do not divide the restart period (records per file times output period), which stopped the run later.
+- A Forge blueprint is refused for any output stream the end of the make would refuse, including with ``--only-inputs``, ``--no-generate`` or ``--no-configure``, which never reached that check.
+- A ``ucla_roms_gpu`` step is refused for every stream roms-marbl-gpu 0.2.0 or later checks at start-up, not only the boundary export: history, averages, BGC (with MARBL), CDR, CDR-LiTE, gas exchange, random output, sponge tuning (with ``apply_sponge_tune``) and child boundary extraction.

@@ -969,6 +969,88 @@ def check_output_streams_divide_rst(
     )
 
 
+def settings_as_made(
+    settings: Mapping[str, Any],
+    *,
+    cdr_mode: str,
+    settings_cls: type[_RunTimeSettingsCommon],
+) -> dict[str, Any]:
+    """Return a copy of forge's ``settings`` with the output switches a make turns
+    on by itself, as ``configure_build`` leaves them.
+
+    A build without MARBL whose tracers are CDR-LiTE writes their stream; with
+    MARBL, an active CDR forcing writes ``cdr_output``; and ``cppdefs.cdr_forcing``
+    follows the CDR forcing and streams. The CDR-LiTE section is added when
+    `settings` has none, its other values being the defaults; ``cdr_output`` is
+    not.
+
+    Parameters
+    ----------
+    settings : Mapping[str, Any]
+        Run-time settings with a ``cppdefs`` section. Not changed.
+    cdr_mode : str
+        The mode of the CDR forcing; ``"none"`` when there is none.
+    settings_cls : type
+        The run-time settings tier of the effective ref.
+    """
+    cppdefs = dict(settings.get("cppdefs") or {})
+    made = {**settings, "cppdefs": cppdefs}
+    bgc_mode = bgc_mode_from_cppdefs(cppdefs)
+    cdr_active = cdr_mode != "none"
+    if bgc_mode == "cdr_lite":
+        lite = made.get("cdr_lite_output") or {}
+        made["cdr_lite_output"] = {**lite, "do_cdr_lite_output": True}
+    if cdr_active and bgc_mode == "marbl" and made.get("cdr_output") is not None:
+        made["cdr_output"] = {**made["cdr_output"], "do_cdr_output": True}
+    # MARBL or not is for the other rules to refuse; here only the cppdef is asked
+    streams_need_cdr = check_cdr_output_sections(
+        made, bgc_mode_is_marbl=True, settings_cls=settings_cls
+    )
+    if (
+        cdr_active
+        or streams_need_cdr
+        or (made.get("cdr_output") or {}).get("do_cdr_output")
+    ):
+        cppdefs["cdr_forcing"] = True
+    return made
+
+
+def check_settings_output_streams(
+    settings: Mapping[str, Any],
+    settings_cls: type[_RunTimeSettingsCommon],
+    *,
+    cppdefs_to_namelist: bool = False,
+) -> None:
+    """Raise ``NamelistConsistencyError`` if the file length of an output stream of
+    forge's ``settings`` does not divide the restart period
+    (:func:`cstar.roms.precheck.check_output_streams_divide_rst`), on the releases
+    that check it (:func:`output_precheck_applies_to`).
+
+    Parameters
+    ----------
+    settings : Mapping[str, Any]
+        Run-time settings with a ``cppdefs`` section.
+    settings_cls : type
+        The run-time settings tier of the effective ref.
+    cppdefs_to_namelist : bool
+        Lay the ``cppdefs`` section over the namelist groups as
+        :func:`build_namelist` does, so that a stream it switches off is not
+        counted.
+    """
+    if not output_precheck_applies_to(settings_cls):
+        return
+    cppdefs = settings.get("cppdefs") or {}
+    check_output_streams_divide_rst(
+        canonical_output_sections_for_precheck(
+            dict(settings),
+            settings_cls,
+            cppdefs=cppdefs if cppdefs_to_namelist else None,
+        ),
+        cppdefs_for_precheck(cppdefs, settings.get("upscale_output", {}), settings_cls),
+        settings_cls=settings_cls,
+    )
+
+
 def check_marbl_step_averages(
     settings: Mapping[str, Any],
     *,

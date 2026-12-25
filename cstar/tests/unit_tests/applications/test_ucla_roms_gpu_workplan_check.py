@@ -19,7 +19,10 @@ from cstar.applications.core import (
     get_application,
 )
 from cstar.applications.ucla_roms_gpu.models import APP_NAME, UclaRomsGpuBlueprint
-from cstar.applications.ucla_roms_gpu.workplan_check import emitted_run_warnings
+from cstar.applications.ucla_roms_gpu.workplan_check import (
+    emitted_run_warnings,
+    output_stream_problems,
+)
 from cstar.base.utils import deep_merge
 from cstar.cli.blueprint.check import check
 from cstar.cli.workplan.check import app as workplan_check
@@ -1196,3 +1199,126 @@ def test_a_run_of_unknown_length_is_not_refused(tmp_path: Path, plan: Plan) -> N
     assert found.problems == ()
     (warning,) = found.warnings
     assert "its length is not known, and if it reaches a restart: The GPU" in warning
+
+
+_TWO_DAY_FILES: dict[str, tuple[str, str, str]] = {
+    # stream: (group, switch, the end of the period and record-count keys)
+    "his": ("basic_output_settings", "wrt_file_his", "his"),
+    "avg": ("basic_output_settings", "wrt_file_avg", "avg"),
+    "bgc_his": ("bgc_settings", "wrt_bgc_his", "bgc_his"),
+    "bgc_avg": ("bgc_settings", "wrt_bgc_avg", "bgc_avg"),
+    "bgc_dia_his": ("bgc_settings", "wrt_bgc_dia_his", "bgc_dia_his"),
+    "bgc_dia_avg": ("bgc_settings", "wrt_bgc_dia_avg", "bgc_dia_avg"),
+    "cdr": ("cdr_output_settings", "do_cdr_output", "cdr"),
+    "cdr_lite": ("cdr_lite_output_settings", "do_cdr_lite_output", "cdr_lite"),
+    "cdr_gas": ("cdr_gas_exch_output_settings", "do_cdr_gas_exch_output", "cdr_gas"),
+    "random": ("random_output_settings", "do_random", "random"),
+    "upscale": ("upscale_settings", "do_upscale", "upscale"),
+    "extract": ("extract_data_settings", "do_extract", "extract"),
+    "sponge": ("sponge_tune_settings", "wrt_sponge", "sponge"),
+}
+
+
+def _two_day_files(stream: str, *, on: bool = True) -> Settings:
+    """Daily restarts and a stream with two daily records a file, with what the
+    model needs to have that stream at all.
+    """
+    group, switch, key = _TWO_DAY_FILES[stream]
+    values = {switch: on, f"output_period_{key}": 86400.0, f"nrpf_{key}": 2}
+    if stream == "sponge":
+        values["apply_sponge_tune"] = True
+    needs = _marbl() if group in ("bgc_settings", "cdr_output_settings") else _tracers()
+    return deep_merge(deep_merge(needs, restarts()), {group: values})
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize("stream", _TWO_DAY_FILES)
+def test_output_stream(plan: Plan, stream: str, on: bool) -> None:
+    group, _, key = _TWO_DAY_FILES[stream]
+    plan.step("run", T0, T0 + DAY, _two_day_files(stream, on=on))
+
+    problems = _found(plan, "run").problems
+
+    if not on:
+        assert problems == ()
+    else:
+        (problem,) = problems
+        assert f"{group}.nrpf_{key} (2) * {group}.output_period_{key}" in problem
+        assert problem.startswith("The GPU model stops at start-up")
+
+
+@pytest.mark.parametrize(
+    ("settings", "gate"),
+    [
+        (_two_day_files("bgc_his"), _marbl(0, on=False)),
+        (
+            _two_day_files("sponge"),
+            {"sponge_tune_settings": {"apply_sponge_tune": False}},
+        ),
+    ],
+    ids=["bgc-without-marbl", "sponge-without-tuning"],
+)
+def test_stream_the_model_does_not_write_passes(
+    plan: Plan, settings: Settings, gate: Settings
+) -> None:
+    plan.step("run", T0, T0 + DAY, deep_merge(settings, gate))
+
+    assert _found(plan, "run").problems == ()
+
+
+def test_stream_of_a_feature_the_model_lacks_is_refused_once(plan: Plan) -> None:
+    frc = {"wrt_frc": True, "output_period_frc": 86400.0, "nrpf_frc": 2}
+    plan.step("run", T0, T0 + DAY, {**restarts(), "frc_output_settings": frc})
+
+    (problem,) = _found(plan, "run").problems
+
+    assert "forcing output is not available" in problem
+
+
+@pytest.mark.parametrize(("days", "stops"), [(3, True), (4, False)])
+def test_restart_period_of_the_step_overrides_counts(
+    plan: Plan, days: int, stops: bool
+) -> None:
+    """Two-day files do not divide the produced daily restart; the step's own
+    period decides.
+    """
+    override = _override("basic_output_settings", output_period_rst=days * 86400)
+    plan.step("run", T0, T0 + DAY, _two_day_files("his"), overrides=override)
+
+    assert bool(_found(plan, "run").problems) == stops
+
+
+def test_first_of_two_streams_is_reported(plan: Plan) -> None:
+    both = deep_merge(_two_day_files("his"), _two_day_files("avg"))
+    plan.step("run", T0, T0 + DAY, both)
+
+    (problem,) = _found(plan, "run").problems
+
+    assert "nrpf_his" in problem
+    assert "nrpf_avg" not in problem
+
+
+@pytest.mark.parametrize(("records", "stops"), [(2, True), (1, False)])
+def test_output_stream_of_a_blueprint(
+    tmp_path: Path, records: int, stops: bool
+) -> None:
+    output = {
+        "wrt_file_rst": True,
+        "output_period_rst": 86400,
+        "wrt_file_his": True,
+        "output_period_his": 86400,
+        "nrpf_his": records,
+    }
+    blueprint = UclaRomsGpuBlueprint.model_validate(
+        gpu_blueprint(tmp_path, basic_output_settings=output)
+    )
+
+    problems = get_application(APP_NAME).blueprint_problems(blueprint)
+
+    assert [("nrpf_his (2)" in p) for p in problems] == ([True] if stops else [])
+
+
+def test_release_that_does_not_check_the_streams_passes() -> None:
+    schema = gpu_namelist_schema_for_ref("v0.1.3-beta")
+
+    assert output_stream_problems(_two_day_files("his"), schema) == []
