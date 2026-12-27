@@ -26,6 +26,7 @@ from cstar.entrypoint.config import ServiceConfiguration
 from cstar.execution.handler import ExecutionStatus
 from cstar.orchestration.orchestration import LiveStep
 from cstar.orchestration.transforms import preflight_overrides
+from cstar.roms import precheck
 from cstar.roms.gpu_simulation import ROMSGpuSimulation
 
 FILES = ["box_grid.nc", "box_initial_conditions.nc", "box_surface_forcing.nc"]
@@ -267,6 +268,7 @@ def _model_simulation(
             "tidal_frc_settings": {"bry_tides": False, "pot_tides": False},
             "river_frc_settings": {"river_source": False},
             "basic_output_settings": {
+                "wrt_file_rst": True,  # so that the restart's size is judged
                 "output_period_rst": 86400.0,
                 "output_period_his": 86400.0,
                 "nrpf_his": 1,
@@ -291,10 +293,21 @@ def _stage(sim: ROMSGpuSimulation) -> None:
 
 @needs_idealized_box
 def test_a_gpu_step_stages_the_files_and_an_empty_boundary_list(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sim = _model_simulation(tmp_path, "2012-01-03T00:00:00")
 
+    judged: list[tuple[str, Any]] = []
+    judge = precheck.judge_restart
+
+    def spy(layout: Any, **kwargs: Any) -> Any:
+        verdict = judge(layout, **kwargs)
+        judged.append((Path(kwargs["grid"]).name, verdict.problem))
+        return verdict
+
+    monkeypatch.setattr(precheck, "judge_restart", spy)
     with caplog.at_level(logging.WARNING):
         _stage(sim)
         sim.pre_run()
@@ -309,8 +322,9 @@ def test_a_gpu_step_stages_the_files_and_an_empty_boundary_list(
     assert namelist.surf_frc_settings.surf_frc_type == "flux"
     assert namelist.boundary_settings.ew_periodic
     assert namelist.boundary_settings.ns_periodic
-    # every limit and date of the run could be judged
-    assert [r.getMessage() for r in caplog.records if "not checked" in r.msg] == []
+    # the restart's size was judged on the staged grid, and nothing left unjudged
+    assert judged == [(FILES[0], "")]
+    assert "not checked" not in caplog.text.lower()
 
 
 @needs_idealized_box
