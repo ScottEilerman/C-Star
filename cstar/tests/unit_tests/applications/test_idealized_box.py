@@ -202,9 +202,17 @@ def test_the_real_box_refuses_at_the_check(
         _preflight(tmp_path, {**BOX, **changes})
 
 
-def _model_simulation(tmp_path: Path, end_date: str) -> ROMSGpuSimulation:
+@needs_idealized_box
+def test_an_empty_box_is_refused_at_the_check(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="missing .* required"):
+        _preflight(tmp_path, {})
+
+
+def _model_simulation(
+    tmp_path: Path, end_date: str, box: dict[str, Any] = BOX
+) -> ROMSGpuSimulation:
     """A `ucla_roms_gpu` simulation of the files an `idealized_box` step wrote."""
-    assert _run(_blueprint(tmp_path / "box", BOX)) is ExecutionStatus.COMPLETED
+    assert _run(_blueprint(tmp_path / "box", box)) is ExecutionStatus.COMPLETED
     grid, initial, surface = (tmp_path / "box" / "output" / name for name in FILES)
 
     runtime = tmp_path / "runtime"
@@ -315,3 +323,13 @@ def test_staging_reads_the_time_axes_of_the_surface_file(tmp_path: Path) -> None
     # all five fluxes, each against its own time axis, from one day either side
     assert "shflux, sustr, svstr, swflux and 1 more" in str(raised.value)
     assert "from 2011-12-31 00:00 to 2012-01-04 00:00" in str(raised.value)
+
+
+@needs_idealized_box
+def test_the_model_step_refuses_another_reference_date(tmp_path: Path) -> None:
+    box = {**BOX, "model_reference_date": "2001-01-01"}
+    sim = _model_simulation(tmp_path, "2012-01-03T00:00:00", box)
+    _stage(sim)
+
+    with pytest.raises(ValueError, match="(?i)reference date"):
+        sim.pre_run()

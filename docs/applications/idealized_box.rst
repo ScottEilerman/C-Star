@@ -60,6 +60,7 @@ step names them with ``{{output_dir: box}}``:
        - location: "{{output_dir: box}}/box_surface_forcing.nc"
 
 The model step's namelist must be periodic in both directions, with
-``surf_frc_type: flux``. Its ``llm``, ``mmm``, vertical grid and reference date
-must be those of the box, and its start date the box's ``start_time``: C-Star
-does not compare them.
+``surf_frc_type: flux``. Its reference date must be the box's
+``model_reference_date`` (2000-01-01 by default), or the step is refused when it
+starts. Its ``llm``, ``mmm`` and vertical grid must also be those of the box,
+and its start date the box's ``start_time``: C-Star does not compare these.
