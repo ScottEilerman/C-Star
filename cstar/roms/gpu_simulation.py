@@ -845,10 +845,10 @@ class ROMSGpuSimulation(ROMSSimulation):
         ucla-roms' limit for the namelist's vocabulary (360 for 0.11.0, 10000 for
         0.17), more than the GPU's 64, which Rule G checks first;
         rule A (every output stream's rollover divides the restart period) the
-        GPU model does not check, but it names and splits files as ucla-roms
-        does, so a rollover that does not divide the restart period leaves a
-        partial file at every restart that resume and `continue-from` start
-        from. On the 0.11.0 vocabulary (v0.1.3-beta), with no cppdefs, rule A
+        GPU model also checks at start-up from 0.2.0; ``v0.1.3-beta`` does not,
+        but it names and splits files as ucla-roms does, so a rollover that does
+        not divide the restart period leaves a partial file at every restart that
+        resume and `continue-from` start from. On the 0.11.0 vocabulary (v0.1.3-beta), with no cppdefs, rule A
         checks only the streams no ucla-roms cppdef gates and rule C never
         applies. On the 0.17 vocabulary (0.2.0) rule A checks the streams the
         namelist switches gate (`_build_switches`) and rule C applies: the

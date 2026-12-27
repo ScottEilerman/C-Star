@@ -1,5 +1,6 @@
 """Describing the run a Forge blueprint will emit, before Forge generates it."""
 
+import copy
 import typing as t
 from datetime import datetime
 
@@ -70,6 +71,20 @@ def test_tracer_counts_follow_the_releases(
     param = emitted.settings["param_settings"]
     assert (param["nt_cdr_oae"], param["nt_cdr_dor"]) == expected
     assert emitted.uncounted_tracers == ""
+    # with MARBL the make leaves the stream as stored
+    assert cfg.model_settings["cppdefs"]["marbl"]
+    assert not emitted.settings["cdr_lite_output_settings"]["do_cdr_lite_output"]
+
+
+def test_the_make_switches_the_cdr_lite_stream_on_without_marbl(
+    cfg: ForgeBlueprint,
+) -> None:
+    lite = _with_cdr(cfg, "simple", [_release("ALK")])
+    settings = copy.deepcopy(lite.model_settings)
+    settings["cppdefs"]["marbl"] = False
+
+    emitted = emitted_run(lite.model_copy(update={"model_settings": settings}))
+
     assert emitted.settings["cdr_lite_output_settings"]["do_cdr_lite_output"]
 
 
@@ -174,20 +189,22 @@ def test_listed_sensitivities_are_carried_over(cfg: ForgeBlueprint) -> None:
     ]
 
 
-def test_parent_extracts_boundaries() -> None:
-    """A blueprint with a child switches boundary extraction on."""
+@pytest.mark.parametrize("stored", [True, False])
+def test_parent_extracts_boundaries(stored: bool) -> None:
+    """The stored switch wins over the one generation sets, as at the end of the
+    make.
+    """
     parent = _resolve(
         children={"child": {"grid_kwargs": _CHILD_KWARGS}}, nest_period=1800.0
     )
 
-    # the resolver stores it on too; generation is what decides it
-    stored = {**parent.model_settings["extract_data"], "do_extract": False}
-    settings = {**parent.model_settings, "extract_data": stored}
+    section = {**parent.model_settings["extract_data"], "do_extract": stored}
+    settings = {**parent.model_settings, "extract_data": section}
     parent = parent.model_copy(update={"model_settings": settings})
 
     extract = emitted_run(parent).settings["extract_data_settings"]
 
-    assert extract["do_extract"] is True
+    assert extract["do_extract"] is stored
 
 
 def test_forcing_sources_and_their_grouping(cfg: ForgeBlueprint) -> None:

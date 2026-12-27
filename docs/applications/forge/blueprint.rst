@@ -177,6 +177,11 @@ any data, and lists every problem it finds:
    The blueprint `wio-toy-example` has invalid values:
      Forge would ignore these unknown settings keys: botom_drag (did you mean bottom_drag?).
 
+One of these checks is that the files of every output stream that is on
+:ref:`divide the restart period <forge-output-files>`. A run with
+``--only-inputs`` or ``--no-configure`` writes no model blueprint and only warns
+about it.
+
 .. _forge-roms-tools-pin:
 
 Pinning roms-tools

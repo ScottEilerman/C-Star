@@ -86,9 +86,7 @@ from cstar.applications.forge.engine import (
 # the executor can share it.
 from cstar.applications.forge.namelist_model import (
     BgcMode,
-    NamelistConsistencyError,
     bgc_mode_from_cppdefs,
-    canonical_output_sections_for_precheck,
     cdr_nz_chd_from_file,
     cdr_releases_time_interpolation,
     check_bgc_tracer_count,
@@ -105,23 +103,22 @@ from cstar.applications.forge.namelist_model import (
     check_marbl_only_outputs,
     check_marbl_step_averages,
     check_output_cadence,
-    check_output_streams_divide_rst,
     check_parabolic_splines,
     check_restoring_flux_output,
     check_rst_period_divisible,
+    check_settings_output_streams,
     check_settings_supported,
     check_tracer_advection,
     check_upscaled_cdr_lite_tracer_counts,
-    cppdefs_for_precheck,
     drop_shared_ts_output_keys,
     ensure_cdr_output_marbl_diagnostics,
     namelist_ref_for_application,
     normalize_legacy_sections,
     online_carbonate_sensitivity_requested,
-    output_precheck_applies_to,
     prune_version_gated_sections,
     river_tracer_floor,
     run_time_settings_for_ref,
+    settings_as_made,
     zero_bgc_inputs_warning,
 )
 
@@ -1667,57 +1664,31 @@ def build_forge_blueprint(
     # on the schema the pinned ref selects, deriving it from settings_cls
     # itself (see output_precheck_applies_to) rather than re-deriving via a
     # second, differently-defaulting lookup.
-    precheck_settings = settings
-    if bgc_mode == "cdr_lite":
-        # The CDR-lite tracer stream is the only output the CDR tracers
-        # appear in, and configure_build forces it on once generation has
-        # derived the tracer counts (they are unknown here, so the resolver
-        # leaves the switch as authored). Check the stream it will write now,
-        # not after the expensive generation; configure_build's forcing
-        # remains the net for stored blueprints. A copy, so the stored
-        # settings stay as authored.
-        precheck_settings = {
-            **settings,
-            "cdr_lite_output": {
-                **(settings.get("cdr_lite_output") or {}),
-                "do_cdr_lite_output": True,
-            },
-        }
-    if output_precheck_applies_to(settings_cls):
-        # The checker is keyed on C-Star's canonical namelist vocabulary
-        # (RomsNamelistBase group field names / real Fortran keys), not
-        # forge's settings-dict vocabulary -- canonical_output_sections_for_
-        # precheck() translates just the output-relevant sections via each
-        # forge Cfg class's own serialization_alias (the single source of
-        # truth for that renaming). A full build_namelist()/RunTimeSettings.
-        # model_validate() round-trip isn't possible here: `settings` is still
-        # missing the processing-filled sections (title/grid/initial/forcing/
-        # s_coord/reference_date_settings, populated later at generate_inputs()/
-        # executor time) -- none of which affect any output-stream field.
-        try:
-            check_output_streams_divide_rst(
-                canonical_output_sections_for_precheck(precheck_settings, settings_cls),
-                cppdefs_for_precheck(
-                    settings.get("cppdefs", {}),
-                    settings.get("upscale_output", {}),
-                    settings_cls,
-                ),
-                settings_cls=settings_cls,
-            )
-        except NamelistConsistencyError as exc:
-            if exc.section == "extract_data_settings":
-                # The extract values are resolver-derived (child DomainSpec
-                # metadata 'period' x a seeded nrpf) -- name that knob
-                # explicitly, since it's what the author actually edits, and
-                # the general message above doesn't know it exists.
-                raise NamelistConsistencyError(
-                    f"{exc} Adjust the child DomainSpec metadata 'period' or "
-                    "the extract_data overrides.",
-                    rule=exc.rule,
-                    section=exc.section,
-                    keys=exc.keys,
-                ) from exc
-            raise
+    # The switches the make turns on by itself (the CDR-LiTE tracer stream above
+    # all, whose tracer counts are not known yet), so their streams are checked
+    # now and not after the expensive generation. A copy, so the stored settings
+    # stay as authored.
+    precheck_settings = settings_as_made(
+        settings, cdr_mode=cdr_spec.mode, settings_cls=settings_cls
+    )
+    # The checker is keyed on C-Star's canonical namelist vocabulary
+    # (RomsNamelistBase group field names / real Fortran keys), not forge's
+    # settings-dict vocabulary -- check_settings_output_streams translates just
+    # the output-relevant sections. A full build_namelist()/RunTimeSettings.
+    # model_validate() round-trip isn't possible here: `settings` is still
+    # missing the processing-filled sections (title/grid/initial/forcing/
+    # s_coord/reference_date_settings, populated later at generate_inputs()/
+    # executor time) -- none of which affect any output-stream field.
+    # MARBL switched on where none is built is the clearer problem: it also turns
+    # on a stream above. The forcing rules follow once the forcing is built.
+    check_forcing_coverage(
+        None,
+        cppdefs=settings["cppdefs"],
+        marbl_code=bgc_mode == "marbl",
+        open_boundaries=open_boundaries,
+        is_child=grid_kwargs_parent is not None,
+    )
+    check_settings_output_streams(precheck_settings, settings_cls)
     if application == GPU_APP_NAME:
         _check_gpu_target(
             settings,

@@ -2896,8 +2896,8 @@ class ForgeExecutor(BaseModel):
         # re-resolving, and the CDR-output net above and wizard accordion overrides
         # can both still change do_cdr_output/cppdefs after the resolver ran, so
         # this is the enforcement point of record for that path. `extract` is
-        # covered by this general check too, like every other stream (unlike the
-        # resolver, there's no friendlier extract-specific message to append here).
+        # covered by this general check too, like every other stream; its message
+        # names domain.nest_period, as the resolver's does.
         #
         # The checker is keyed on C-Star's canonical namelist vocabulary
         # (RomsNamelistBase group field names / real Fortran keys), not forge's

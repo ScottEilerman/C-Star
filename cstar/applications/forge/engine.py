@@ -59,8 +59,10 @@ from cstar.applications.forge.namelist_model import (
     check_forcing_coverage,
     check_gpu_settings,
     check_marbl_bgc_inputs,
+    check_settings_output_streams,
     namelist_ref_for_application,
     run_time_settings_for_ref,
+    settings_as_made,
     validate_run_time_sections,
 )
 from cstar.applications.forge.stack import blueprint_pin_check
@@ -616,7 +618,32 @@ def nested_children_problems(
     return problems
 
 
-def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
+def _output_stream_problems(cfg: ForgeBlueprint, roms_ref: str | None) -> list[str]:
+    """The output stream whose files do not divide the restart period, on the
+    settings as the end of the make will have them: it refuses them there, once
+    every input is made.
+    """
+    with warnings.catch_warnings():
+        # A non-semver pin warned on the settings validation.
+        warnings.simplefilter("ignore", UserWarning)
+        settings_cls = run_time_settings_for_ref(roms_ref)
+    try:
+        check_settings_output_streams(
+            settings_as_made(
+                cfg.model_settings,
+                cdr_mode=cfg.cdr.mode,
+                settings_cls=settings_cls,
+                nest_period=cfg.domain.nest_period if cfg.domain.is_parent else None,
+            ),
+            settings_cls,
+            cppdefs_to_namelist=True,
+        )
+    except ValueError as exc:
+        return [str(exc)]
+    return []
+
+
+def blueprint_problems(cfg: ForgeBlueprint, *, configure: bool = True) -> list[str]:
     """The settings problems that refuse ``cfg`` before any source data is staged.
 
     The first problem is a ``code.roms_tools`` pin the installed roms-tools does not
@@ -627,7 +654,11 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
     ``cppdefs.opt`` (:func:`~cstar.applications.forge.blueprint.compile_time_templates_problem`),
     then runs :func:`check_forcing_coverage`, :func:`check_marbl_bgc_inputs`,
     :func:`check_cdr_releases` and :func:`check_derived_overrides`, and the child
-    rules of :func:`nested_children_problems`. Each reads only
+    rules of :func:`nested_children_problems`. Last, if the settings validated, it
+    checks that the file length of each output stream the make will leave on divides
+    the restart period
+    (:func:`~cstar.applications.forge.namelist_model.check_settings_output_streams`).
+    Each reads only
     the blueprint; the checks that need source data or the grid run later, during
     generation. A commit-hash ``code.roms`` pin is first resolved to its release tag
     (:func:`~cstar.roms.namelist.release_ref_for_remote`, a treeless clone of
@@ -635,6 +666,14 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
 
     ``process_forge_blueprint`` raises :class:`InvalidForgeBlueprintError` on these,
     and ``cstar blueprint check`` reports them.
+
+    Parameters
+    ----------
+    cfg : ForgeBlueprint
+        The blueprint.
+    configure : bool
+        Whether the run goes on to the build configuration, which refuses such a
+        stream. If not, the stream check only logs a warning.
 
     Returns
     -------
@@ -707,6 +746,18 @@ def blueprint_problems(cfg: ForgeBlueprint) -> list[str]:
         roms_ref=roms_ref,
         use_pio=cfg.use_pio,
     )
+    if not settings_problems:
+        # Last, so that a clearer problem above is listed first.
+        stream_problems = _output_stream_problems(cfg, roms_ref)
+        if configure:
+            problems += stream_problems
+        else:
+            for problem in stream_problems:
+                logger.warning(
+                    "This run stops before the build configuration and goes on, "
+                    "but a whole make would be refused: %s",
+                    problem,
+                )
     return problems
 
 
@@ -819,7 +870,11 @@ def process_forge_blueprint(
 
     for warning in blueprint_pin_check(cfg).warnings(cfg.name):
         logger.warning(warning)
-    problems = blueprint_problems(cfg) if validate else _roms_tools_pin_problems(cfg)
+    if validate:
+        # a run that stops before configure_build never meets the stream check
+        problems = blueprint_problems(cfg, configure=configure and only_inputs is None)
+    else:
+        problems = _roms_tools_pin_problems(cfg)
     if problems:
         raise InvalidForgeBlueprintError(problems)
 

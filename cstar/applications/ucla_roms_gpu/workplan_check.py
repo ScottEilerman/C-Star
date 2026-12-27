@@ -1,9 +1,10 @@
 """Check a planned GPU run against the limits roms-marbl-gpu stops on.
 
 The model finds these only once it runs, after the build and the queue: a feature it
-does not have, more tracers than it advects, an output record with more variables
+does not have, an output stream whose files do not divide the restart period, more
+tracers than it advects, an output record with more variables
 than its writer holds, a tile too large to write its restart, more forcing files than it
-reads, and carbonate sensitivities that do not span the run. The first three follow from
+reads, and carbonate sensitivities that do not span the run. The first four follow from
 the namelist (:func:`namelist_problems`); the others also need the run window and what
 other steps write, so they are checked against the workplan (:func:`workplan_findings`).
 """
@@ -153,10 +154,31 @@ def tracer_problems(settings: _Settings, schema: type[RomsNamelistBase]) -> list
     return _refusals(lambda: check_gpu_tracer_count(settings))
 
 
-def boundary_export_problems(
+_STREAM_GROUPS: t.Final = (
+    "basic_output_settings",
+    "bgc_settings",
+    "cdr_output_settings",
+    "cdr_lite_output_settings",
+    "cdr_gas_exch_output_settings",
+    "random_output_settings",
+    "sponge_tune_settings",
+    "upscale_settings",
+    "extract_data_settings",
+)
+"""The namelist groups of the output streams roms-marbl-gpu 0.2.0 has; the other
+streams C-Star knows are features it refuses."""
+
+
+def output_stream_problems(
     settings: _Settings, schema: type[RomsNamelistBase]
 ) -> list[str]:
-    """Say when the boundary export (the ``_uscl`` files) does not fit the restarts.
+    """Say when the files of an output stream do not divide the restart period.
+
+    From 0.2.0 roms-marbl-gpu stops at start-up on any stream it writes; the
+    sponge tuning output it ignores with ``apply_sponge_tune`` off is refused by
+    C-Star's launch. ``v0.1.3-beta`` makes no such check: its history and average
+    files are checked for C-Star's launch, and its boundary export is not checked
+    here. A stream that is off is never a problem.
 
     Parameters
     ----------
@@ -168,17 +190,48 @@ def boundary_export_problems(
     Returns
     -------
     list[str]
+        The message for the first such stream, or nothing.
     """
-    streams = {
-        group: settings.get(group) or {}
-        for group in ("basic_output_settings", "upscale_settings")
-    }
-    # the model writes it in every build, given MARBL or CDR-LiTE tracers
-    # (`feature_problems` asks for those)
-    built = {"upscaling": True, "marbl": True}
-    return _refusals(
-        lambda: check_output_streams_divide_rst(streams, built, schema=schema)
+
+    def refusals(groups: t.Iterable[str], **words: str) -> list[str]:
+        streams = {group: settings.get(group) or {} for group in groups}
+        # every switch compiled in: the namelist alone gates a stream
+        built = dict.fromkeys(("marbl", "marbl_diags", "cdr_forcing"), True)
+        built["upscaling"] = True
+        if schema.reads_cppdefs_opt:
+            built = {"marbl": True, "upscaling": True}
+        return _refusals(
+            lambda: check_output_streams_divide_rst(
+                streams, built, schema=schema, **words
+            )
+        )
+
+    launch = "C-Star's launch refuses the run"
+    if schema.reads_cppdefs_opt:
+        return refusals(("basic_output_settings", "upscale_settings"), stops=launch)
+
+    def on(group: str, key: str) -> bool:
+        return bool((settings.get(group) or {}).get(key))
+
+    unread = set()
+    if not on("marbl_biogeochemistry_settings", "use_marbl"):
+        unread.add("bgc_settings")
+    sponge = on("sponge_tune_settings", "apply_sponge_tune")
+    if not sponge:
+        unread.add("sponge_tune_settings")
+    found = refusals(
+        (group for group in _STREAM_GROUPS if group not in unread),
+        stops="roms-marbl-gpu stops at start-up",
     )
+    if found or sponge:
+        return found
+    # C-Star's launch checks what the model ignores here
+    ignored = refusals(("basic_output_settings", "sponge_tune_settings"), stops=launch)
+    return [
+        f"{problem} roms-marbl-gpu does not write this output with apply_sponge_tune "
+        "off, so sponge_tune_settings wrt_sponge: false settles it."
+        for problem in ignored
+    ]
 
 
 def namelist_problems(
@@ -201,7 +254,7 @@ def namelist_problems(
     """
     problems = (
         feature_problems(settings, schema)
-        + boundary_export_problems(settings, schema)
+        + output_stream_problems(settings, schema)
         + tracer_problems(settings, schema)
         + record_problems(settings, schema, writers=writers)
     )
@@ -353,7 +406,7 @@ def _deferred_feature_problems(run: PlannedRun) -> list[str]:
             "param_settings": {k: v for k, v in param if k not in counts}
         }
     problems = feature_problems(settings, run.schema)
-    problems += boundary_export_problems(settings, run.schema)
+    problems += output_stream_problems(settings, run.schema)
     if advection := run.group("tracer_advection_settings"):
         numerics = run.group("numerics_settings")
         problems += tracer_advection_problems(

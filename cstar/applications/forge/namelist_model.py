@@ -958,14 +958,127 @@ def check_output_streams_divide_rst(
     tier) selects the namelist schema whose rows apply (the ``sflx`` gate grew
     in ucla-roms 0.13.0); ``None`` checks against the newest one.
     """
-    _check_output_streams_divide_rst(
-        settings,
-        cppdefs,
-        schema=(
-            None
-            if settings_cls is None
-            else _NAMELIST_SCHEMA_BY_RUN_TIME_SETTINGS[settings_cls]
-        ),
+    try:
+        _check_output_streams_divide_rst(
+            settings,
+            cppdefs,
+            schema=(
+                None
+                if settings_cls is None
+                else _NAMELIST_SCHEMA_BY_RUN_TIME_SETTINGS[settings_cls]
+            ),
+        )
+    except NamelistConsistencyError as exc:
+        if exc.section != "extract_data_settings":
+            raise
+        # generation writes the period, so name what an author can change
+        broken = str(exc).split(" Adjust ")[0]
+        raise NamelistConsistencyError(
+            f"{broken} Adjust domain.nest_period (the child DomainSpec metadata "
+            "'period') or the records per file, extract_data.nrpf in the overrides.",
+            rule=exc.rule,
+            section=exc.section,
+            keys=exc.keys,
+        ) from exc
+
+
+def settings_as_made(
+    settings: Mapping[str, Any],
+    *,
+    cdr_mode: str,
+    settings_cls: type[_RunTimeSettingsCommon],
+    nest_period: float | None = None,
+) -> dict[str, Any]:
+    """Return a copy of forge's ``settings`` with the output streams as a make
+    leaves them: what generation writes and ``configure_build`` turns on.
+
+    A build without MARBL whose tracers are CDR-LiTE writes their stream; with
+    MARBL, an active CDR forcing writes ``cdr_output``; and ``cppdefs.cdr_forcing``
+    follows the CDR forcing and streams. A parent writes its extraction every
+    ``nest_period``; whether it writes it at all is the stored ``do_extract``,
+    which overrides what generation sets. A missing CDR-LiTE output section is
+    added with its defaults; a missing ``cdr_output`` section gets its switch
+    alone, and :func:`check_settings_output_streams` asks for the rest.
+
+    Parameters
+    ----------
+    settings : Mapping[str, Any]
+        Run-time settings with a ``cppdefs`` section. Not changed.
+    cdr_mode : str
+        The mode of the CDR forcing; ``"none"`` when there is none.
+    settings_cls : type
+        The run-time settings tier of the effective ref.
+    nest_period : float or None
+        The domain's extraction period for a parent; None for a domain without
+        children, or for settings that already hold the generated values.
+    """
+    cppdefs = dict(settings.get("cppdefs") or {})
+    made = {**settings, "cppdefs": cppdefs}
+    bgc_mode = bgc_mode_from_cppdefs(cppdefs)
+    cdr_active = cdr_mode != "none"
+    if bgc_mode == "cdr_lite":
+        lite = made.get("cdr_lite_output") or {}
+        made["cdr_lite_output"] = {**lite, "do_cdr_lite_output": True}
+    if cdr_active and bgc_mode == "marbl":
+        cdr = made.get("cdr_output") or {}
+        made["cdr_output"] = {**cdr, "do_cdr_output": True}
+    if nest_period is not None and made.get("extract_data") is not None:
+        made["extract_data"] = {**made["extract_data"], "extract_period": nest_period}
+    # MARBL or not is for the other rules to refuse; here only the cppdef is asked
+    streams_need_cdr = check_cdr_output_sections(
+        made, bgc_mode_is_marbl=True, settings_cls=settings_cls
+    )
+    if (
+        cdr_active
+        or streams_need_cdr
+        or (made.get("cdr_output") or {}).get("do_cdr_output")
+    ):
+        cppdefs["cdr_forcing"] = True
+    return made
+
+
+def check_settings_output_streams(
+    settings: Mapping[str, Any],
+    settings_cls: type[_RunTimeSettingsCommon],
+    *,
+    cppdefs_to_namelist: bool = False,
+) -> None:
+    """Raise ``NamelistConsistencyError`` if the file length of an output stream of
+    forge's ``settings`` does not divide the restart period
+    (:func:`cstar.roms.precheck.check_output_streams_divide_rst`), on the releases
+    that check it (:func:`output_precheck_applies_to`).
+
+    Parameters
+    ----------
+    settings : Mapping[str, Any]
+        Run-time settings with a ``cppdefs`` section.
+    settings_cls : type
+        The run-time settings tier of the effective ref.
+    cppdefs_to_namelist : bool
+        Lay the ``cppdefs`` section over the namelist groups as
+        :func:`build_namelist` does, so that a stream it switches off is not
+        counted.
+    """
+    if not output_precheck_applies_to(settings_cls):
+        return
+    if "cdr_output" in settings_cls.model_fields and settings.get("cdr_output") == {
+        "do_cdr_output": True
+    }:
+        raise ValueError(
+            "The make turns the cdr_output stream on (MARBL with an active CDR "
+            "forcing) and the cdr_output section does not give its values: give "
+            "do_avg, monthly_averages, output_period and nrpf."
+        )
+    cppdefs = settings.get("cppdefs") or {}
+    sections = canonical_output_sections_for_precheck(
+        dict(settings),
+        settings_cls,
+        cppdefs=cppdefs if cppdefs_to_namelist else None,
+    )
+    check_output_streams_divide_rst(
+        sections,
+        cppdefs_for_precheck(cppdefs, settings.get("upscale_output", {}), settings_cls),
+        settings_cls=settings_cls,
     )
 
 
