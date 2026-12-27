@@ -16,12 +16,14 @@ import numpy as np
 import pytest
 import xarray as xr
 import yaml
+from typer.testing import CliRunner
 
 from cstar.applications.core import RunnerRequest, get_application
 from cstar.applications.idealized_box import (
     IdealizedBoxBlueprint,
     IdealizedBoxRunner,
 )
+from cstar.cli.workplan.check import app as workplan_check
 from cstar.entrypoint.config import ServiceConfiguration
 from cstar.execution.handler import ExecutionStatus
 from cstar.orchestration.orchestration import LiveStep
@@ -138,6 +140,7 @@ def test_the_run_hands_over_the_box_and_writes_the_files(
     [
         TypeError("got an unexpected keyword argument 'dxx'"),
         ValueError("`dx` must be above 0, got -1.0."),
+        OverflowError("int too large to convert to float"),
     ],
 )
 def test_the_check_reports_what_roms_tools_refuses(
@@ -214,7 +217,14 @@ def _model_simulation(
 ) -> ROMSGpuSimulation:
     """A `ucla_roms_gpu` simulation of the files an `idealized_box` step wrote."""
     assert _run(_blueprint(tmp_path / "box", box)) is ExecutionStatus.COMPLETED
-    grid, initial, surface = (tmp_path / "box" / "output" / name for name in FILES)
+    folder = str(tmp_path / "box" / "output")
+    path = _model_blueprint(tmp_path, folder, end_date)
+    return ROMSGpuSimulation.from_blueprint(str(path))
+
+
+def _model_blueprint(tmp_path: Path, folder: str, end_date: str) -> Path:
+    """Write a `ucla_roms_gpu` blueprint that reads the box's files in `folder`."""
+    grid, initial, surface = (f"{folder}/{name}" for name in FILES)
 
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -241,11 +251,11 @@ def _model_simulation(
                 "filter": {"files": ["namelist.nml"]},
             },
         },
-        "grid": {"data": [{"location": str(grid)}]},
-        "initial_conditions": {"data": [{"location": str(initial)}]},
+        "grid": {"data": [{"location": grid}]},
+        "initial_conditions": {"data": [{"location": initial}]},
         "forcing": {
             "boundary": {"data": []},
-            "surface": {"data": [{"location": str(surface)}]},
+            "surface": {"data": [{"location": surface}]},
         },
         "tiling": {"n_procs_x": 1, "n_procs_y": 1, "nodes": 1, "writers_per_node": 1},
         "runtime_params": {
@@ -279,7 +289,41 @@ def _model_simulation(
     }
     path = tmp_path / "model.yaml"
     path.write_text(yaml.safe_dump(blueprint, sort_keys=False))
-    return ROMSGpuSimulation.from_blueprint(str(path))
+    return path
+
+
+def test_workplan_check_passes_a_box_and_a_model_step_on_its_files(
+    tmp_path: Path, stand_in: mock.Mock
+) -> None:
+    model = _model_blueprint(tmp_path, "{{output_dir: box}}", "2012-01-03T00:00:00")
+    workplan = {
+        "schema_version": "1.3.0",
+        "name": "box",
+        "description": "A box and a model run of it.",
+        "state": "draft",
+        "steps": [
+            {
+                "name": "box",
+                "application": "idealized_box",
+                "blueprint": "inline",
+                "blueprint_overrides": {"box": {"nx": 6}},
+            },
+            {
+                "name": "model",
+                "application": "ucla_roms_gpu",
+                "blueprint": str(model),
+                "depends_on": ["box"],
+            },
+        ],
+    }
+    path = tmp_path / "workplan.yaml"
+    path.write_text(yaml.safe_dump(workplan, sort_keys=False))
+
+    result = CliRunner().invoke(workplan_check, [str(path)])
+
+    assert result.exit_code == 0, result.output
+    assert "is valid" in result.output
+    stand_in.IdealizedBox.assert_called_with(nx=6)
 
 
 def _stage(sim: ROMSGpuSimulation) -> None:

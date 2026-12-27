@@ -66,6 +66,8 @@ def _make_box(arguments: dict[str, t.Any]) -> t.Any:
         If the installed roms-tools has no `IdealizedBox`, or it refuses a value.
     TypeError
         If it refuses the name of an argument, or one is missing.
+    OverflowError
+        If it cannot hold a number.
     """
     cls = getattr(roms_tools, "IdealizedBox", None)
     if cls is None:
@@ -134,7 +136,7 @@ class IdealizedBoxApplication(
         """
         try:
             _make_box(blueprint.box)
-        except (TypeError, ValueError) as ex:
+        except (TypeError, ValueError, OverflowError) as ex:
             return [f"box: {ex}"]
         return []
 

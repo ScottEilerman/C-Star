@@ -46,6 +46,10 @@ step names them with ``{{output_dir: box}}``:
 
 .. code-block:: yaml
 
+   # in the model step of the workplan
+   depends_on: [box]
+
+   # in the model step's blueprint
    grid:
      data:
      - location: "{{output_dir: box}}/box_grid.nc"
@@ -58,6 +62,11 @@ step names them with ``{{output_dir: box}}``:
      surface:
        data:
        - location: "{{output_dir: box}}/box_surface_forcing.nc"
+
+The model step needs ``depends_on: [box]``: without it, it may start before the
+files exist, and ``cstar workplan check`` does not say so. The model also wants
+at least 6 cells per tile in each direction, so ``nx`` or ``ny`` below 6 passes
+the check and stops the model.
 
 The model step's namelist must be periodic in both directions, with
 ``surf_frc_type: flux``. Its reference date must be the box's
