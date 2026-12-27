@@ -448,6 +448,9 @@ class RomsSimulationRunner(BlueprintRunner[TRomsBlueprint]):
         try:
             await self._handler.updates(seconds=1.0)
             status = self._handler.status
+            if ExecutionStatus.is_terminal(status):
+                # the model may have written more, and ended, since that update
+                self._handler.forward_remaining()
             if status == ExecutionStatus.FAILED:
                 self.add_state(status, ["ROMS execution reported a failed status"])
             else:

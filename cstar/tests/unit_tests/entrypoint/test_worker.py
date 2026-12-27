@@ -2037,3 +2037,76 @@ def test_runner_on_start_does_nothing_when_stopped_before_setup(
         sim_runner._on_start()
 
     assert mock_simulation.method_calls == []
+
+
+class _EndsAfterUpdate(ExecutionHandler):
+    """A job that writes more output, and takes on `outcome`, just after an update."""
+
+    def __init__(
+        self, output_file: Path, outcome: ExecutionStatus, tail: bytes
+    ) -> None:
+        self._output_file = output_file
+        self._outcome = outcome
+        self._tail = tail
+        self._status = ExecutionStatus.RUNNING
+
+    @property
+    def status(self) -> ExecutionStatus:
+        return self._status
+
+    @property
+    def output_file(self) -> Path:
+        return self._output_file
+
+    async def updates(self, seconds: float = 1) -> None:
+        await super().updates(seconds=0.05)
+        with self._output_file.open("ab") as f:
+            f.write(self._tail)
+        self._status = self._outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [ExecutionStatus.COMPLETED, ExecutionStatus.FAILED])
+async def test_runner_forwards_output_written_after_the_last_update(
+    sim_runner: UclaRomsRunner,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    outcome: ExecutionStatus,
+) -> None:
+    """The model's last lines reach the log, once each, before `run` reports the end,
+    and bytes in them that are not text do not change the outcome.
+    """
+    output_file = tmp_path / "model.out"
+    output_file.write_text("step 1\n")
+    handler = _EndsAfterUpdate(output_file, outcome, b"step 2 \xff\nmain: done")
+    caplog.set_level(logging.INFO, logger=handler.log.name)
+
+    with mock.patch.object(sim_runner, "_handler", handler):
+        result = await sim_runner.run()
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == handler.log.name and r.levelno == logging.INFO
+    ]
+    assert lines == ["step 1", "step 2 \ufffd", "main: done"]
+    assert result.state.status == outcome
+
+
+@pytest.mark.asyncio
+async def test_runner_does_not_read_ahead_of_a_running_model(
+    sim_runner: UclaRomsRunner,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """What a running model writes after an update is left for the next update."""
+    output_file = tmp_path / "model.out"
+    output_file.write_text("step 1\n")
+    handler = _EndsAfterUpdate(output_file, ExecutionStatus.RUNNING, b"half a li")
+    caplog.set_level(logging.INFO, logger=handler.log.name)
+
+    with mock.patch.object(sim_runner, "_handler", handler):
+        await sim_runner.run()
+
+    messages = [r.getMessage() for r in caplog.records if r.name == handler.log.name]
+    assert messages == ["step 1"]
