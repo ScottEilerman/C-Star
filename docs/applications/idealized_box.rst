@@ -11,10 +11,16 @@ roms-tools release that has ``roms_tools.IdealizedBox``.
 
 The blueprint has one field, ``box``, the arguments of
 ``roms_tools.IdealizedBox``; their meanings, units, signs and defaults are in
-its documentation. In a workplan the step is usually written inline:
+its documentation. The step is usually written inline in a :ref:`workplan
+<workplans>`. This one makes a box and runs the model in it:
 
 .. code-block:: yaml
 
+   schema_version: 1.3.0
+   name: cooled-box
+   description: Free convection in a flat box
+   state: draft
+   steps:
    - name: box
      application: idealized_box
      blueprint: inline
@@ -36,16 +42,6 @@ its documentation. In a workplan the step is usually written inline:
          constant_below: 500.0
          salinity: 35.0
          heat_flux: -75.0
-
-``cstar workplan check`` builds the box, so a wrong name or value is refused
-before a job is queued.
-
-The files are written to the step's ``output/`` directory as ``box_grid.nc``,
-``box_initial_conditions.nc`` and ``box_surface_forcing.nc``. A following model
-step names them with ``{{output_dir: box}}`` in its ``blueprint_overrides``:
-
-.. code-block:: yaml
-
    - name: model
      application: ucla_roms_gpu
      blueprint: box-model.yaml
@@ -62,18 +58,38 @@ step names them with ``{{output_dir: box}}`` in its ``blueprint_overrides``:
            data:
            - location: "{{output_dir: box}}/box_surface_forcing.nc"
 
-Write the placeholders in the workplan, not in the model's blueprint file:
-C-Star fills them only in the workplan, and ``cstar workplan check`` does not
-report one left in a blueprint file. The blueprint file names the three files by
-any path, which the overrides replace, and has ``forcing.boundary.data: []``.
+Check it, then submit it:
 
-The model step needs ``depends_on: [box]``: without it, it may start before the
-files exist, and ``cstar workplan check`` does not say so. The model also wants
-at least 6 cells per tile in each direction, so ``nx`` or ``ny`` below 6 passes
-the check and stops the model.
+.. code-block:: console
 
-The model step's namelist must be periodic in both directions, with
-``surf_frc_type: flux``. Its reference date must be the box's
-``model_reference_date`` (2000-01-01 by default), or the step is refused when it
-starts. Its ``llm``, ``mmm`` and vertical grid must also be those of the box,
-and its start date the box's ``start_time``: C-Star does not compare these.
+   cstar workplan check cooled-box.yaml
+   cstar workplan submit cooled-box.yaml
+
+The check hands the arguments of the box to roms-tools, so a wrong name or value
+is refused before a job is queued. The ``box`` step writes ``box_grid.nc``,
+``box_initial_conditions.nc`` and ``box_surface_forcing.nc`` to its ``output/``
+directory, where ``{{output_dir: box}}`` finds them (see
+:ref:`workplan-references`).
+
+The model step
+--------------
+
+``box-model.yaml`` is an ordinary blueprint of the model, with its code, tiling,
+dates and namelist. Its entries for the three files can be any path, which the
+workplan's overrides replace, and ``forcing.boundary.data`` is an empty list
+(``[]``). Mind these, which ``cstar workplan check`` does not report:
+
+- ``depends_on: [box]``: without it, the model step may start before the files
+  exist.
+- Placeholders belong in the workplan. C-Star does not fill one that stands in
+  the model's blueprint file.
+- The model wants at least 6 cells per tile in each direction, and stops with
+  ``nx`` or ``ny`` below 6.
+- The namelist's ``llm``, ``mmm`` (``nx``, ``ny``), ``nz`` (``N``) and vertical
+  coordinate must be those of the box, and the start date the box's
+  ``start_time``.
+
+The namelist needs ``ew_periodic: true`` and ``ns_periodic: true`` in
+``boundary_settings``, and ``surf_frc_type: flux`` in ``surf_frc_settings``. Its
+reference date must be the box's ``model_reference_date`` (2000-01-01 by
+default), or the step is refused when it starts.
