@@ -2074,7 +2074,7 @@ async def test_runner_forwards_output_written_after_the_last_update(
     outcome: ExecutionStatus,
 ) -> None:
     """The model's last lines reach the log, once each, before `run` reports the end,
-    and bytes that are not text do not change the outcome.
+    and bytes in them that are not text do not change the outcome.
     """
     output_file = tmp_path / "model.out"
     output_file.write_text("step 1\n")
