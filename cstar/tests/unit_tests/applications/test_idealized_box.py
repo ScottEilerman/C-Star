@@ -26,6 +26,8 @@ from cstar.applications.idealized_box import (
 from cstar.cli.workplan.check import app as workplan_check
 from cstar.entrypoint.config import ServiceConfiguration
 from cstar.execution.handler import ExecutionStatus
+from cstar.orchestration.check import deep_check
+from cstar.orchestration.models import Workplan
 from cstar.orchestration.orchestration import LiveStep
 from cstar.orchestration.transforms import preflight_overrides
 from cstar.roms import precheck
@@ -292,10 +294,21 @@ def _model_blueprint(tmp_path: Path, folder: str, end_date: str) -> Path:
     return path
 
 
-def test_workplan_check_passes_a_box_and_a_model_step_on_its_files(
-    tmp_path: Path, stand_in: mock.Mock
+@pytest.mark.parametrize(("producer", "passes"), [("box", True), ("nope", False)])
+def test_workplan_check_of_a_box_and_a_model_step_on_its_files(
+    tmp_path: Path, stand_in: mock.Mock, producer: str, passes: bool
 ) -> None:
-    model = _model_blueprint(tmp_path, "{{output_dir: box}}", "2012-01-03T00:00:00")
+    # placeholders are filled in the workplan only, so the overrides carry them
+    model = _model_blueprint(tmp_path, "replaced", "2012-01-03T00:00:00")
+    grid, initial, surface = (
+        {"data": [{"location": f"{{{{output_dir: {producer}}}}}/{name}"}]}
+        for name in FILES
+    )
+    overrides = {
+        "grid": grid,
+        "initial_conditions": initial,
+        "forcing": {"surface": surface},
+    }
     workplan = {
         "schema_version": "1.3.0",
         "name": "box",
@@ -313,6 +326,7 @@ def test_workplan_check_passes_a_box_and_a_model_step_on_its_files(
                 "application": "ucla_roms_gpu",
                 "blueprint": str(model),
                 "depends_on": ["box"],
+                "blueprint_overrides": overrides,
             },
         ],
     }
@@ -321,9 +335,21 @@ def test_workplan_check_passes_a_box_and_a_model_step_on_its_files(
 
     result = CliRunner().invoke(workplan_check, [str(path)])
 
-    assert result.exit_code == 0, result.output
-    assert "is valid" in result.output
+    assert (result.exit_code == 0) is passes, result.output
+    if not passes:
+        return
     stand_in.IdealizedBox.assert_called_with(nx=6)
+    resolved, problems = asyncio.run(
+        deep_check(
+            Workplan.model_validate(workplan), None, launcher_factory=mock.Mock()
+        )
+    )
+    assert problems == []
+    assert resolved is not None
+    directive = resolved.steps[1].model_dump(mode="json")["directives"]
+    filled = directive["apply-overrides"]["overrides"]
+    location = filled["grid"]["data"][0]["location"]
+    assert location.endswith(f"/tasks/box/output/{FILES[0]}")
 
 
 def _stage(sim: ROMSGpuSimulation) -> None:

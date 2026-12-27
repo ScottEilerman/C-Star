@@ -42,26 +42,30 @@ before a job is queued.
 
 The files are written to the step's ``output/`` directory as ``box_grid.nc``,
 ``box_initial_conditions.nc`` and ``box_surface_forcing.nc``. A following model
-step names them with ``{{output_dir: box}}``:
+step names them with ``{{output_dir: box}}`` in its ``blueprint_overrides``:
 
 .. code-block:: yaml
 
-   # in the model step of the workplan
-   depends_on: [box]
+   - name: model
+     application: ucla_roms_gpu
+     blueprint: box-model.yaml
+     depends_on: [box]
+     blueprint_overrides:
+       grid:
+         data:
+         - location: "{{output_dir: box}}/box_grid.nc"
+       initial_conditions:
+         data:
+         - location: "{{output_dir: box}}/box_initial_conditions.nc"
+       forcing:
+         surface:
+           data:
+           - location: "{{output_dir: box}}/box_surface_forcing.nc"
 
-   # in the model step's blueprint
-   grid:
-     data:
-     - location: "{{output_dir: box}}/box_grid.nc"
-   initial_conditions:
-     data:
-     - location: "{{output_dir: box}}/box_initial_conditions.nc"
-   forcing:
-     boundary:
-       data: []
-     surface:
-       data:
-       - location: "{{output_dir: box}}/box_surface_forcing.nc"
+Write the placeholders in the workplan, not in the model's blueprint file:
+C-Star fills them only in the workplan, and ``cstar workplan check`` does not
+report one left in a blueprint file. The blueprint file names the three files by
+any path, which the overrides replace, and has ``forcing.boundary.data: []``.
 
 The model step needs ``depends_on: [box]``: without it, it may start before the
 files exist, and ``cstar workplan check`` does not say so. The model also wants
