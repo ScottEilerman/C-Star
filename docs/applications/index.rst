@@ -31,6 +31,10 @@ applications that ship with C-Star are:
    Copies one year of a run's carbonate sensitivities to later years, for a
    CDR-LiTE run that is longer than the run that wrote them. See
    :doc:`transformations/repeat_year`.
+``idealized_box``
+   Writes the grid, initial conditions and surface flux files of a flat,
+   horizontally uniform box, for a later step to run. See
+   :doc:`idealized_box`.
 ``cdr_metrics`` and ``plotter``
    Analyses of a run's output: the CO2 uptake and efficiency of a carbon
    dioxide removal release, and a small plotting demonstration. See

@@ -85,6 +85,7 @@ def all_applications() -> list[str]:
         "ocean_metrics",
         "compress",
         "repeat_year",
+        "idealized_box",
     ]
 
 
