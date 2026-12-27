@@ -2091,3 +2091,22 @@ async def test_runner_forwards_output_written_after_the_last_update(
     ]
     assert lines == ["step 1", "step 2 \ufffd", "main: done"]
     assert result.state.status == outcome
+
+
+@pytest.mark.asyncio
+async def test_runner_does_not_read_ahead_of_a_running_model(
+    sim_runner: UclaRomsRunner,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """What a running model writes after an update is left for the next update."""
+    output_file = tmp_path / "model.out"
+    output_file.write_text("step 1\n")
+    handler = _EndsAfterUpdate(output_file, ExecutionStatus.RUNNING, b"half a li")
+    caplog.set_level(logging.INFO, logger=handler.log.name)
+
+    with mock.patch.object(sim_runner, "_handler", handler):
+        await sim_runner.run()
+
+    messages = [r.getMessage() for r in caplog.records if r.name == handler.log.name]
+    assert messages == ["step 1"]

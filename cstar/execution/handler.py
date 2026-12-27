@@ -76,8 +76,10 @@ class ExecutionHandler(ABC, LoggingMixin):
 
     Methods
     -------
-    updates(seconds=10)
+    updates(seconds=1)
         Stream live updates from the task's output file for a specified duration.
+    forward_remaining()
+        Forward all output of an ended task that has not been forwarded yet.
     """
 
     _log_position: int = 0
@@ -128,7 +130,11 @@ class ExecutionHandler(ABC, LoggingMixin):
         self.log.info(msg)
 
     async def on_running(self, seconds: float) -> None:
-        """Forward logs from the process until time budget elapses."""
+        """Forward logs from the process until the time budget elapses.
+
+        Once the job has ended, all of its remaining output is forwarded, with no
+        time budget.
+        """
         try:
             with open(self.output_file) as f:
                 f.seek(self._log_position)
@@ -171,22 +177,22 @@ class ExecutionHandler(ABC, LoggingMixin):
         """Stream live updates from the task's output file.
 
         This method streams updates from the task's output file for the
-        specified duration. If the task is not running or pending, a message will
-        indicate the inability to provide updates. If the output file
-        exists and the task has already finished, the method provides a
-        reference to the output file for review.
+        specified duration. If the task has not started, a message says that
+        updates are not available yet. If the task has already finished, all of
+        its output not yet streamed is streamed, however long that takes, and a
+        message names the output file.
 
         Parameters
         ----------
-        seconds : int, optional, default = 10
+        seconds : float, optional, default = 1
             The duration (in seconds) for which updates should be streamed.
             If set to 0, updates will be streamed indefinitely until
             interrupted by the user.
 
         Notes
         -----
-        - This method moves to the end of the output file and streams only
-          new lines appended during the specified duration.
+        - This method streams from where the previous call stopped; the first
+          call starts at the beginning of the output file.
         - When streaming indefinitely (`seconds=0`), user confirmation is
           required before proceeding.
         """
