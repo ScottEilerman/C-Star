@@ -146,6 +146,11 @@ class ExecutionHandler(ABC, LoggingMixin):
 
                     # reached EOF; wait before checking for updates
                     await asyncio.sleep(0.1)
+
+                # a job can write more between the last read and its end, or
+                # leave more than the time budget covers
+                if ExecutionStatus.is_terminal(self.status):
+                    self.forward_remaining()
         except KeyboardInterrupt:
             self.log.info("Live status updates stopped by user.")
 
@@ -205,12 +210,29 @@ class ExecutionHandler(ABC, LoggingMixin):
                 await self.on_exceptional_shutdown()
                 self._enabled = False
 
+    def forward_remaining(self) -> None:
+        """Forward all output not yet forwarded, with no time budget.
+
+        Call only after the status has been read as terminal: what the job wrote
+        before then is all in the file. Undecodable bytes are replaced, and a file
+        that cannot be read is reported with a warning, so that reading the end of
+        the output never fails a job.
+        """
+        try:
+            with open(self.output_file, errors="replace") as f:
+                f.seek(self._log_position)
+                self._forward_available(f)
+        except FileNotFoundError:
+            pass
+        except OSError as ex:
+            self.log.warning(f"Unable to read the rest of {self.output_file}: {ex}")
+
     def _forward_available(self, file_handle: TextIO) -> None:
         """Forward all currently-available lines from ``file_handle`` to the log.
 
         Reads from the handle's current position to end-of-file, logging each line,
-        and records the new read position so subsequent calls resume without gaps or
-        duplication.
+        and records the read position after each one so subsequent calls resume
+        without gaps or duplication, even if a read fails part way.
 
         Parameters
         ----------
@@ -222,5 +244,5 @@ class ExecutionHandler(ABC, LoggingMixin):
             line = file_handle.readline()
             if not line:
                 break
+            self._log_position = file_handle.tell()
             self.log.info(line.rstrip())
-        self._log_position = file_handle.tell()

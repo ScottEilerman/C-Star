@@ -1,8 +1,9 @@
+import itertools
 import logging
 import threading
 import time
 from pathlib import Path
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 
@@ -23,6 +24,17 @@ class MockExecutionHandler(ExecutionHandler):
     @property
     def output_file(self):
         return self._output_file
+
+
+def forwarded(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The output lines forwarded to the log, in order (INFO records only)."""
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+
+def expired_clock() -> Mock:
+    """A stand-in for the `time` module by which every time budget is already spent."""
+    ticks = itertools.count(step=1000)
+    return Mock(time=lambda: next(ticks))
 
 
 class TestExecutionHandlerUpdates:
@@ -335,3 +347,116 @@ class TestExecutionHandlerUpdates:
         assert caplog.text.count("alpha") == 1
         assert caplog.text.count("beta") == 1
         assert caplog.text.count("gamma") == 1
+
+
+class TestExecutionHandlerEndOfOutput:
+    """Once a job has ended, everything it wrote is forwarded once and in order."""
+
+    @pytest.mark.asyncio
+    async def test_lines_written_as_the_job_ends_are_forwarded(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """Lines written after the read that finds the end of the file, and before
+        the status is first read as terminal, are forwarded.
+        """
+        output_file = tmp_path / "output.log"
+        output_file.write_text("early\n")
+        calls = itertools.count()
+
+        def status(_handler: ExecutionHandler) -> ExecutionStatus:
+            # first asked by `updates`, then by the read loop at the end of the file
+            call = next(calls)
+            if call == 0:
+                return ExecutionStatus.RUNNING
+            if call == 1:
+                with output_file.open("a") as f:
+                    f.write("late one\nlate two\n")
+            return ExecutionStatus.COMPLETED
+
+        handler = MockExecutionHandler(ExecutionStatus.RUNNING, output_file)
+        caplog.set_level(logging.INFO, logger=handler.log.name)
+
+        with patch.object(MockExecutionHandler, "status", property(status)):
+            await handler.updates(seconds=60)
+
+        assert forwarded(caplog) == ["early", "late one", "late two"]
+
+    @pytest.mark.asyncio
+    async def test_tail_beyond_the_time_budget_is_forwarded(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """An ended job's output is forwarded whole, a last line with no newline
+        included, however little of it fits the time budget, and only once.
+        """
+        output_file = tmp_path / "output.log"
+        lines = [f"line {i}" for i in range(2000)]
+        output_file.write_text("\n".join(lines))
+        handler = MockExecutionHandler(ExecutionStatus.COMPLETED, output_file)
+        caplog.set_level(logging.INFO, logger=handler.log.name)
+
+        with patch("cstar.execution.handler.time", expired_clock()):
+            await handler.updates(seconds=1)
+            await handler.updates(seconds=1)
+
+        assert forwarded(caplog) == lines
+        handler.forward_remaining()
+        assert forwarded(caplog) == lines
+
+    @pytest.mark.asyncio
+    async def test_running_job_keeps_its_time_budget(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """A job still running is not drained when the time budget is spent."""
+        output_file = tmp_path / "output.log"
+        output_file.write_text("one\ntwo\n")
+        handler = MockExecutionHandler(ExecutionStatus.RUNNING, output_file)
+        caplog.set_level(logging.INFO, logger=handler.log.name)
+
+        with patch("cstar.execution.handler.time", expired_clock()):
+            await handler.updates(seconds=1)
+
+        assert forwarded(caplog) == []
+
+    def test_drain_replaces_undecodable_bytes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        output_file = tmp_path / "output.log"
+        output_file.write_bytes(b"before\nbad \xff byte\nafter\n")
+        handler = MockExecutionHandler(ExecutionStatus.COMPLETED, output_file)
+        caplog.set_level(logging.INFO, logger=handler.log.name)
+
+        handler.forward_remaining()
+
+        assert forwarded(caplog) == ["before", "bad \ufffd byte", "after"]
+
+    @pytest.mark.parametrize("exists", [False, True])
+    def test_drain_does_not_raise_for_a_file_it_cannot_read(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, exists: bool
+    ):
+        """A missing output file is passed over; an unreadable one is warned of."""
+        output_file = tmp_path / "output.log"
+        if exists:
+            output_file.mkdir()  # opening a folder raises an OSError
+        handler = MockExecutionHandler(ExecutionStatus.COMPLETED, output_file)
+
+        handler.forward_remaining()
+
+        assert ("Unable to read the rest of" in caplog.text) is exists
+
+    def test_drain_that_fails_part_way_does_not_repeat_lines(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """Lines forwarded before a failed read are not forwarded by the next drain."""
+        output_file = tmp_path / "output.log"
+        output_file.write_text("one\ntwo\n")
+        handler = MockExecutionHandler(ExecutionStatus.COMPLETED, output_file)
+        caplog.set_level(logging.INFO, logger=handler.log.name)
+
+        with output_file.open() as f:
+            failing = Mock(tell=f.tell)
+            failing.readline.side_effect = [f.readline(), OSError("stale handle")]
+            with pytest.raises(OSError):
+                handler._forward_available(failing)
+        handler.forward_remaining()
+
+        assert forwarded(caplog) == ["one", "two"]
