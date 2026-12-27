@@ -2040,7 +2040,7 @@ def test_runner_on_start_does_nothing_when_stopped_before_setup(
 
 
 class _EndsAfterUpdate(ExecutionHandler):
-    """A job that writes its last output, and ends, just after an update returns."""
+    """A job that writes more output, and takes on `outcome`, just after an update."""
 
     def __init__(
         self, output_file: Path, outcome: ExecutionStatus, tail: bytes

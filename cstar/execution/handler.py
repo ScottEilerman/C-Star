@@ -177,10 +177,10 @@ class ExecutionHandler(ABC, LoggingMixin):
         """Stream live updates from the task's output file.
 
         This method streams updates from the task's output file for the
-        specified duration. If the task has not started, a message says that
-        updates are not available yet. If the task has already finished, all of
-        its output not yet streamed is streamed, however long that takes, and a
-        message names the output file.
+        specified duration. If the task has not ended and has no output file yet,
+        a message says that updates are not available yet. If the task has already
+        ended, all of its output not yet streamed is streamed, however long that
+        takes, and a message names the output file, or says that there is none.
 
         Parameters
         ----------
@@ -193,8 +193,8 @@ class ExecutionHandler(ABC, LoggingMixin):
         -----
         - This method streams from where the previous call stopped; the first
           call starts at the beginning of the output file.
-        - When streaming indefinitely (`seconds=0`), user confirmation is
-          required before proceeding.
+        - Streaming indefinitely (`seconds=0`) stops when the task ends or on
+          Ctrl-C.
         """
         if not self._enabled:
             return
