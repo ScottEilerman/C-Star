@@ -125,6 +125,7 @@ C-Star is built with these principles in mind:
     Data transformations <applications/transformations/index>
     Analytics <applications/analytics/index>
     carbonate-process-model <applications/carbonate_process_model>
+    Idealized box inputs <applications/idealized_box>
 
 .. toctree::
     :maxdepth: 1

@@ -19,7 +19,8 @@ Applications and blueprints
         blueprint that runs it.
 
       Smaller applications (``nest_ic``, ``upscaler``, ``repeat_year``,
-      ``cdr_metrics``, ``plotter``, ``hello_world``) support nesting and CDR workflows and
+      ``cdr_metrics``, ``plotter``, ``idealized_box``, ``hello_world``) support nesting,
+      CDR and idealized workflows and
       serve as examples for :doc:`writing your own <../developers/custom_applications>`.
       See :doc:`../applications/index`.
 

@@ -194,6 +194,15 @@ files to later years.
 - :download:`Repeat Year Blueprint Schema v1.0.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/repeat_year/repeat_year_schema.1.0.0.json>`
 
 
+Idealized Box Blueprint
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The `idealized_box` blueprint writes the input files of a flat, horizontally
+uniform box.
+
+- :download:`Idealized Box Blueprint Schema v1.0.0 <https://raw.githubusercontent.com/CWorthy-ocean/C-Star/refs/heads/main/docs/schemas/bp/idealized_box/idealized_box_schema.1.0.0.json>`
+
+
 Upscaler Blueprint
 ~~~~~~~~~~~~~~~~~~
 

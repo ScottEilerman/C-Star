@@ -20,6 +20,7 @@ from cstar.applications.compress.blueprint import (
     FileTypeSettings,
 )
 from cstar.applications.hello_world import HelloWorldBlueprint
+from cstar.applications.idealized_box import IdealizedBoxBlueprint
 from cstar.applications.nest_ic import NestIcBlueprint
 from cstar.applications.ocean_metrics import OceanMetricsBlueprint
 from cstar.applications.plotter import PlotterBlueprint
@@ -193,6 +194,15 @@ def _repeat_year(tmp_path: Path) -> Blueprint:
     )
 
 
+def _idealized_box(tmp_path: Path) -> Blueprint:
+    return IdealizedBoxBlueprint(
+        name="test-idealized-box",
+        description="A test idealized_box blueprint.",
+        working_dir=tmp_path / "work",
+        box={"nx": 6},
+    )
+
+
 FACTORIES: dict[str, Callable[[Path], Blueprint]] = {
     "plotter": _plotter,
     "ucla_roms": _ucla_roms,
@@ -205,6 +215,7 @@ FACTORIES: dict[str, Callable[[Path], Blueprint]] = {
     "ocean_metrics": _ocean_metrics,
     "compress": _compress,
     "repeat_year": _repeat_year,
+    "idealized_box": _idealized_box,
 }
 """Factories building a minimal valid blueprint at its current schema version."""
 
