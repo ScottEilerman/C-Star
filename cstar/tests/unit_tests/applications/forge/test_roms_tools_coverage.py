@@ -203,8 +203,22 @@ _SKIP = {
         # Reachable through the ``options`` passthrough; a typed field is a
         # follow-up for the same reason as ``min_discharge_m3s``.
         "spread_cells",
+        # Combined mean discharge of the other rivers of a cell below which a river in
+        # ``spread_cells`` may share it (None = no cell is shared). Reachable through the
+        # ``options`` passthrough; a typed field is a follow-up for the same reason.
+        "spread_shares_below",
+        # Corrections to the discharge, alkalinity and DIC of river stations near given
+        # positions (None = none). Reachable through the ``options`` passthrough; a
+        # typed field is a follow-up for the same reason as ``min_discharge_m3s``.
+        "station_adjustments",
     },
     "Grid": {
+        # named boxes turned to land: reached through `domain.grid_kwargs`, which is
+        # passed on as it is (a grid from `domain.grid_file` takes none); no wizard
+        # field yet
+        "closed_areas",
+        # named straits that keep a least depth: reached the same way
+        "passages",
         "verbose",  # debug/dev only
         "filename",  # for loading an existing grid file, not generating
         # rt 5.5.0 myroms only; UCLA-ROMS uses only Vtransform 2, Vstretching 4
