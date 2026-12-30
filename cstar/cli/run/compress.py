@@ -606,22 +606,15 @@ def compress(
 
     outcomes = compress_run(blueprint)
     failed = [o for o in outcomes if o.status == "failed"]
-    found = sum(o.found for o in outcomes)
-    done = [o for o in outcomes if o.status == "compressed" and not o.found]
-    before = sum(o.size_before for o in done)
-    after = sum(o.size_after for o in done)
+    before = sum(o.size_before for o in outcomes if o.status == "compressed")
+    after = sum(o.size_after for o in outcomes if o.status == "compressed")
     typer.echo(
-        f"Compressed {len(done)} file(s): {_human(before)} -> {_human(after)}"
+        f"Compressed {len(outcomes) - len(failed)} file(s): {_human(before)} -> {_human(after)}"
         + (
             f"; {len(failed)} failed and were kept (see compress-report.yaml)"
             if failed
             else ""
         )
     )
-    if found:
-        typer.echo(
-            f"Found {found} file(s) already compressed and not yet recorded "
-            "(not verified)"
-        )
     if failed:
         raise typer.Exit(1)
