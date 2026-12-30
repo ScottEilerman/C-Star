@@ -1300,7 +1300,8 @@ def _check(root: Path) -> int:
 
 
 def _lines(root: Path) -> list[dict[str, t.Any]]:
-    text = (root / PROGRESS_NAME).read_text()
+    path = root / PROGRESS_NAME
+    text = path.read_text() if path.exists() else ""
     return [json.loads(line) for line in text.splitlines() if line]
 
 
@@ -1397,6 +1398,21 @@ class TestProgressFile:
 
         assert _products(run_root)[CDR[0]] == recorded
         assert _check(run_root) == 1
+
+    def test_a_line_naming_an_uncompressed_file_is_not_recorded(
+        self, run_root: Path
+    ) -> None:
+        """A step run again may write a file of the very size the line gives."""
+        recorded = _products(run_root)[CDR[0]]
+        size = (run_root / STEP_DIR / CDR[0]).stat().st_size
+        line = _outcome(CDR[0], "compressed", 10, size)
+        run_mod._append_line(run_root / PROGRESS_NAME, line)
+        bp = _bp(run_root, glob=CDR[0])
+        bp.file_types[0].compress = False
+
+        assert compress_run(bp) == []
+
+        assert _products(run_root)[CDR[0]] == recorded
 
     def test_a_compressed_file_no_line_names_is_left_alone(
         self, run_root: Path, monkeypatch: pytest.MonkeyPatch
