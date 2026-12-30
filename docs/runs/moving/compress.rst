@@ -115,12 +115,22 @@ only then renamed over the original. A file that fails the check is left as it
 was. The run's step records get each file's new size, and a ``compression``
 note, and ``<run>/compress-report.yaml`` lists every file. Running the command
 again skips files that are already compressed and adds the files it compresses
-to the report; a pass that compresses nothing leaves the report as it was.
+to the report; a pass with no file to compress or to record leaves the report as
+it was.
 
 If a run is interrupted, no original is lost: a file is only replaced by a
-verified copy, and each file's step record is written as soon as it finishes.
-Running the command again removes any leftover ``.partial`` files and skips the
-files already compressed. One case is not covered: if only the parent process is
-killed while workers are mid-file, a file a worker finishes afterwards is not
-recorded, and ``cstar run check`` reports its size until you fix the record by
-hand.
+verified copy. Finished files are recorded together, at intervals of at least 30
+seconds and at the end, and the report of an unfinished pass says in its summary
+how many files were ``unfinished``. Run the command again with the same
+blueprint:
+
+.. code-block:: console
+
+   cstar run compress <run> --blueprint <run>/compress/B_compress_....yaml
+
+It removes any leftover ``.partial`` files, compresses what is left, and records
+the files that are compressed but were not yet recorded. The report marks those
+as ``found: not verified in this pass``. A file whose digest does not match the
+recorded one is left unrecorded, with a warning. Steps recorded without their
+products (C-Star 0.17 and earlier) have no recorded sizes, so files an
+interrupted pass compressed there cannot be found this way.

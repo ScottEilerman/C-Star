@@ -3,14 +3,17 @@
 `compress_run` matches the run's data files to the blueprint's settings,
 compresses them in a process pool (each into `<name>.partial`, verified against
 its source before it replaces it), and records the new sizes in the run's step
-records, each file as it finishes, so a killed run leaves the files it finished
-recorded. Whatever happens to one file, the outcomes gathered so far are always
-recorded and reported. The report at the run root gathers the files of every
-pass; a pass that compresses nothing leaves it as it was.
+records. Finished files are recorded together now and then while the pool runs,
+and at the end, so a killed run leaves most of what it finished recorded; a
+later pass records the compressed files it finds unrecorded. Whatever happens to
+one file, the outcomes gathered so far are always recorded and reported. The
+report at the run root gathers the files of every pass; a pass with no file to
+compress or to record leaves it as it was.
 """
 
 import multiprocessing
 import os
+import time
 import typing as t
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -27,6 +30,7 @@ from cstar.applications.compress.detect import (
     FileTypeDetector,
 )
 from cstar.base.application_names import canonical_application
+from cstar.base.digest import HASH_SCHEME
 from cstar.base.env import ENV_CSTAR_ALLOW_LOGIN_NODE_RUN
 from cstar.base.log import get_logger
 from cstar.base.netcdf_compress import (
@@ -59,6 +63,11 @@ REPORT_NAME: t.Final[str] = "compress-report.yaml"
 """The per-file report at the run root, merged across passes."""
 COMPRESSION_KEY: t.Final[str] = "compression"
 """The product metadata key recording how a file was compressed."""
+RECORD_MIN_INTERVAL_S: t.Final[float] = 30.0
+"""The least time between the end of one recording of finished files and the next."""
+RECORD_INTERVAL_PER_DURATION: t.Final[float] = 20.0
+"""The next recording waits this many times as long as the last one took, so that
+recording stays about a twentieth of the pass however many files there are."""
 _SKIPPED_DIRS: t.Final[frozenset[str]] = frozenset(
     {"input", "temp_output", ORIGINALS_DIR_NAME}
 )
@@ -91,6 +100,10 @@ class FileOutcome:
     size_after: int = 0
     reduced: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    found: bool = False
+    """Compressed by an earlier pass that did not record it; not verified."""
+    digest: str = ""
+    """The digest of a found file whose product records one."""
 
 
 def _canonical(manifest: RunManifest) -> dict[str, str]:
@@ -279,12 +292,76 @@ def plan_jobs(
     return jobs, unmatched
 
 
+def _find_unrecorded(
+    blueprint: CompressBlueprint, manifest: RunManifest, files: Sequence[DataFile]
+) -> list[FileOutcome]:
+    """The files an earlier pass compressed and was stopped before recording.
+
+    Such a file is compressed, although the settings would compress it, its
+    product has no compression entry, and its recorded size is not its size on
+    disk. An `nc-sample-v2` digest does not depend on the encoding, so while no
+    variable is reduced to float32 a file with another digest is not the one
+    recorded: it is left out, with a warning, as is one whose digest cannot be
+    computed. Any other digest says nothing.
+    """
+    products = {
+        (e.name, p.path): p
+        for e in manifest.steps
+        if e.record
+        for p in e.record.products
+    }
+    found = []
+    for f in files:
+        settings = settings_for(f, blueprint.file_types)
+        product = products.get((f.step, f.relative_path))
+        if not (settings and settings.compress and f.header.deflated and product):
+            continue
+        size = f.path.stat().st_size
+        # a recorded size of zero was never measured
+        if COMPRESSION_KEY in product.metadata or product.size_bytes in (0, size):
+            continue
+        digest = ""
+        if product.digest:
+            left = (
+                f"{f.step}/{f.relative_path} is compressed but not recorded, and its "
+                "record is left as it is: "
+            )
+            try:
+                digest = product_digest(f.path, scheme=HASH_SCHEME)
+            except Exception as ex:
+                log.warning(f"{left}its digest could not be computed ({ex})")
+                continue
+            reduces = settings.float32 and "*" not in settings.protected
+            comparable = product.digest.startswith(f"{HASH_SCHEME}:") and not reduces
+            if comparable and digest != product.digest:
+                log.warning(
+                    f"{left}its digest does not match the recorded one. If an "
+                    "interrupted pass reduced it to float32, run again with that "
+                    "pass's blueprint."
+                )
+                continue
+        found.append(
+            FileOutcome(
+                f.step,
+                f.relative_path,
+                settings.name,
+                "compressed",
+                product.size_bytes,
+                size,
+                found=True,
+                digest=digest,
+            )
+        )
+    return found
+
+
 def _record(root: Path, run_id: str, outcomes: Sequence[FileOutcome]) -> int:
     """Record the compressed files' sizes, digests and compression in the step records.
 
-    A product whose values changed (float32) gets a fresh digest; a lossless
-    rewrite keeps its digest, which does not depend on the encoding. Digests
-    (a bounded read per file) are computed before the manifest lock is taken.
+    A product whose values changed (float32), and a found file, gets a fresh
+    digest; a lossless rewrite keeps its digest, which does not depend on the
+    encoding. Digests (a bounded read per file) are computed before the manifest
+    lock is taken.
 
     Returns
     -------
@@ -299,9 +376,9 @@ def _record(root: Path, run_id: str, outcomes: Sequence[FileOutcome]) -> int:
         return 0
     step_dirs = {e.name: e.working_dir for e in manifest.steps}
     digests = {
-        key: product_digest(root / step_dirs[key[0]] / key[1])
+        key: o.digest or product_digest(root / step_dirs[key[0]] / key[1])
         for key, o in done.items()
-        if o.reduced and key[0] in step_dirs
+        if (o.digest or o.reduced) and key[0] in step_dirs
     }
 
     def update(step: str, product: Product) -> bool:
@@ -311,11 +388,13 @@ def _record(root: Path, run_id: str, outcomes: Sequence[FileOutcome]) -> int:
         product.size_bytes = outcome.size_after
         if product.digest and (step, product.path) in digests:
             product.digest = digests[step, product.path]
-        product.metadata[COMPRESSION_KEY] = (
-            f"netcdf4;float32 x{len(outcome.reduced)}"
-            if outcome.reduced
-            else "netcdf4;lossless"
-        )
+        if outcome.found:
+            how = "found, not verified"
+        elif outcome.reduced:
+            how = f"float32 x{len(outcome.reduced)}"
+        else:
+            how = "lossless"
+        product.metadata[COMPRESSION_KEY] = f"netcdf4;{how}"
         return True
 
     with manifest_lock(run_id):
@@ -331,7 +410,12 @@ def _file_entry(outcome: FileOutcome) -> dict[str, t.Any]:
         "status": outcome.status,
         "bytes_before": outcome.size_before,
         "bytes_after": outcome.size_after,
-        "float32_variables": len(outcome.reduced),
+        # what an unrecorded pass did to the variables of a found file is unknown
+        **(
+            {"found": "not verified in this pass"}
+            if outcome.found
+            else {"float32_variables": len(outcome.reduced)}
+        ),
         **({"problems": outcome.problems} if outcome.problems else {}),
     }
 
@@ -374,29 +458,43 @@ def _earlier_entries(path: Path) -> list[dict[str, t.Any]]:
 
 
 def _write_report(
-    root: Path, outcomes: Sequence[FileOutcome], unmatched: Sequence[DataFile]
+    root: Path,
+    outcomes: Sequence[FileOutcome],
+    unmatched: Sequence[DataFile],
+    unfinished: int = 0,
 ) -> None:
     """Merge this pass's outcomes into the report at the run root.
 
     This pass's outcome for a file replaces an earlier pass's entry for it,
     other earlier entries are kept, and the summary is counted from the merged
-    entries; `unmatched` is this pass's. A pass with no outcomes leaves an
-    existing report as it was.
+    entries; `unmatched` is this pass's. A found file keeps the entry an
+    earlier pass wrote when it compressed it. `unfinished` is the number of this
+    pass's files whose outcome is not known yet, and is named in the summary
+    when there are any. A pass with no outcomes leaves an existing report as it
+    was.
     """
     path = root / REPORT_NAME
     if not outcomes and path.exists():
         log.info(f"Nothing compressed in this pass; kept {path} as it was")
         return
-    merged: dict[tuple[str, str], dict[str, t.Any]] = {}
-    for entry in [*_earlier_entries(path), *map(_file_entry, outcomes)]:
-        # a file this pass reports replaces its earlier entry, in place
-        merged[entry["step"], entry["path"]] = entry
+    merged = {(e["step"], e["path"]): e for e in _earlier_entries(path)}
+    for outcome in outcomes:
+        key = outcome.step, outcome.relative_path
+        # an entry that gives a found file its size on disk is the one written
+        # when it was compressed; a failed entry gives none
+        same_size = merged.get(key, {}).get("bytes_after") == outcome.size_after
+        if not (outcome.found and same_size):
+            # a file this pass reports replaces its earlier entry, in place
+            merged[key] = _file_entry(outcome)
     files = list(merged.values())
     done = [e for e in files if e["status"] == "compressed"]
     before = sum(e["bytes_before"] for e in done)
     after = sum(e["bytes_after"] for e in done)
+    found = sum("found" in e for e in done)
     report = {
         "summary": {
+            **({"unfinished": unfinished} if unfinished else {}),
+            **({"found_not_verified": found} if found else {}),
             "compressed": len(done),
             "failed": sum(e["status"] == "failed" for e in files),
             "unmatched": len(unmatched),
@@ -465,10 +563,14 @@ def _remove_partials(files: Sequence[DataFile]) -> int:
 def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
     """Compress the data files of a run as the blueprint says.
 
-    Each file is recorded in the step records as it finishes, and the report
-    covers every file whose outcome is known, even when the pool is interrupted
-    part way, along with the files earlier passes reported. Unfinished
-    `.partial` files an earlier interrupted run left are removed first.
+    Finished files are recorded in the step records and the report together:
+    while the pool runs, when `RECORD_MIN_INTERVAL_S` and
+    `RECORD_INTERVAL_PER_DURATION` times the length of the last recording have
+    passed since it ended, and always at the end. The report covers every file
+    whose outcome is known, even when the pool is interrupted part way, along
+    with the files earlier passes reported. Files a stopped pass compressed and
+    did not record are recorded as found. Unfinished `.partial` files an earlier
+    interrupted run left are removed first.
 
     Parameters
     ----------
@@ -478,7 +580,7 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
     Returns
     -------
     list[FileOutcome]
-        One outcome per file compressed or attempted.
+        One outcome per file compressed, attempted or found unrecorded.
     """
     root = blueprint.run
     manifest = read_run_manifest(root)
@@ -497,21 +599,42 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
         log.warning(
             f"No file type in the blueprint matches {f.step}/{f.relative_path}; left as it is"
         )
+    found = _find_unrecorded(blueprint, manifest, files)
+    if found:
+        log.info(
+            f"Found {len(found)} compressed file(s) that no pass recorded; "
+            "recording them as found, not verified"
+        )
     log.info(f"Compressing {len(jobs)} file(s) with {blueprint.workers} worker(s)")
 
-    outcomes: list[FileOutcome] = []
-    unrecorded: list[FileOutcome] = []
-    record_error: Exception | None = None
+    outcomes: list[FileOutcome] = [*found]
+    unrecorded: list[FileOutcome] = [*found]
+    recording_failed = False
 
-    def record() -> Exception | None:
-        """Record the finished files not yet recorded; the error if that fails."""
+    def record() -> list[str]:
+        """Write the report and record the unrecorded files; what failed.
+
+        The report goes first: a file it lists whose record is missing is found
+        by the next pass, but one recorded and not listed would not be.
+        """
+        problems = []
         try:
-            _record(root, manifest.run_id, unrecorded)
+            pending = len(jobs) - (len(outcomes) - len(found))
+            _write_report(root, outcomes, unmatched, pending)
         except Exception as ex:
-            return ex
-        unrecorded.clear()
-        return None
+            problems.append(f"{root / REPORT_NAME} was not updated: {ex}")
+        try:
+            if unrecorded:
+                _record(root, manifest.run_id, unrecorded)
+                unrecorded.clear()
+        except Exception as ex:
+            problems.append(
+                f"The step records of {manifest.run_id!r} were not updated for "
+                f"{len(unrecorded)} file(s): {ex}"
+            )
+        return problems
 
+    last_end, last_length = time.monotonic(), 0.0
     try:
         # one start method everywhere: Linux forks on Python 3.12/3.13 and uses
         # forkserver on 3.14, macOS spawns, and spawn is the one the tests run
@@ -530,26 +653,28 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
                         f"{outcome.size_before:,} -> {outcome.size_after:,} bytes"
                     )
                     unrecorded.append(outcome)
-                    # after one failure (a held lock costs its full timeout each
-                    # time) the rest wait for the single attempt at the end
-                    if record_error is None and (record_error := record()):
-                        log.debug(
-                            f"Recording files as they finish failed ({record_error}); "
-                            "the rest are recorded at the end"
-                        )
                 else:
                     log.error(
                         f"{outcome.step}/{outcome.relative_path} kept: {outcome.problems}"
                     )
+                wait = max(
+                    RECORD_MIN_INTERVAL_S, RECORD_INTERVAL_PER_DURATION * last_length
+                )
+                # after one failure (a held lock costs its full timeout each
+                # time) the rest wait for the single attempt at the end
+                if not recording_failed and (start := time.monotonic()) >= (
+                    last_end + wait
+                ):
+                    if problems := record():
+                        recording_failed = True
+                        log.debug(
+                            f"Recording finished files failed ({'; '.join(problems)}); "
+                            "the rest are recorded at the end"
+                        )
+                    last_end = time.monotonic()
+                    last_length = last_end - start
     finally:
         # record-keeping never stops the run, nor the report of what happened
-        if unrecorded and (error := record()):
-            log.warning(
-                f"The step records of {manifest.run_id!r} were not updated for "
-                f"{len(unrecorded)} file(s): {error}"
-            )
-        try:
-            _write_report(root, outcomes, unmatched)
-        except Exception as ex:
-            log.warning(f"{root / REPORT_NAME} was not updated: {ex}")
+        for problem in record():
+            log.warning(problem)
     return outcomes

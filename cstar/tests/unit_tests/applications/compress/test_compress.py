@@ -5,6 +5,7 @@ compress blueprint, and `cstar run compress`.
 import contextlib
 import errno
 import logging
+import types
 import typing as t
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -51,15 +52,19 @@ from cstar.base.netcdf_compress import (
     time_dimension,
     verify_compressed,
 )
+from cstar.cli.run.check import app as check_app
 from cstar.cli.run.compress import _submit_family, app
 from cstar.entrypoint.config import ServiceConfiguration
 from cstar.execution.handler import ExecutionStatus
 from cstar.orchestration.manifest import (
+    RUN_MANIFEST_NAME,
+    STEP_RECORD_NAME,
     Attempt,
     Product,
     RunManifest,
     StepEntry,
     StepRecord,
+    product_digest,
     read_step_record,
     write_run_manifest,
     write_step_record,
@@ -974,6 +979,28 @@ class _InProcessPool:
         return future
 
 
+class _Clock:
+    """A clock a test advances, in place of the `time` module of `run`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        monkeypatch.setattr(
+            run_mod, "time", types.SimpleNamespace(monotonic=lambda: self.now)
+        )
+
+    def each_taking(
+        self, seconds: float
+    ) -> t.Callable[[Iterable[Future[t.Any]]], Iterator[Future[t.Any]]]:
+        """An `as_completed` whose every file takes `seconds` of the pool."""
+
+        def as_completed(futures: Iterable[Future[t.Any]]) -> Iterator[Future[t.Any]]:
+            for future in futures:
+                self.now += seconds
+                yield future
+
+        return as_completed
+
+
 def _cdr_blueprint(
     run_root: Path, glob: str = "output/output_cdr.*.nc"
 ) -> CompressBlueprint:
@@ -1001,26 +1028,84 @@ class TestInterruptedRuns:
 
         assert seen[0]["mp_context"].get_start_method() == "spawn"
 
-    def test_each_file_is_recorded_as_it_finishes(
+    def test_recording_takes_under_a_tenth_of_a_long_pass(
         self, run_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The first file is on disk in the step record before the second outcome is taken."""
-        compressed_when_taken: list[int] = []
+        """2,000 files, with a recording that takes longer the more are recorded."""
+        clock = _Clock(monkeypatch)
+        names = [f"output/{i}.nc" for i in range(2000)]
+        jobs = [
+            FileJob(STEP, run_root / STEP_DIR, n, "cdr", Encoding(), None)
+            for n in names
+        ]
+        recordings: list[list[str]] = []
+        recording_time: list[float] = []
 
-        def watching(futures: Iterable[Future[t.Any]]) -> Iterator[Future[t.Any]]:
-            for future in futures:
-                record = read_step_record(run_root / STEP_DIR)
-                assert record is not None
-                compressed_when_taken.append(
-                    sum("compression" in p.metadata for p in record.products)
-                )
-                yield future
+        def record(root: Path, run_id: str, outcomes: list[FileOutcome]) -> int:
+            recordings.append([o.relative_path for o in outcomes])
+            recording_time.append(0.005 * sum(len(r) for r in recordings))
+            clock.now += recording_time[-1]
+            return len(outcomes)
 
+        monkeypatch.setattr(run_mod, "plan_jobs", lambda *args: (jobs, []))
+        monkeypatch.setattr(
+            run_mod,
+            "_compress_one",
+            lambda job: _outcome(job.relative_path, "compressed", 10, 5),
+        )
+        monkeypatch.setattr(run_mod, "_record", record)
+        monkeypatch.setattr(run_mod, "_write_report", mock.Mock())
         monkeypatch.setattr(run_mod, "ProcessPoolExecutor", _InProcessPool)
-        monkeypatch.setattr(run_mod, "as_completed", watching)
+        monkeypatch.setattr(run_mod, "as_completed", clock.each_taking(0.3))
         compress_run(_cdr_blueprint(run_root))
 
-        assert compressed_when_taken == [0, 1]
+        assert sum(recording_time) < 0.1 * (0.3 * len(names))
+        assert len(recordings) > 2  # while the pool ran, not only at its end
+        assert [n for r in recordings for n in r] == names  # each once, in turn
+        assert recordings[-1][-1] == names[-1]
+
+    def test_a_short_pass_records_once_at_the_end(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _Clock(monkeypatch)
+        record = mock.Mock()
+        report = mock.Mock()
+        monkeypatch.setattr(run_mod, "_record", record)
+        monkeypatch.setattr(run_mod, "_write_report", report)
+        monkeypatch.setattr(run_mod, "ProcessPoolExecutor", _InProcessPool)
+        monkeypatch.setattr(run_mod, "as_completed", clock.each_taking(14))
+        compress_run(_cdr_blueprint(run_root))
+
+        record.assert_called_once()
+        report.assert_called_once()
+
+    def test_a_recording_that_fails_part_way_is_tried_once_more_at_the_end(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _Clock(monkeypatch)
+        calls: list[int] = []
+        listed: list[int] = []
+
+        def broken(root: Path, run_id: str, outcomes: list[t.Any]) -> int:
+            calls.append(len(outcomes))
+            # the report is written first, so it never lacks a recorded file
+            written = (root / REPORT_NAME).exists()
+            listed.append(len(_report(root)["files"]) if written else 0)
+            raise OSError("state directory is read-only")
+
+        warning = mock.Mock()
+        monkeypatch.setattr(run_mod, "ProcessPoolExecutor", _InProcessPool)
+        monkeypatch.setattr(run_mod, "as_completed", clock.each_taking(31))
+        monkeypatch.setattr(run_mod, "_record", broken)
+        monkeypatch.setattr(run_mod.log, "warning", warning)
+        compress_run(_cdr_blueprint(run_root, glob="output/*.nc"))
+
+        assert calls == [1, 3]
+        assert listed == [1, 3]
+        (message,) = (
+            c.args[0] for c in warning.call_args_list if "step records" in c.args[0]
+        )
+        assert "not updated for 3 file(s)" in message
 
     def test_a_failing_record_warns_once_and_the_run_goes_on(
         self, run_root: Path, monkeypatch: pytest.MonkeyPatch
@@ -1230,6 +1315,260 @@ class TestReportAcrossPasses:
         )
         assert "not updated" in message
         assert "No space left" in message
+
+
+CDR: t.Final = (
+    "output/output_cdr.20140301000000.nc",
+    "output/output_cdr.20140302000000.nc",
+)
+"""The `_cdr` files of `run_root`."""
+EVERY: t.Final = (*CDR, "output/output_rst.20140302000000.nc")
+"""The files of `run_root` that hold spatial variables."""
+
+
+def _set_digests(root: Path) -> None:
+    """Record the digest of each product, as `cstar run check --record-digests` does."""
+    record = read_step_record(root / STEP_DIR)
+    assert record is not None
+    for product in record.products:
+        product.digest = product_digest(root / STEP_DIR / product.path)
+    write_step_record(root / STEP_DIR, record)
+
+
+def _products(root: Path) -> dict[str, Product]:
+    record = read_step_record(root / STEP_DIR)
+    assert record is not None
+    return {p.path: p for p in record.products}
+
+
+def _saved(root: Path) -> dict[Path, str]:
+    """The step record, manifest and report of a run, as they are now."""
+    paths = (
+        root / STEP_DIR / STEP_RECORD_NAME,
+        root / RUN_MANIFEST_NAME,
+        root / REPORT_NAME,
+    )
+    return {p: p.read_text() for p in paths if p.exists()}
+
+
+def _restore(saved: dict[Path, str]) -> None:
+    for path, text in saved.items():
+        path.write_text(text)
+
+
+def _killed_before_recording(bp: CompressBlueprint) -> None:
+    """Compress the files of a blueprint and record none of them."""
+    manifest = run_mod.read_run_manifest(bp.run)
+    assert manifest is not None
+    run_mod.fold_step_records(manifest, bp.run)
+    files = run_mod.run_data_files(bp.run, manifest, FileTypeDetector())
+    for job in run_mod.plan_jobs(bp, files)[0]:
+        assert _compress_one(job).status == "compressed"
+
+
+class TestUnrecordedFiles:
+    """What a killed pass compressed and did not record is recorded by a later one."""
+
+    @pytest.fixture(autouse=True)
+    def _in_process(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(run_mod, "ProcessPoolExecutor", _InProcessPool)
+        monkeypatch.setattr(run_mod, "as_completed", iter)
+
+    @pytest.mark.parametrize("originals", ["keep", "delete"])
+    @pytest.mark.parametrize("recorded_before_kill", [0, 1])
+    def test_a_repeated_pass_records_what_a_killed_one_left(
+        self,
+        run_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        originals: t.Literal["keep", "delete"],
+        recorded_before_kill: int,
+    ) -> None:
+        _set_digests(run_root)
+        before = {p: (run_root / STEP_DIR / p).stat().st_size for p in EVERY}
+        bp = _cdr_blueprint(run_root, glob="output/*.nc")
+        bp.originals = originals
+
+        if recorded_before_kill:
+            clock = _Clock(monkeypatch)
+            at_kill: dict[Path, str] = {}
+
+            def watching(futures: Iterable[Future[t.Any]]) -> Iterator[Future[t.Any]]:
+                for i, future in enumerate(futures):
+                    if i == 1:  # the first recording has just ended
+                        at_kill.update(_saved(run_root))
+                        clock.now = 0.0  # no second one
+                    else:
+                        clock.now += 31
+                    yield future
+
+            monkeypatch.setattr(run_mod, "as_completed", watching)
+            compress_run(bp)
+            _restore(at_kill)
+            monkeypatch.setattr(run_mod, "as_completed", iter)
+            report = _report(run_root)
+            assert report["summary"].get("unfinished") == 2
+            assert [f["path"] for f in report["files"]] == [EVERY[0]]
+        else:
+            _killed_before_recording(bp)
+
+        outcomes = compress_run(bp)
+
+        assert [o.relative_path for o in outcomes] == list(EVERY[recorded_before_kill:])
+        report = _report(run_root)
+        assert "unfinished" not in report["summary"]
+        assert report["summary"].get("found_not_verified") == 3 - recorded_before_kill
+        assert [f["path"] for f in report["files"]] == list(EVERY)
+        products = _products(run_root)
+        for i, entry in enumerate(report["files"]):
+            path = entry["path"]
+            size = (run_root / STEP_DIR / path).stat().st_size
+            assert products[path].size_bytes == size
+            assert (entry["bytes_before"], entry["bytes_after"]) == (before[path], size)
+            found = i >= recorded_before_kill
+            assert ("found" in entry) is found
+            assert ("float32_variables" in entry) is not found
+            assert products[path].metadata["compression"] == (
+                "netcdf4;found, not verified" if found else "netcdf4;lossless"
+            )
+        checked = CliRunner().invoke(check_app, [str(run_root), "--verify"])
+        assert checked.exit_code == 0, checked.output
+
+        written = _saved(run_root)
+        assert compress_run(bp) == []
+        assert _saved(run_root) == written
+
+    @pytest.mark.parametrize("float32", [False, True])
+    def test_a_found_file_with_another_digest(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch, float32: bool
+    ) -> None:
+        """Left when nothing was reduced; float32 changes the digest by itself."""
+        _set_digests(run_root)
+        recorded = _products(run_root)[CDR[0]]
+        bp = _cdr_blueprint(run_root, glob=CDR[0])
+        bp.file_types[0].float32 = float32
+        _killed_before_recording(bp)
+        if not float32:
+            with netCDF4.Dataset(run_root / STEP_DIR / CDR[0], "a") as ds:
+                ds["hDIC"][0] = 0.0
+        warning = mock.Mock()
+        monkeypatch.setattr(run_mod.log, "warning", warning)
+
+        outcomes = compress_run(bp)
+
+        product = _products(run_root)[CDR[0]]
+        if float32:
+            assert [o.relative_path for o in outcomes] == [CDR[0]]
+            assert product.digest == product_digest(run_root / STEP_DIR / CDR[0])
+            assert product.digest != recorded.digest
+        else:
+            assert outcomes == []
+            assert product == recorded
+            assert any(CDR[0] in c.args[0] for c in warning.call_args_list)
+
+    def test_a_found_file_with_no_computable_digest_is_left(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The other found files are still recorded."""
+        _set_digests(run_root)
+        recorded = _products(run_root)[CDR[0]]
+        bp = _cdr_blueprint(run_root)
+        bp.file_types[0].float32 = True
+        _killed_before_recording(bp)
+
+        def unreadable(path: Path, **kwargs: t.Any) -> str:
+            if path.name == Path(CDR[0]).name:
+                raise OSError("HDF error")
+            return product_digest(path, **kwargs)
+
+        warning = mock.Mock()
+        monkeypatch.setattr(run_mod, "product_digest", unreadable)
+        monkeypatch.setattr(run_mod.log, "warning", warning)
+
+        assert [o.relative_path for o in compress_run(bp)] == [CDR[1]]
+        products = _products(run_root)
+        assert products[CDR[0]] == recorded
+        assert "compression" in products[CDR[1]].metadata
+        (message,) = (c.args[0] for c in warning.call_args_list if CDR[0] in c.args[0])
+        assert "could not be computed" in message
+
+    def test_a_digest_of_the_bytes_says_nothing(self, run_root: Path) -> None:
+        """A `sha256:` digest changes with the encoding: a fresh one is recorded."""
+        _set_digests(run_root)
+        record = read_step_record(run_root / STEP_DIR)
+        assert record is not None
+        for product in record.products:
+            product.digest = f"sha256:{'0' * 64}"
+        write_step_record(run_root / STEP_DIR, record)
+        bp = _cdr_blueprint(run_root, glob=CDR[0])
+        _killed_before_recording(bp)
+
+        assert [o.relative_path for o in compress_run(bp)] == [CDR[0]]
+        assert _products(run_root)[CDR[0]].digest == product_digest(
+            run_root / STEP_DIR / CDR[0]
+        )
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            "as its step wrote it",
+            "size not measured",
+            "already has a compression entry",
+        ],
+    )
+    def test_a_compressed_file_not_left_by_a_pass_is_left_alone(
+        self, run_root: Path, record: str
+    ) -> None:
+        bp = _cdr_blueprint(run_root, glob=CDR[0])
+        _killed_before_recording(bp)
+        step_record = read_step_record(run_root / STEP_DIR)
+        assert step_record is not None
+        (product,) = (p for p in step_record.products if p.path == CDR[0])
+        if record == "as its step wrote it":
+            product.size_bytes = (run_root / STEP_DIR / CDR[0]).stat().st_size
+        elif record == "size not measured":
+            product.size_bytes = 0
+        else:
+            product.metadata["compression"] = "zlib by the model"
+        write_step_record(run_root / STEP_DIR, step_record)
+
+        assert compress_run(bp) == []
+        assert _products(run_root)[CDR[0]] == product
+
+    def test_an_earlier_report_entry_of_a_found_file_is_kept(
+        self, run_root: Path
+    ) -> None:
+        """A pass killed between its report and its step records."""
+        unrecorded = _saved(run_root)
+        bp = _cdr_blueprint(run_root)
+        compress_run(bp)
+        earlier = _report(run_root)["files"]
+        _restore(unrecorded)
+
+        assert [o.found for o in compress_run(bp)] == [True, True]
+        assert _report(run_root)["files"] == earlier
+        assert "compression" in _products(run_root)[CDR[0]].metadata
+
+    @pytest.mark.parametrize(("status", "after"), [("failed", 0), ("compressed", 9)])
+    def test_an_earlier_entry_that_is_no_longer_so_is_replaced(
+        self, tmp_path: Path, status: t.Literal["compressed", "failed"], after: int
+    ) -> None:
+        run_mod._write_report(tmp_path, [_outcome("a.nc", status, 10, after)], [])
+        found = _outcome("a.nc", "compressed", 10, 5)
+        found.found = True
+        run_mod._write_report(tmp_path, [found], [])
+
+        (entry,) = _report(tmp_path)["files"]
+        assert (entry["status"], entry["bytes_after"]) == ("compressed", 5)
+        assert "found" in entry
+
+    def test_the_command_records_and_counts_found_files(self, run_root: Path) -> None:
+        _killed_before_recording(_cdr_blueprint(run_root))
+
+        result = invoke(str(run_root), "--yes", "--now")
+
+        assert result.exit_code == 0, result.output
+        assert "Compressed 0 file(s): 0 B -> 0 B\n" in result.output
+        assert "Found 2 file(s) already compressed" in result.output
 
 
 class TestCliWorkers:
