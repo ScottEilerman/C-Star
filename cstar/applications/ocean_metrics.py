@@ -574,6 +574,8 @@ class _OceanMetrics:
     """`ocean_metrics.suites.new`, which writes a suite from a template."""
     run: "ModuleType"
     """`ocean_metrics.suites.run`, which runs a suite."""
+    pages: "ModuleType"
+    """`ocean_metrics.suites.pages`, which can look at the calls of a suite's checks."""
     config: "ModuleType"
     """`ocean_metrics.config`, which holds `SuiteConfig`."""
 
@@ -614,6 +616,7 @@ def _import_ocean_metrics() -> _OceanMetrics:
         return _OceanMetrics(
             new=importlib.import_module(f"{PACKAGE}.suites.new"),
             run=importlib.import_module(f"{PACKAGE}.suites.run"),
+            pages=importlib.import_module(f"{PACKAGE}.suites.pages"),
             config=importlib.import_module(f"{PACKAGE}.config"),
         )
     except Exception as ex:
@@ -1277,6 +1280,43 @@ def _on_sys_path(paths: Mapping[str, PathLocation]) -> Iterator[None]:
         sys.path[:] = saved
 
 
+def _call_problems(
+    om: _OceanMetrics, suite_file: Path, check_paths: Mapping[str, PathLocation]
+) -> list[str]:
+    """Say which `check:` pages of a suite file the installed ocean-metrics cannot call.
+
+    Parameters
+    ----------
+    om : _OceanMetrics
+        The installed ocean-metrics.
+    suite_file : Path
+        The suite file.
+    check_paths : Mapping[str, PathLocation]
+        The directories of the project's check modules, which are imported.
+
+    Returns
+    -------
+    list[str]
+        A page's function that does not import, takes no argument of a name the page
+        gives, or needs one it does not give; or why the file is no suite. Empty when
+        a path is missing (found at run time, as every other path is), and with an
+        ocean-metrics that has no `check_calls`.
+    """
+    folders = [path.location.expanduser() for path in check_paths.values()]
+    if (
+        not hasattr(om.pages, "check_calls")
+        or not suite_file.is_file()
+        or not all(folder.is_dir() for folder in folders)
+    ):
+        return []
+    try:
+        with _on_sys_path(check_paths):
+            found = om.pages.check_calls(suite_file)
+    except Exception as ex:
+        return [f"the suite file {suite_file} cannot be read: {ex}"]
+    return [f"the suite file {suite_file}: {problem}" for problem in found]
+
+
 def suite_products(result: t.Any, step_root: Path) -> list[Product]:
     """List the report files a suite run wrote under the step, by kind.
 
@@ -1865,7 +1905,8 @@ class OceanMetricsApplication(
             Why ocean-metrics cannot run it: not installed, not importable, unable
             to read the blueprint's limits file, or giving no verdict for `gate` to
             act on (none, or one that does not say why a check gave none); or a suite
-            file that exists, given `outputs`, without one `refresh:` source to fill.
+            file that exists, given `outputs`, without one `refresh:` source to fill,
+            or with a `check:` page the installed ocean-metrics cannot call.
         """
         try:
             om = _import_ocean_metrics()
@@ -1882,6 +1923,10 @@ class OceanMetricsApplication(
             )
         ):
             problems.append(problem)
+        elif blueprint.suite_file is not None:
+            problems += _call_problems(
+                om, blueprint.suite_file.location, blueprint.check_paths
+            )
         if blueprint.limits is not None and not om.reads_limits:
             problems.append(
                 "limits names a limits file, which the installed ocean-metrics "

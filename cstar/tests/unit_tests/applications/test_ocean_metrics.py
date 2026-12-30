@@ -283,6 +283,7 @@ def _install(
     suites = _module("ocean_metrics.suites", package=True)
     new = _module("ocean_metrics.suites.new")
     run = _module("ocean_metrics.suites.run")
+    pages = _module("ocean_metrics.suites.pages")
     config = _module("ocean_metrics.config")
     records = _module("ocean_metrics.checks")
     has_cause = checks if cause is None else cause
@@ -291,7 +292,7 @@ def _install(
     run.run_suite = fake.run_suite  # type: ignore[attr-defined]
     run.SuiteResult = _ResultWithChecks if checks else _ResultToday  # type: ignore[attr-defined]
     config.SuiteConfig = _ConfigWithLimits if limits else _ConfigToday  # type: ignore[attr-defined]
-    for module in (package, suites, new, run, config, records):
+    for module in (package, suites, new, run, pages, config, records):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return fake
 
@@ -1276,6 +1277,87 @@ class TestSuiteFileFromOutputs:
 
         assert len(problems) == 1
         assert problems[0].startswith(f"the suite file {suite_file} cannot be read")
+
+    @pytest.mark.parametrize("outputs", [True, False])
+    def test_check_refuses_a_call_that_ocean_metrics_cannot_make(
+        self,
+        tmp_path: Path,
+        om: FakeOceanMetrics,
+        monkeypatch: pytest.MonkeyPatch,
+        outputs: bool,
+    ) -> None:
+        """Verify `workplan check` names the suite file and each problem that
+        ocean-metrics finds in its calls, looked for with the project's check
+        modules on `sys.path`, which is as before afterwards.
+        """
+        checks = tmp_path / "checks"
+        checks.mkdir()
+        without: dict[str, Any] = {} if outputs else {"outputs": {}, "grid": None}
+        bp, suite_file = self._bp(
+            tmp_path, check_paths={"mine": _loc(checks)}, **without
+        )
+        seen = []
+
+        def check_calls(path: Path) -> list[str]:
+            seen.append((path, sys.path[0]))
+            return ["page 'A': no argument 'x'", "page 'B': no module"]
+
+        pages = sys.modules["ocean_metrics.suites.pages"]
+        monkeypatch.setattr(pages, "check_calls", check_calls, raising=False)
+        before = list(sys.path)
+
+        problems = OceanMetricsApplication().blueprint_problems(bp)
+
+        assert problems == [
+            f"the suite file {suite_file}: page 'A': no argument 'x'",
+            f"the suite file {suite_file}: page 'B': no module",
+        ]
+        assert seen == [(suite_file, str(checks.resolve()))]
+        assert sys.path == before
+
+    def test_check_reports_a_file_that_is_no_suite(
+        self, tmp_path: Path, om: FakeOceanMetrics, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify `workplan check` reports what ocean-metrics says of a suite file
+        it cannot use, rather than raising.
+        """
+        bp, suite_file = self._bp(tmp_path)
+
+        def check_calls(path: Path) -> list[str]:
+            raise ValueError("pages: field required")
+
+        pages = sys.modules["ocean_metrics.suites.pages"]
+        monkeypatch.setattr(pages, "check_calls", check_calls, raising=False)
+
+        assert OceanMetricsApplication().blueprint_problems(bp) == [
+            f"the suite file {suite_file} cannot be read: pages: field required"
+        ]
+
+    @pytest.mark.parametrize("missing", ["suite file", "check path"])
+    def test_check_does_not_look_at_calls_without_the_files(
+        self,
+        tmp_path: Path,
+        om: FakeOceanMetrics,
+        monkeypatch: pytest.MonkeyPatch,
+        missing: str,
+    ) -> None:
+        """Verify a suite file or a directory of check modules that is not there
+        yet is left for the run, as other paths are.
+        """
+        bp, suite_file = self._bp(
+            tmp_path,
+            check_paths={"mine": _loc(tmp_path / "later")}
+            if missing == "check path"
+            else {},
+        )
+        if missing == "suite file":
+            suite_file.unlink()
+        pages = sys.modules["ocean_metrics.suites.pages"]
+        monkeypatch.setattr(
+            pages, "check_calls", lambda path: ["looked"], raising=False
+        )
+
+        assert OceanMetricsApplication().blueprint_problems(bp) == []
 
     @pytest.mark.parametrize("form", ["missing", "no outputs", "one source"])
     def test_check_passes_what_it_cannot_or_need_not_judge(
