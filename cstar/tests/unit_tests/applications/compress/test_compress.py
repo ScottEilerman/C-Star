@@ -1117,8 +1117,9 @@ class TestInterruptedRuns:
             raise OSError("state directory is read-only")
 
         warning = mock.Mock()
+        clock = _Clock(monkeypatch)
         monkeypatch.setattr(run_mod, "ProcessPoolExecutor", _InProcessPool)
-        monkeypatch.setattr(run_mod, "as_completed", iter)
+        monkeypatch.setattr(run_mod, "as_completed", clock.each_taking(31))
         monkeypatch.setattr(run_mod, "_record", broken)
         monkeypatch.setattr(run_mod.log, "warning", warning)
 
