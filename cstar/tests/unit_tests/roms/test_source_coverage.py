@@ -400,6 +400,21 @@ class TestCheckSourceCoverage:
         else:
             check([a, b], 0, 20)
 
+    def test_spacing_is_that_of_the_file_s_own_times(self, tmp_path: Path) -> None:
+        """Records a second apart are one time in the file's own days. Counted from
+        another file's reference date they can round to more, and would then halve
+        the spacing by which its gaps are judged.
+        """
+        second = 1 / 86400
+        a = bry(tmp_path, "child_bry.20120101000000.nc", [0, 30, 60, 90])
+        b = bry(
+            tmp_path,
+            "child_bry.20120414132810.nc",
+            [0, second, 30, 100],
+            long_name="relative time: days since 2012-04-14 13:28:10",
+        )
+        check([a, b], 110, 200)
+
     def test_remedy_appended(self, tmp_path: Path) -> None:
         """The caller's remedy ends the refusal.
 
