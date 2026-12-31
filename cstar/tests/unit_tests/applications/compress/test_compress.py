@@ -7,6 +7,7 @@ import contextlib
 import errno
 import json
 import logging
+import os
 import typing as t
 from collections.abc import Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -1305,6 +1306,41 @@ def _lines(root: Path) -> list[dict[str, t.Any]]:
     return [json.loads(line) for line in text.splitlines() if line]
 
 
+def _named(warning: mock.Mock, path: str) -> list[str]:
+    """The warnings that name a file."""
+    return [c.args[0] for c in warning.call_args_list if path in c.args[0]]
+
+
+def _during_the_pass(
+    monkeypatch: pytest.MonkeyPatch, act: t.Callable[[Path], None]
+) -> None:
+    """Call `act` on each source once its copy is verified, before it is replaced."""
+
+    def verify(src: Path, dst: Path, encoding: Encoding) -> list[str]:
+        problems = verify_compressed(src, dst, encoding)
+        act(src)
+        return problems
+
+    monkeypatch.setattr(run_mod, "verify_compressed", verify)
+
+
+def _killed_between_the_renames(
+    bp: CompressBlueprint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop a pass that has moved an original aside and not renamed its copy."""
+    real = os.replace
+
+    def replace(src: Path, dst: Path) -> None:
+        if str(src).endswith(PARTIAL_SUFFIX):
+            raise _Killed
+        real(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_mod.os, "replace", replace)
+        with pytest.raises(_Killed):
+            compress_run(bp)
+
+
 class TestProgressFile:
     """What a killed pass replaced is recorded by the next, from the progress file."""
 
@@ -1366,8 +1402,11 @@ class TestProgressFile:
             with pytest.raises(_Killed):
                 compress_run(bp)
         assert [line["relative_path"] for line in _lines(run_root)] == [CDR[0]]
+        warning = mock.Mock()
+        monkeypatch.setattr(run_mod.log, "warning", warning)
 
         (outcome,) = compress_run(bp)
+        assert not _named(warning, CDR[0])
 
         assert outcome.status == "compressed"
         assert _report(run_root)["summary"]["compressed"] == 1
@@ -1394,10 +1433,15 @@ class TestProgressFile:
         other = _write_roms_file(run_root / "other.nc", records=3)
         compress_netcdf(other, run_root / STEP_DIR / CDR[0], Encoding())
 
+        warning = mock.Mock()
+        monkeypatch.setattr(run_mod.log, "warning", warning)
+
         assert compress_run(bp) == []
 
         assert _products(run_root)[CDR[0]] == recorded
         assert _check(run_root) == 1
+        (message,) = _named(warning, CDR[0])
+        assert "cstar run check" in message
 
     def test_a_line_naming_an_uncompressed_file_is_not_recorded(
         self, run_root: Path
@@ -1490,6 +1534,128 @@ class TestProgressFile:
         assert src.read_bytes() == original
         assert not list((run_root / STEP_DIR).rglob(f"*{PARTIAL_SUFFIX}"))
 
+    @pytest.mark.parametrize("change", ["touched", "resized", "original kept"])
+    def test_a_file_that_is_not_the_one_planned_is_not_replaced(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        kept = run_root / ORIGINALS_DIR_NAME / STEP / CDR[0]
+
+        def act(src: Path) -> None:
+            stat = src.stat()
+            if change == "touched":
+                os.utime(src, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+            elif change == "resized":
+                with src.open("ab") as f:
+                    f.write(b"more")
+                os.utime(src, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        if change == "original kept":
+            kept.parent.mkdir(parents=True)
+            kept.write_text("the first original")
+        _during_the_pass(monkeypatch, act)
+
+        (outcome,) = compress_run(_bp(run_root, glob=CDR[0], originals="keep"))
+
+        assert outcome.status == "failed"
+        assert outcome.problems[0].startswith("not replaced: ")
+        with netCDF4.Dataset(run_root / STEP_DIR / CDR[0]) as ds:
+            assert ds.data_model == "NETCDF3_64BIT_DATA"
+        assert not list((run_root / STEP_DIR).rglob(f"*{PARTIAL_SUFFIX}"))
+        if change == "original kept":
+            assert kept.read_text() == "the first original"
+        else:
+            assert not kept.exists()
+
+    def test_a_pass_killed_between_the_two_renames_is_completed(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_digests(run_root)
+        bp = _bp(run_root, glob=CDR[0], originals="keep")
+        _killed_between_the_renames(bp, monkeypatch)
+        assert not (run_root / STEP_DIR / CDR[0]).exists()
+
+        assert compress_run(bp) == []
+
+        assert _report(run_root)["summary"]["compressed"] == 1
+        assert not (run_root / PROGRESS_NAME).exists()
+        assert (run_root / ORIGINALS_DIR_NAME / STEP / CDR[0]).is_file()
+        assert _check(run_root) == 0
+
+    @pytest.mark.parametrize("copy", [None, b"not the copy"])
+    def test_a_missing_file_without_its_copy_is_named(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch, copy: bytes | None
+    ) -> None:
+        bp = _bp(run_root, glob=CDR[0], originals="keep")
+        _killed_between_the_renames(bp, monkeypatch)
+        partial = run_root / STEP_DIR / f"{CDR[0]}{PARTIAL_SUFFIX}"
+        partial.unlink()
+        if copy:
+            partial.write_bytes(copy)
+        warning = mock.Mock()
+        monkeypatch.setattr(run_mod.log, "warning", warning)
+
+        assert compress_run(bp) == []
+
+        assert not (run_root / STEP_DIR / CDR[0]).exists()
+        (message,) = _named(warning, CDR[0])
+        assert "cstar run check" in message
+        assert not (run_root / PROGRESS_NAME).exists()
+        assert _check(run_root) == 1
+
+    def test_a_digest_recorded_while_the_pass_ran_is_cleared(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _during_the_pass(monkeypatch, lambda src: _set_digests(run_root))
+
+        compress_run(_bp(run_root, glob=CDR[0]))
+
+        assert _products(run_root)[CDR[0]].digest == ""
+        assert _check(run_root) == 0
+
+    def test_a_line_written_in_part_leaves_the_original(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = run_root / STEP_DIR / CDR[0]
+        original = src.read_bytes()
+        real = os.write
+        with monkeypatch.context() as patch:
+            patch.setattr(run_mod.os, "write", lambda fd, b: real(fd, b[:-9]))
+            (outcome,) = compress_run(_bp(run_root, glob=CDR[0]))
+
+        assert outcome.status == "failed"
+        assert "Only part of a line" in outcome.problems[0]
+        assert src.read_bytes() == original
+
+    def test_a_progress_file_that_cannot_be_deleted_warns(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = Path.unlink
+
+        def unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name == PROGRESS_NAME:
+                raise PermissionError("no")
+            real(self, missing_ok=missing_ok)
+
+        warning = mock.Mock()
+        monkeypatch.setattr(Path, "unlink", unlink)
+        monkeypatch.setattr(run_mod.log, "warning", warning)
+
+        assert len(compress_run(_bp(run_root))) == 3
+
+        assert "Could not delete" in warning.call_args.args[0]
+
+    def test_the_command_does_not_claim_records_that_failed(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _killed_after(
+            _bp(run_root, glob="output/output_cdr.*.nc", float32=False), 2, monkeypatch
+        )
+        monkeypatch.setattr(run_mod, "_record", mock.Mock(side_effect=OSError("no")))
+
+        result = invoke(str(run_root), "--yes", "--now")
+
+        assert "that an interrupted pass had compressed" not in result.output
+
     @pytest.mark.parametrize("float32", [False, True])
     @pytest.mark.parametrize("recorded", [False, True])
     def test_a_digest_is_computed_only_where_it_changes_a_recorded_one(
@@ -1523,7 +1689,7 @@ class TestProgressFile:
         if by == "command":
             result = invoke(str(run_root), "--yes", "--now")
             assert result.exit_code == 0, result.output
-            assert "Compressed 0 file(s): 0 B -> 0 B" in result.output
+            assert "Recorded 2 file(s) that an interrupted pass" in result.output
         else:
             path = run_root / "bp.yaml"
             path.write_text(yaml.safe_dump(bp.model_dump(mode="json")))

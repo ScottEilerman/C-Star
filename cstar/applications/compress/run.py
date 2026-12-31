@@ -62,7 +62,7 @@ ORIGINALS_DIR_NAME: t.Final[str] = "uncompressed_originals"
 REPORT_NAME: t.Final[str] = "compress-report.yaml"
 """The per-file report at the run root, merged across passes."""
 PROGRESS_NAME: t.Final[str] = "compress-progress.jsonl"
-"""At the run root, a line for each file replaced and not yet recorded."""
+"""At the run root, a line for each file about to be replaced, until recorded."""
 COMPRESSION_KEY: t.Final[str] = "compression"
 """The product metadata key recording how a file was compressed."""
 _SKIPPED_DIRS: t.Final[frozenset[str]] = frozenset(
@@ -87,6 +87,8 @@ class FileJob:
     """The progress file to name the file in before replacing it."""
     has_digest: bool = False
     """Whether the file's product records a digest."""
+    planned: tuple[int, int] | None = None
+    """The file's size and modification time (ns) when the pass planned it."""
 
 
 @dataclass
@@ -225,27 +227,63 @@ def _append_line(path: Path, outcome: FileOutcome) -> None:
         os.close(fd)
 
 
-def _interrupted_outcomes(path: Path, files: Sequence[DataFile]) -> list[FileOutcome]:
-    """The files the progress file says were compressed and are not yet recorded.
-
-    A line counts when its file is compressed and has the size the line gives.
-    Any other is left out: the pass was stopped before the rename, the file has
-    been written again since, or the line is cut short.
-    """
+def _read_progress(path: Path) -> list[FileOutcome]:
+    """The lines of the progress file; one that is cut short is left out."""
     try:
         lines = path.read_bytes().splitlines()
     except FileNotFoundError:
         return []
-    compressed = {(f.step, f.relative_path): f.path for f in files if f.header.deflated}
-    counted = {}
+    outcomes = []
     for line in lines:
         try:
-            outcome = FileOutcome(**json.loads(line))
+            outcomes.append(FileOutcome(**json.loads(line)))
         except (ValueError, TypeError):
             continue
-        key = outcome.step, outcome.relative_path
-        if key in compressed and compressed[key].stat().st_size == outcome.size_after:
-            counted[key] = outcome
+    return outcomes
+
+
+def _finish_renames(step_dirs: dict[str, Path], lines: Sequence[FileOutcome]) -> None:
+    """Rename into place the copies of files a pass was stopped while replacing.
+
+    Such a file is gone (its original was moved aside), and its verified
+    `.partial` has the size the line gives.
+    """
+    for line in lines:
+        path = step_dirs[line.step] / line.relative_path
+        partial = path.with_name(path.name + PARTIAL_SUFFIX)
+        if (
+            not path.exists()
+            and partial.is_file()
+            and partial.stat().st_size == line.size_after
+        ):
+            os.replace(partial, path)
+
+
+def _interrupted_outcomes(
+    step_dirs: dict[str, Path],
+    lines: Sequence[FileOutcome],
+    files: Sequence[DataFile],
+) -> list[FileOutcome]:
+    """The files the progress file says were compressed and are not yet recorded.
+
+    A line counts when its file is compressed and has the size the line gives.
+    A file that is gone, or compressed with another size, is named in a warning.
+    An uncompressed one is not: the pass was stopped before replacing it, or it
+    has been written again since.
+    """
+    compressed = {(f.step, f.relative_path): f.path for f in files if f.header.deflated}
+    counted, odd = {}, set()
+    for line in lines:
+        key = line.step, line.relative_path
+        if key in compressed and compressed[key].stat().st_size == line.size_after:
+            counted[key] = line
+        elif key in compressed or not (step_dirs[line.step] / key[1]).exists():
+            odd.add(key)
+    for step, path in sorted(odd - counted.keys()):
+        log.warning(
+            f"{step}/{path} is not as the interrupted pass left it and is not "
+            "recorded; `cstar run check` reports it"
+        )
     return list(counted.values())
 
 
@@ -253,7 +291,8 @@ def _compress_one(job: FileJob) -> FileOutcome:
     """Compress, verify and replace one file (runs in a worker process).
 
     The verified copy is named in the progress file before the original is
-    touched; if that fails, the file is not replaced.
+    touched; if that fails, the file is not replaced. Nor is a file that changed
+    since it was planned, or whose original is already kept.
 
     Whatever goes wrong, from reading the source to the final rename, becomes a
     `failed` outcome: one bad file must not stop the others, and the caller
@@ -281,6 +320,16 @@ def _compress_one(job: FileJob) -> FileOutcome:
             # the scheme of the final name: `.partial` would choose another
             scheme = HASH_SCHEME if src.suffix.casefold() == ".nc" else SHA256_SCHEME
             digest = product_digest(partial, scheme=scheme)
+        # another pass, or a worker a killed one left running, may have been here
+        now, refusal = src.stat(), ""
+        if job.planned not in (None, (now.st_size, now.st_mtime_ns)):
+            refusal = "the file changed while this pass was running"
+        elif kept is not None and kept.exists():
+            refusal = f"an original is already kept at {kept}"
+        if refusal:
+            partial.unlink(missing_ok=True)
+            outcome.problems = [f"not replaced: {refusal}"]
+            return outcome
         done = replace(
             outcome,
             status="compressed",
@@ -333,6 +382,7 @@ def plan_jobs(
                 f"{data_file.step}/{data_file.relative_path} is already compressed"
             )
         elif settings.compress:
+            stat = data_file.path.stat()
             jobs.append(
                 FileJob(
                     step=data_file.step,
@@ -342,6 +392,7 @@ def plan_jobs(
                     encoding=settings.encoding(blueprint.deflate_level),
                     originals_dir=originals,
                     progress=root / PROGRESS_NAME,
+                    planned=(stat.st_size, stat.st_mtime_ns),
                 )
             )
     return jobs, unmatched
@@ -351,8 +402,8 @@ def _record(root: Path, run_id: str, outcomes: Sequence[FileOutcome]) -> int:
     """Record the compressed files' sizes, digests and compression in the step records.
 
     A product whose values changed (float32) gets the digest its worker
-    computed; a lossless rewrite keeps its digest, which does not depend on the
-    encoding.
+    computed, or none when its digest was recorded only while the pass ran; a
+    lossless rewrite keeps its digest, which does not depend on the encoding.
 
     Returns
     -------
@@ -368,7 +419,7 @@ def _record(root: Path, run_id: str, outcomes: Sequence[FileOutcome]) -> int:
         if outcome is None:
             return False
         product.size_bytes = outcome.size_after
-        if product.digest and outcome.digest:
+        if product.digest and outcome.reduced:
             product.digest = outcome.digest
         product.metadata[COMPRESSION_KEY] = (
             f"netcdf4;float32 x{len(outcome.reduced)}"
@@ -521,7 +572,9 @@ def _remove_partials(files: Sequence[DataFile]) -> int:
     return removed
 
 
-def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
+def compress_run(
+    blueprint: CompressBlueprint, recorded: list[FileOutcome] | None = None
+) -> list[FileOutcome]:
     """Compress the data files of a run as the blueprint says.
 
     The step records and the report are written once, at the end, and cover
@@ -529,13 +582,16 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
     way, along with the files earlier passes reported. The files an interrupted
     pass named in the progress file are recorded and reported with them, as if
     compressed by this one; the progress file is deleted once every job's file
-    is recorded. Unfinished `.partial` files an earlier interrupted run left are
-    removed first.
+    is recorded. A file that pass was stopped while replacing is first renamed
+    into place. Then unfinished `.partial` files are removed.
 
     Parameters
     ----------
     blueprint : CompressBlueprint
         The run and the per-type settings.
+    recorded : list[FileOutcome] or None
+        Filled with an interrupted pass's files once their step records are
+        written.
 
     Returns
     -------
@@ -549,6 +605,10 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
         raise FileNotFoundError(msg)
     fold_step_records(manifest, root)
 
+    progress = root / PROGRESS_NAME
+    step_dirs = {e.name: root / e.working_dir for e in manifest.steps}
+    lines = [o for o in _read_progress(progress) if o.step in step_dirs]
+    _finish_renames(step_dirs, lines)
     files = run_data_files(root, manifest, FileTypeDetector())
     if n := _remove_partials(files):
         log.info(
@@ -561,8 +621,7 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
         )
     log.info(f"Compressing {len(jobs)} file(s) with {blueprint.workers} worker(s)")
 
-    progress = root / PROGRESS_NAME
-    earlier = _interrupted_outcomes(progress, files)
+    earlier = _interrupted_outcomes(step_dirs, lines, files)
     if earlier:
         log.info(
             f"{len(earlier)} file(s) were compressed by an interrupted pass and "
@@ -606,6 +665,8 @@ def compress_run(blueprint: CompressBlueprint) -> list[FileOutcome]:
         saved = True
         try:
             _record(root, manifest.run_id, every)
+            if recorded is not None:
+                recorded.extend(earlier)
         except Exception as ex:
             saved = False
             log.warning(

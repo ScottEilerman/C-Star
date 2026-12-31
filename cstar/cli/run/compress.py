@@ -28,6 +28,7 @@ from cstar.applications.compress.blueprint import (
 )
 from cstar.applications.compress.detect import FileType, FileTypeDetector
 from cstar.applications.compress.run import (
+    FileOutcome,
     compress_run,
     default_settings,
     login_node_warning,
@@ -604,7 +605,8 @@ def compress(
             subprocess.run([*cmd, "workplan", "submit", str(workplan_path)]).returncode
         )
 
-    outcomes = compress_run(blueprint)
+    recorded: list[FileOutcome] = []
+    outcomes = compress_run(blueprint, recorded)
     failed = [o for o in outcomes if o.status == "failed"]
     before = sum(o.size_before for o in outcomes if o.status == "compressed")
     after = sum(o.size_after for o in outcomes if o.status == "compressed")
@@ -616,5 +618,9 @@ def compress(
             else ""
         )
     )
+    if recorded:
+        typer.echo(
+            f"Recorded {len(recorded)} file(s) that an interrupted pass had compressed"
+        )
     if failed:
         raise typer.Exit(1)

@@ -119,16 +119,20 @@ to the report; a pass with nothing to compress or record leaves the report as it
 was.
 
 The step records and the report are written once, at the end of the pass, so
-while it runs the records still hold the old sizes. If the pass is killed, no
-original is lost (a file is only replaced by a verified copy) and
-``<run>/compress-progress.jsonl`` stays, naming the files already replaced. Run
-the command again with the same blueprint, the one the interrupted command
-printed as ``Wrote ...``:
+while it runs the records still hold the old sizes. A file that changed while
+the pass ran, or whose original is already kept from an earlier pass, is not
+replaced. If the pass is killed, no original is lost (a file is only replaced by
+a verified copy) and ``<run>/compress-progress.jsonl`` stays, naming the files
+about to be replaced. Make sure that no process of the interrupted pass is still
+running, then run the command again with the same blueprint, the one the
+interrupted command printed as ``Wrote ...``:
 
 .. code-block:: console
 
    cstar run compress <run> --blueprint <run>/compress/B_compress_....yaml
 
 It removes any leftover ``.partial`` files, compresses what is left, and
-completes the records and the report. Until then ``cstar run check`` reports the
-sizes of the files already compressed.
+completes the records and the report. Until then ``cstar run check`` reports a
+size mismatch for the files already compressed. Files that a pass of an earlier
+version of C-Star compressed and did not record are not found this way, and
+``cstar run check`` reports them.
