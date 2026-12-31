@@ -1320,6 +1320,7 @@ def _call_problems(om: _OceanMetrics, suite_file: Path) -> list[str]:
         yaml.YAMLError,
         AttributeError,
         KeyError,
+        RuntimeError,  # a home folder of no one, or YAML nested without end
         TypeError,
         ValueError,  # pydantic's too
     ) as ex:

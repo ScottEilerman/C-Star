@@ -1340,6 +1340,24 @@ class TestSuiteFileFromOutputs:
 
         assert OceanMetricsApplication().blueprint_problems(bp) == []
 
+    def test_check_reports_a_bad_source_and_a_bad_call_together(
+        self, tmp_path: Path, om: FakeOceanMetrics, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a `refresh:` block that cannot be filled does not hide a call that
+        cannot be made.
+        """
+        bp, suite_file = self._bp(tmp_path)
+        raw = yaml.safe_load(suite_file.read_text())
+        del raw["refresh"]
+        raw["pages"] = [{"title": "A", "check": {"call": "ocean_metrics.x:f"}}]
+        suite_file.write_text(yaml.safe_dump(raw))
+
+        problems, _ = self._calls_looked_at(monkeypatch, bp)
+
+        assert len(problems) == 2
+        assert "refresh" in problems[0]
+        assert problems[1].endswith("page 'A': a problem")
+
     @pytest.mark.parametrize("pages", [None, "missing", [{"title": 1}], ["Map"]])
     def test_check_leaves_a_file_that_is_no_suite_to_the_run(
         self,
