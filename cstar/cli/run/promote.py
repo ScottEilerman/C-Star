@@ -129,10 +129,11 @@ link made by `link` with a copy of the run it points at; the run the link
 pointed at is left in place.
 
 Nothing is ever overwritten: a destination that holds another run, or that
-holds this run already, is refused, and so is one that is not a run. Only
-`materialize` replaces a link. Everything is refused before the first byte is
-copied, and a product the step records list that is missing from the source
-stops the command with exit code 1: `cstar run check <run-id>` it first.
+holds this run already, is refused, and so are one that is not a run and one
+inside the run itself. Only `materialize` replaces a link. Everything is
+refused before the first byte is copied, and a product the step records list
+that is missing from the source stops the command with exit code 1: `cstar run
+check <run-id>` it first.
 
 The copy is checked as `cstar run check` does, and its findings are listed.
 {ARG_VERIFY} also compares each product of the copy with its recorded digest,
@@ -148,10 +149,10 @@ keeps the source and its tracking record.
 stops: nothing is written.
 
 Exit code 0: promoted. 1: promoted with problems found in the copy, nothing
-copied because the source is missing products, the copy failed (nothing is left
-at the destination), or the work after the copy failed (the message says where
-the copy is). 2: bad arguments, no project's runs area and no {ARG_TO}, or a
-destination that is refused.
+copied because the source is missing products or a directory to copy cannot be
+listed, the copy failed (nothing is left at the destination), or the work after
+the copy failed (the message says where the copy is). 2: bad arguments, no
+project's runs area and no {ARG_TO}, or a destination that is refused.
 """
 
 _NO_PROJECT_HELP: t.Final[str] = (
@@ -479,6 +480,35 @@ def _refuse_destination(
     raise typer.BadParameter(msg)
 
 
+def _refuse_inside_run(root: Path, destination: Path) -> None:
+    """Refuse a destination that is the run or lies in it, however it is spelled.
+
+    The copy would be copied into itself, and a move would remove it with the
+    source.
+
+    Parameters
+    ----------
+    root : Path
+        The run directory.
+    destination : Path
+        Where the run would go.
+
+    Raises
+    ------
+    typer.BadParameter
+        Raised when the destination, or a directory above it, is the run's.
+    """
+    # the parent is resolved: a link at the destination is replaced, not followed
+    parent = destination.parent.resolve()
+    above = (parent, *parent.parents)
+    places = above if os.path.islink(destination) else (destination, *above)
+    # `os.path`, not `Path`: before Python 3.14, `Path.exists` raises where a
+    # directory on the way may not be searched
+    if any(os.path.exists(place) and place.samefile(root) for place in places):
+        msg = f"The destination {destination} is inside the run at {root}."
+        raise typer.BadParameter(msg)
+
+
 def _holds(state: DestinationState, destination: Path, manifest: RunManifest) -> str:
     """Say what a destination holds, for a refusal."""
     match state:
@@ -764,6 +794,7 @@ def promote(
     destination = _destination(to, manifest.run_id)
     state = destination_state(destination, uuid=manifest.id)
     _refuse_destination(mode, state, destination, manifest)
+    _refuse_inside_run(root, destination)
     if mode is Mode.move:
         _refuse_move(source, manifest)
     elif _open_attempt(manifest):
