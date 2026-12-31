@@ -524,8 +524,10 @@ def _refuse_inside_run(root: Path, destination: Path) -> None:
     # the parent is resolved: a link at the destination is replaced, not followed
     parent = destination.parent.resolve()
     above = (parent, *parent.parents)
-    places = above if destination.is_symlink() else (destination, *above)
-    if any(place.exists() and place.samefile(root) for place in places):
+    places = above if os.path.islink(destination) else (destination, *above)
+    # `os.path`, not `Path`: before Python 3.14, `Path.exists` raises where a
+    # directory on the way may not be searched
+    if any(os.path.exists(place) and place.samefile(root) for place in places):
         msg = f"The destination {destination} is inside the run at {root}."
         raise typer.BadParameter(msg)
 

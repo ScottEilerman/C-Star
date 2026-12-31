@@ -388,8 +388,13 @@ def _tree(root: Path, relative: Path) -> "Iterator[Entry]":
                 dirnames.remove(name)
             yield child
         for name in filenames:
-            if (child := _entry(root, here / name)) is not None:
-                yield child
+            if (child := _entry(root, here / name)) is None:
+                continue
+            if child.kind == "dir":
+                # `os.walk` could not read its type, and does not walk it
+                msg = f"Cannot list the directory {root / child.relative}."
+                raise CstarError(msg)
+            yield child
 
 
 def _take(seen: set[Path], entries: "Iterable[Entry]") -> tuple[Entry, ...]:

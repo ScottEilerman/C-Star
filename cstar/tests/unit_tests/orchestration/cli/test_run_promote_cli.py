@@ -1455,6 +1455,54 @@ def test_a_directory_that_cannot_be_listed_stops_the_copy(
     assert not (project_runs / built.run_id).exists()
 
 
+def test_a_directory_taken_for_a_file_stops_the_copy(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flatten_cli_output: t.Callable[[str], str],
+) -> None:
+    """Verify a directory whose type cannot be read is named and nothing is moved."""
+    built = elsewhere()
+    (built.step_dir(STEP) / "notes").mkdir(exist_ok=True)
+    real = os.walk
+
+    def walk(top: Path, **options: t.Any) -> t.Any:
+        for here, directories, files in real(top, **options):
+            if "notes" in directories:
+                directories.remove("notes")
+                files.append("notes")
+            yield here, directories, files
+
+    monkeypatch.setattr(promotion.os, "walk", walk)
+
+    result = invoke("promote", str(built.root), "--mode", "move")
+
+    assert result.exit_code == 1
+    assert "Cannot list the directory" in text(result, flatten_cli_output)
+    assert built.root.is_dir()
+    assert not (project_runs / built.run_id).exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
+def test_a_destination_that_cannot_be_reached_is_an_error_not_a_traceback(
+    elsewhere: t.Callable[..., BuiltRun], tmp_path: Path
+) -> None:
+    """Verify a `--to` that may not be searched ends in a message."""
+    built = elsewhere()
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+
+    try:
+        result = invoke("promote", str(built.root), "--to", str(closed / "runs"))
+    finally:
+        closed.chmod(0o700)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Permission denied" in result.output + result.stderr
+
+
 @pytest.mark.parametrize("mode", ["copy", "move", "link"])
 @pytest.mark.parametrize("spelled", ["directly", "by a link", "by a link into it"])
 def test_a_destination_inside_the_run_is_refused(
@@ -1763,6 +1811,27 @@ def test_a_copy_stops_between_blocks(
         )
 
     assert (tmp_path / "target").read_bytes() == b""
+
+
+def test_a_read_back_stops_between_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a set stop flag ends a read-back before the next block."""
+    (tmp_path / "file").write_bytes(b"0123456789")
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(
+        promotion,
+        "_in_threads",
+        lambda workers, work, items: [work(item, stop) for item in items],
+    )
+    plan: t.Any = SimpleNamespace(entries=(), source=tmp_path)
+    checksums: t.Any = SimpleNamespace(
+        workers=1, digests={Path("file"): ""}, problems=[], links=0
+    )
+
+    with pytest.raises(promotion._Stopped):
+        promotion._compare(plan, tmp_path, checksums)
 
 
 def test_a_step_record_verify_creates_is_listed(
