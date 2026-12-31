@@ -177,6 +177,14 @@ project. ``check_paths`` names the directories of your check modules, and
    :language: yaml
    :start-at: - name: project-check
 
+``cstar workplan check`` and ``cstar workplan submit`` refuse a suite file whose
+``check:`` page calls a function that the installed ocean-metrics does not have, gives it
+an argument it does not take, or leaves out one it needs. The function is not called.
+Your own check modules are not looked at, nor is a ``call:`` or an ``args:`` that is a
+placeholder. This needs an ocean-metrics release that has ``ocean-metrics-suite
+check-calls``; with an older one, the page fails when the step runs. Run the check in the
+environment that will run the step.
+
 Checks on daily means
 ---------------------
 
