@@ -64,8 +64,8 @@ Two options compare contents, and they answer different questions:
    Did every byte arrive? Each file that is copied is hashed (sha256) as it is
    read from the source, and the copy is read back and hashed. Symlinks are
    compared by their target, and the source files are looked at again for a
-   change of size or modification time. This reads everything twice, so
-   ``--workers N`` copies and reads ``N`` files at once.
+   change of size or modification time. The source is read once and the copy
+   once more; ``--workers N`` copies and reads back ``N`` files at once.
 
 When ``--checksums`` finds no difference, the copy holds
 ``promote-sha256.txt``, which you can check again later:
@@ -109,10 +109,13 @@ Copy, link, materialize or move
    being purged.
 ``materialize``
    Replaces a run that was promoted with ``--mode link`` with a hard copy.
-   The run the link pointed at is left in place, and can be deleted if desired.
+   The run the link pointed at is left in place; before you delete it, see
+   :ref:`runs-promote-compare`.
 ``move``
    A copy of the whole directory, whatever ``--include`` says, after which
-   the source directory is removed, once move has been fully verified.
+   the source directory is removed, once the copy passed the checks of
+   ``cstar run check``. Contents are compared in full only with
+   ``--checksums``.
    The run will then be tracked as if it were an external run that was
    :doc:`attached <attach>`: it is inspected and referenced, never
    relaunched, and it is read-only when the destination is in the project
