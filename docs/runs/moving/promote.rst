@@ -39,7 +39,8 @@ them:
    The whole directory.
 
 ``promote`` never overwrites an existing run, and never writes into the
-source. After the copy, the destination is checked as ``cstar run check``
+source: a destination inside the run is refused, and so is a run that holds a
+directory it cannot list among those it copies. After the copy, the destination is checked as ``cstar run check``
 does (see :ref:`runs-promote-compare` to compare contents too). Absolute
 paths in the copied files that name the source are listed for information, as ``cstar run check`` lists paths that name the run
 itself. An absolute path to another place in your data home is listed too,

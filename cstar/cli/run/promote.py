@@ -139,7 +139,8 @@ link made by `link` with a copy of the run it points at; the run the link
 pointed at is left in place.
 
 Nothing is ever overwritten: a destination that holds another run, or that
-holds this run already, is refused, and so is one that is not a run. Only
+holds this run already, is refused, and so are one that is not a run and one
+inside the run itself. Only
 `materialize` replaces a link. Everything is refused before the first byte is
 copied, and a product the step records list that is missing from the source
 stops the command with exit code 1: `cstar run check <run-id>` it first.
@@ -495,6 +496,33 @@ def _refuse_destination(
                 f"{_holds(state, destination, manifest)}."
             )
     raise typer.BadParameter(msg)
+
+
+def _refuse_inside_run(root: Path, destination: Path) -> None:
+    """Refuse a destination that is the run or lies in it, however it is spelled.
+
+    The copy would be copied into itself, and a move would remove it with the
+    source.
+
+    Parameters
+    ----------
+    root : Path
+        The run directory.
+    destination : Path
+        Where the run would go.
+
+    Raises
+    ------
+    typer.BadParameter
+        Raised when the destination, or a directory above it, is the run's.
+    """
+    # the parent is resolved: a link at the destination is replaced, not followed
+    parent = destination.parent.resolve()
+    above = (parent, *parent.parents)
+    places = above if destination.is_symlink() else (destination, *above)
+    if any(place.exists() and place.samefile(root) for place in places):
+        msg = f"The destination {destination} is inside the run at {root}."
+        raise typer.BadParameter(msg)
 
 
 def _holds(state: DestinationState, destination: Path, manifest: RunManifest) -> str:
@@ -858,6 +886,7 @@ def promote(
     destination = _destination(to, manifest.run_id)
     state = destination_state(destination, uuid=manifest.id)
     _refuse_destination(mode, state, destination, manifest)
+    _refuse_inside_run(root, destination)
     if mode is Mode.move:
         _refuse_move(source, manifest)
     elif _open_attempt(manifest):

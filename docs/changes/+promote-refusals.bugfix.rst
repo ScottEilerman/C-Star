@@ -1,0 +1,1 @@
+``cstar run promote`` now stops when a directory it copies cannot be listed, instead of leaving its contents out, and refuses a destination inside the run itself; with ``--mode move``, either could remove files that had not been copied.

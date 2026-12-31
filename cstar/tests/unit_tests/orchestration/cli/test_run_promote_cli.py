@@ -1402,3 +1402,56 @@ def test_options_that_would_do_nothing_are_refused(
     assert result.exit_code == EXIT_BAD_ARGS
     assert said in text(result, flatten_cli_output)
     assert not project_runs.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists any directory")
+@pytest.mark.parametrize("where", ["notes", "work", "."])
+def test_a_directory_that_cannot_be_listed_stops_the_copy(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    flatten_cli_output: t.Callable[[str], str],
+    where: str,
+) -> None:
+    """Verify an unlistable directory, walked or globbed, is named and nothing is moved."""
+    built = elsewhere()
+    directory = built.root
+    if where != ".":
+        directory = built.step_dir(STEP) / where
+        directory.mkdir(exist_ok=True)
+    # searchable but not readable: what it holds can be opened, not listed
+    mode = directory.stat().st_mode
+    directory.chmod(0o300)
+
+    try:
+        result = invoke("promote", str(built.root), "--mode", "move")
+    finally:
+        directory.chmod(mode)
+
+    assert result.exit_code != 0
+    assert "Cannot list the directory" in text(result, flatten_cli_output)
+    assert built.root.is_dir()
+    assert not (project_runs / built.run_id).exists()
+
+
+@pytest.mark.parametrize("mode", ["copy", "move", "link"])
+@pytest.mark.parametrize("spelled", ["directly", "by a link"])
+def test_a_destination_inside_the_run_is_refused(
+    elsewhere: t.Callable[..., BuiltRun],
+    tmp_path: Path,
+    flatten_cli_output: t.Callable[[str], str],
+    mode: str,
+    spelled: str,
+) -> None:
+    """Verify `--to` inside the run is refused before anything is written."""
+    built = elsewhere()
+    to = built.root / "sub"
+    if spelled == "by a link":
+        (tmp_path / "into").symlink_to(built.root)
+        to = tmp_path / "into" / "sub"
+    before = sorted(built.root.rglob("*"))
+
+    result = invoke("promote", str(built.root), "--mode", mode, "--to", str(to))
+
+    assert result.exit_code == EXIT_BAD_ARGS, result.output
+    assert "is inside the run" in text(result, flatten_cli_output)
+    assert sorted(built.root.rglob("*")) == before
