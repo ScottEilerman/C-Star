@@ -117,6 +117,7 @@ import importlib
 import importlib.util
 import io
 import math
+import re
 import sys
 import typing as t
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1308,12 +1309,20 @@ def _call_problems(om: _OceanMetrics, suite_file: Path) -> list[str]:
         pages = [
             {"title": page["title"], "check": page["check"]}
             for page in _load_suite_file(suite_file)["pages"]
-            if str((page.get("check") or {}).get("call")).startswith(f"{PACKAGE}.")
+            if re.match(rf"{PACKAGE}[.:]", str((page.get("check") or {}).get("call")))
         ]
         if not pages:
             return []
         suite = om.config.SuiteConfig(name=suite_file.stem, pages=pages)
-    except Exception as ex:
+    except (
+        CstarError,
+        OSError,
+        yaml.YAMLError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,  # pydantic's too
+    ) as ex:
         log.debug(f"The calls of {suite_file} were not looked at: {ex}")
         return []
     return [f"the suite file {suite_file}: {p}" for p in om.pages.check_calls(suite)]

@@ -1280,14 +1280,14 @@ class TestSuiteFileFromOutputs:
 
     def _calls_looked_at(
         self, monkeypatch: pytest.MonkeyPatch, bp: OceanMetricsBlueprint
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[dict[str, Any]]]:
         """Return the problems of a blueprint, with an ocean-metrics that finds one in
-        every call it is shown, and the calls it was shown.
+        every page it is shown, and the pages it was shown.
         """
-        shown: list[str] = []
+        shown: list[dict[str, Any]] = []
 
         def check_calls(suite: Any) -> list[str]:
-            shown.extend(page["check"]["call"] for page in suite.pages)
+            shown.extend(suite.pages)
             return [f"page {page['title']!r}: a problem" for page in suite.pages]
 
         pages = sys.modules["ocean_metrics.suites.pages"]
@@ -1310,9 +1310,12 @@ class TestSuiteFileFromOutputs:
         bp, suite_file = self._bp(tmp_path, **without)
         raw = yaml.safe_load(suite_file.read_text())
         raw["cache_dir"] = raw["defaults"] = ["not", "valid", "yet"]
+        ours = {"title": "Ours", "check": {"call": "ocean_metrics.budget:closure"}}
+        top = {"title": "Top", "check": {"call": "ocean_metrics:closure"}}
         raw["pages"] = [
             {"title": "Map", "field": {"source": "model"}},
-            {"title": "Ours", "check": {"call": "ocean_metrics.budget:closure"}},
+            top,
+            {**ours, "for_each": "{to_come}"},
             {"title": "Mine", "check": {"call": "my_checks:f"}},
             {"title": "Later", "check": None},
         ]
@@ -1320,8 +1323,22 @@ class TestSuiteFileFromOutputs:
 
         problems, shown = self._calls_looked_at(monkeypatch, bp)
 
-        assert problems == [f"the suite file {suite_file}: page 'Ours': a problem"]
-        assert shown == ["ocean_metrics.budget:closure"]
+        assert shown == [top, ours]
+        assert problems == [
+            f"the suite file {suite_file}: page {title!r}: a problem"
+            for title in ("Top", "Ours")
+        ]
+
+    def test_check_without_the_function_that_looks_at_calls(
+        self, tmp_path: Path, om: FakeOceanMetrics
+    ) -> None:
+        """Verify an ocean-metrics that cannot look at calls refuses none."""
+        bp, suite_file = self._bp(tmp_path)
+        raw = yaml.safe_load(suite_file.read_text())
+        raw["pages"] = [{"title": "A", "check": {"call": "ocean_metrics.x:f"}}]
+        suite_file.write_text(yaml.safe_dump(raw))
+
+        assert OceanMetricsApplication().blueprint_problems(bp) == []
 
     @pytest.mark.parametrize("pages", [None, "missing", [{"title": 1}], ["Map"]])
     def test_check_leaves_a_file_that_is_no_suite_to_the_run(
