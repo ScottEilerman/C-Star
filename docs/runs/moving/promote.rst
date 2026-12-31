@@ -81,9 +81,10 @@ to look at and exits with code 1; ``move`` keeps the source. Remove the copy
 before you promote again. A copy without the list was not compared, or did not
 pass.
 
-Nothing may write into the run while it is promoted. ``move`` lists the source
-once more just before it removes it, but the time between that look and the
-removal is small, not zero.
+Nothing may write into the run while it is promoted. With ``--checksums``,
+``move`` lists the source once more before it removes it. A file written after
+that look is removed with the source and is not in the copy, and removing a large
+run takes a while. Without ``--checksums`` there is no such look.
 
 A list an earlier promotion wrote at the root of the source is kept in the copy
 as ``promote-sha256.1.txt`` (or the next free number), when the plan holds it, as
