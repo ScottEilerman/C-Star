@@ -15,6 +15,7 @@ import stat
 import typing as t
 from dataclasses import dataclass
 from enum import StrEnum
+from fnmatch import fnmatchcase
 from itertools import chain
 from pathlib import Path
 
@@ -197,6 +198,35 @@ def _entry(root: Path, relative: Path) -> Entry | None:
     return None
 
 
+def _unlisted(error: OSError) -> None:
+    """Refuse to take a directory that cannot be listed for an empty one.
+
+    Parameters
+    ----------
+    error : OSError
+        What listing it raised.
+
+    Raises
+    ------
+    CstarError
+        Unless the directory is gone, which leaves nothing to list.
+    """
+    if isinstance(error, FileNotFoundError | NotADirectoryError):
+        return
+    msg = f"Cannot list the directory {error.filename}: {error.strerror}."
+    raise CstarError(msg) from error
+
+
+def _matching(directory: Path, pattern: str) -> list[str]:
+    """Give the sorted names in a directory that match a glob; see `_unlisted`."""
+    try:
+        names = os.listdir(directory)
+    except OSError as ex:
+        _unlisted(ex)
+        return []
+    return sorted(name for name in names if fnmatchcase(name, pattern))
+
+
 def _tree(root: Path, relative: Path) -> "Iterator[Entry]":
     """List a path of a run and everything under it, never following a symlink.
 
@@ -224,7 +254,9 @@ def _tree(root: Path, relative: Path) -> "Iterator[Entry]":
     if top.kind != "dir":
         return
 
-    for dirpath, dirnames, filenames in os.walk(root / relative, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        root / relative, onerror=_unlisted, followlinks=False
+    ):
         here = Path(dirpath).relative_to(root)
         dirnames.sort()
         filenames.sort()
@@ -237,8 +269,13 @@ def _tree(root: Path, relative: Path) -> "Iterator[Entry]":
                 dirnames.remove(name)
             yield child
         for name in filenames:
-            if (child := _entry(root, here / name)) is not None:
-                yield child
+            if (child := _entry(root, here / name)) is None:
+                continue
+            if child.kind == "dir":
+                # `os.walk` could not read its type, and does not walk it
+                msg = f"Cannot list the directory {root / child.relative}."
+                raise CstarError(msg)
+            yield child
 
 
 def _take(seen: set[Path], entries: "Iterable[Entry]") -> tuple[Entry, ...]:
@@ -309,7 +346,7 @@ def _artifacts(root: Path, manifest: "RunManifest") -> "Iterator[Entry]":
     names = [RUN_MANIFEST_NAME]
     # every plan, a 0.17 `.yml` the `.yaml` replaced included: a copy leaves none behind
     for pattern in (*TRANSFORMED_WORKPLAN_GLOBS, *_LEGACY_GLOBS):
-        names += sorted(p.name for p in root.glob(pattern))
+        names += _matching(root, pattern)
     for relative in (Path(name) for name in names):
         if (entry := _entry(root, relative)) is not None:
             yield entry
@@ -324,8 +361,8 @@ def _artifacts(root: Path, manifest: "RunManifest") -> "Iterator[Entry]":
         yield from _tree(root, working / fs.logs_dir.relative_to(fs.root_dir))
         work = working / fs.run_dir.relative_to(fs.root_dir)
         for pattern in _WORK_GLOBS:
-            for path in sorted((root / work).glob(pattern)):
-                if (entry := _entry(root, work / path.name)) is not None:
+            for name in _matching(root / work, pattern):
+                if (entry := _entry(root, work / name)) is not None:
                     yield entry
 
 
@@ -430,7 +467,8 @@ def plan_promotion(
     Raises
     ------
     CstarError
-        If the manifest names a step directory or a product outside the run.
+        If the manifest names a step directory or a product outside the run, or
+        a directory to be listed cannot be.
     """
     root = root.absolute()
     seen: set[Path] = set()

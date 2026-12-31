@@ -6,6 +6,7 @@ product.
 """
 
 import logging
+import os
 import shutil
 import typing as t
 from dataclasses import replace
@@ -20,6 +21,7 @@ from cstar.base.env import ENV_CSTAR_PROJECT_HOME
 from cstar.base.exceptions import CstarError, CstarExpectationFailed
 from cstar.cli.run import app as app_run
 from cstar.execution.file_system import StateDirectoryManager
+from cstar.orchestration import promotion
 from cstar.orchestration.index import run_uri
 from cstar.orchestration.launch.local import LocalLauncher
 from cstar.orchestration.manifest import (
@@ -954,3 +956,109 @@ def test_a_directory_that_is_not_a_run_is_refused(
     result = invoke("promote", str(tmp_path / "plain"))
 
     assert result.exit_code == EXIT_BAD_ARGS
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists any directory")
+@pytest.mark.parametrize("where", ["notes", "work", "."])
+def test_a_directory_that_cannot_be_listed_stops_the_copy(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    flatten_cli_output: t.Callable[[str], str],
+    where: str,
+) -> None:
+    """Verify an unlistable directory, walked or globbed, is named and nothing is moved."""
+    built = elsewhere()
+    directory = built.root
+    if where != ".":
+        directory = built.step_dir(STEP) / where
+        directory.mkdir(exist_ok=True)
+    # searchable but not readable: what it holds can be opened, not listed
+    mode = directory.stat().st_mode
+    # only a move walks `notes`; a plain copy globs the other two and walks neither
+    args = ["--mode", "move"] if where == "notes" else []
+    directory.chmod(0o300)
+
+    try:
+        result = invoke("promote", str(built.root), *args)
+    finally:
+        directory.chmod(mode)
+
+    assert result.exit_code != 0
+    assert "Cannot list the directory" in text(result, flatten_cli_output)
+    assert built.root.is_dir()
+    assert not (project_runs / built.run_id).exists()
+
+
+def test_a_directory_taken_for_a_file_stops_the_copy(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flatten_cli_output: t.Callable[[str], str],
+) -> None:
+    """Verify a directory whose type cannot be read is named and nothing is moved."""
+    built = elsewhere()
+    (built.step_dir(STEP) / "notes").mkdir(exist_ok=True)
+    real = os.walk
+
+    def walk(top: Path, **options: t.Any) -> t.Any:
+        for here, directories, files in real(top, **options):
+            if "notes" in directories:
+                directories.remove("notes")
+                files.append("notes")
+            yield here, directories, files
+
+    monkeypatch.setattr(promotion.os, "walk", walk)
+
+    result = invoke("promote", str(built.root), "--mode", "move")
+
+    assert result.exit_code == 1
+    assert "Cannot list the directory" in text(result, flatten_cli_output)
+    assert built.root.is_dir()
+    assert not (project_runs / built.run_id).exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any directory")
+def test_a_destination_that_cannot_be_reached_is_an_error_not_a_traceback(
+    elsewhere: t.Callable[..., BuiltRun], tmp_path: Path
+) -> None:
+    """Verify a `--to` that may not be searched ends in a message."""
+    built = elsewhere()
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    closed.chmod(0)
+
+    try:
+        result = invoke("promote", str(built.root), "--to", str(closed / "runs"))
+    finally:
+        closed.chmod(0o700)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Permission denied" in result.output + result.stderr
+
+
+@pytest.mark.parametrize("mode", ["copy", "move", "link"])
+@pytest.mark.parametrize("spelled", ["directly", "by a link", "by a link into it"])
+def test_a_destination_inside_the_run_is_refused(
+    elsewhere: t.Callable[..., BuiltRun],
+    tmp_path: Path,
+    flatten_cli_output: t.Callable[[str], str],
+    mode: str,
+    spelled: str,
+) -> None:
+    """Verify `--to` inside the run is refused before anything is written."""
+    built = elsewhere()
+    to = built.root / "sub"
+    if spelled == "by a link":
+        (tmp_path / "into").symlink_to(built.root)
+        to = tmp_path / "into" / "sub"
+    elif spelled == "by a link into it":
+        (tmp_path / "into").symlink_to(built.step_dir(STEP))
+        to = tmp_path / "into"
+    before = sorted(built.root.rglob("*"))
+
+    result = invoke("promote", str(built.root), "--mode", mode, "--to", str(to))
+
+    assert result.exit_code == EXIT_BAD_ARGS, result.output
+    assert "is inside the run" in text(result, flatten_cli_output)
+    assert sorted(built.root.rglob("*")) == before
