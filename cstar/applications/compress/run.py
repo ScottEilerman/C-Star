@@ -1,9 +1,9 @@
 """Compress a run's data files in place, as a `CompressBlueprint` says.
 
 `compress_run` matches the run's data files to the blueprint's settings,
-compresses them in a process pool (each into `<name>.partial`, verified against
-its source before it replaces it), and records the new sizes in the run's step
-records once, at the end of the pass. Each worker first names the file it is
+compresses them in a process pool (each into `<name>.<process>.partial`, verified
+against its source before it replaces it), and records the new sizes in the run's
+step records once, at the end of the pass. Each worker first names the file it is
 about to replace in a progress file at the run root, from which the next pass
 records what a killed one did not. Whatever happens to one file, the outcomes
 gathered so far are always recorded and reported. The report at the run root
@@ -105,6 +105,8 @@ class FileOutcome:
     problems: list[str] = field(default_factory=list)
     digest: str = ""
     """The new digest, where the values changed and the product records one."""
+    partial: str = ""
+    """The name of the copy that replaces the file, beside it."""
 
 
 def _canonical(manifest: RunManifest) -> dict[str, str]:
@@ -242,24 +244,46 @@ def _read_progress(path: Path) -> list[FileOutcome]:
     return outcomes
 
 
-def _finish_renames(step_dirs: dict[str, Path], lines: Sequence[FileOutcome]) -> None:
+def _step_dirs(root: Path, manifest: RunManifest) -> dict[str, Path]:
+    """The working directory of each step, by step name."""
+    return {e.name: root / e.working_dir for e in manifest.steps}
+
+
+def finish_renames(root: Path, manifest: RunManifest) -> list[FileOutcome]:
     """Rename into place the copies of files a pass was stopped while replacing.
 
-    Such a file is gone (its original was moved aside), and its verified
-    `.partial` has the size the line gives.
+    Such a file is gone, its original is among the kept ones, and its verified copy
+    has the size that the progress file gives.
+
+    Parameters
+    ----------
+    root : Path
+        The run root.
+    manifest : RunManifest
+        The run manifest.
+
+    Returns
+    -------
+    list[FileOutcome]
+        The lines of the progress file.
     """
+    step_dirs = _step_dirs(root, manifest)
+    lines = [o for o in _read_progress(root / PROGRESS_NAME) if o.step in step_dirs]
     for line in lines:
         path = step_dirs[line.step] / line.relative_path
-        partial = path.with_name(path.name + PARTIAL_SUFFIX)
+        partial = path.parent / line.partial
         if (
             not path.exists()
+            and (root / ORIGINALS_DIR_NAME / line.step / line.relative_path).exists()
             and partial.is_file()
             and partial.stat().st_size == line.size_after
         ):
             os.replace(partial, path)
+    return lines
 
 
 def _interrupted_outcomes(
+    root: Path,
     step_dirs: dict[str, Path],
     lines: Sequence[FileOutcome],
     files: Sequence[DataFile],
@@ -280,11 +304,26 @@ def _interrupted_outcomes(
         elif key in compressed or not (step_dirs[line.step] / key[1]).exists():
             odd.add(key)
     for step, path in sorted(odd - counted.keys()):
+        kept = root / ORIGINALS_DIR_NAME / step / path
         log.warning(
-            f"{step}/{path} is not as the interrupted pass left it and is not "
-            "recorded; `cstar run check` reports it"
+            f"{step}/{path} is not as the interrupted pass left it, so nothing was "
+            "recorded for it" + (f"; its original is {kept}" if kept.exists() else "")
         )
     return list(counted.values())
+
+
+def _refusal(job: FileJob, src: Path, kept: Path | None) -> str:
+    """Why a file must not be replaced now, or an empty string."""
+    now = src.stat()
+    # another pass, or a worker a killed one left running, may have been here
+    if job.planned not in (None, (now.st_size, now.st_mtime_ns)):
+        return "not replaced: the file changed while this pass was running"
+    if kept is not None and kept.exists():
+        return (
+            f"not replaced: an original is already kept at {kept}; move it "
+            "elsewhere, or delete it, to compress this file"
+        )
+    return ""
 
 
 def _compress_one(job: FileJob) -> FileOutcome:
@@ -300,7 +339,9 @@ def _compress_one(job: FileJob) -> FileOutcome:
     the rename fails is moved back, so a failed file is always where it was.
     """
     src = job.step_root / job.relative_path
-    partial = src.with_name(src.name + PARTIAL_SUFFIX)
+    # a name of this process's own: a worker that outlives its pass must not rename
+    # the unfinished copy of the next one
+    partial = src.with_name(f"{src.name}.{os.getpid()}{PARTIAL_SUFFIX}")
     kept = (
         None
         if job.originals_dir is None
@@ -309,6 +350,9 @@ def _compress_one(job: FileJob) -> FileOutcome:
     outcome = FileOutcome(job.step, job.relative_path, job.file_type, "failed", 0)
     try:
         outcome.size_before = src.stat().st_size
+        if refusal := _refusal(job, src, kept):
+            outcome.problems = [refusal]
+            return outcome
         result = compress_netcdf(src, partial, job.encoding)
         problems = verify_compressed(src, partial, job.encoding)
         if problems:
@@ -320,15 +364,9 @@ def _compress_one(job: FileJob) -> FileOutcome:
             # the scheme of the final name: `.partial` would choose another
             scheme = HASH_SCHEME if src.suffix.casefold() == ".nc" else SHA256_SCHEME
             digest = product_digest(partial, scheme=scheme)
-        # another pass, or a worker a killed one left running, may have been here
-        now, refusal = src.stat(), ""
-        if job.planned not in (None, (now.st_size, now.st_mtime_ns)):
-            refusal = "the file changed while this pass was running"
-        elif kept is not None and kept.exists():
-            refusal = f"an original is already kept at {kept}"
-        if refusal:
+        if refusal := _refusal(job, src, kept):
             partial.unlink(missing_ok=True)
-            outcome.problems = [f"not replaced: {refusal}"]
+            outcome.problems = [refusal]
             return outcome
         done = replace(
             outcome,
@@ -336,6 +374,7 @@ def _compress_one(job: FileJob) -> FileOutcome:
             size_after=partial.stat().st_size,
             reduced=list(result.reduced),
             digest=digest,
+            partial=partial.name,
         )
         if job.progress is not None:
             _append_line(job.progress, done)
@@ -554,7 +593,7 @@ def login_node_warning(where: "OutsideSchedulerJob", submit_hint: str) -> str:
 def _remove_partials(files: Sequence[DataFile]) -> int:
     """Remove the `.partial` files an interrupted run left next to its data files.
 
-    One stat per listed file, no directory walk. Two compress runs of the same
+    One listing per directory that holds data files. Two compress runs of the same
     run at once would remove each other's in-progress copies (that file then
     fails verification and keeps its original).
 
@@ -563,12 +602,15 @@ def _remove_partials(files: Sequence[DataFile]) -> int:
     int
         The number of files removed.
     """
+    paths = {f.path for f in files}
     removed = 0
-    for f in files:
-        partial = f.path.with_name(f.path.name + PARTIAL_SUFFIX)
-        if partial.is_file():
-            partial.unlink()
-            removed += 1
+    for folder in {path.parent for path in paths}:
+        for partial in folder.glob(f"*{PARTIAL_SUFFIX}"):
+            # `<file>.<process>.partial`, or `<file>.partial` of an earlier C-Star
+            name = partial.name.removesuffix(PARTIAL_SUFFIX)
+            if {folder / name, folder / name.rpartition(".")[0]} & paths:
+                partial.unlink(missing_ok=True)
+                removed += 1
     return removed
 
 
@@ -606,9 +648,8 @@ def compress_run(
     fold_step_records(manifest, root)
 
     progress = root / PROGRESS_NAME
-    step_dirs = {e.name: root / e.working_dir for e in manifest.steps}
-    lines = [o for o in _read_progress(progress) if o.step in step_dirs]
-    _finish_renames(step_dirs, lines)
+    step_dirs = _step_dirs(root, manifest)
+    lines = finish_renames(root, manifest)
     files = run_data_files(root, manifest, FileTypeDetector())
     if n := _remove_partials(files):
         log.info(
@@ -621,7 +662,7 @@ def compress_run(
         )
     log.info(f"Compressing {len(jobs)} file(s) with {blueprint.workers} worker(s)")
 
-    earlier = _interrupted_outcomes(step_dirs, lines, files)
+    earlier = _interrupted_outcomes(root, step_dirs, lines, files)
     if earlier:
         log.info(
             f"{len(earlier)} file(s) were compressed by an interrupted pass and "
@@ -678,8 +719,17 @@ def compress_run(
         except Exception as ex:
             saved = False
             log.warning(f"{root / REPORT_NAME} was not updated: {ex}")
-        # a file whose outcome was not taken may have been replaced all the same
-        if saved and len(outcomes) == len(jobs):
+        # a file whose outcome was not taken may have been replaced all the same, and
+        # so may one that a worker of a killed pass has named since this pass began
+        known = {(o.step, o.relative_path) for o in every if o.status == "compressed"}
+        others = [
+            o
+            for o in _read_progress(progress)
+            if (o.step, o.relative_path) not in known
+            and o.step in step_dirs
+            and o not in lines
+        ]
+        if saved and len(outcomes) == len(jobs) and not others:
             try:
                 progress.unlink(missing_ok=True)
             except OSError as ex:

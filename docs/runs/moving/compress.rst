@@ -107,7 +107,7 @@ login nodes may stop long or memory-heavy processes, so submit a job, or keep
 the session alive with ``tmux`` or ``screen``. ``cstar blueprint run`` of a compress blueprint logs the same
 warning. ``CSTAR_ALLOW_LOGIN_NODE_RUN=1`` silences it.
 
-Each file is written to ``<name>.partial`` and compared with its original on
+Each file is written to ``<name>.<process>.partial`` and compared with its original on
 the first and last record of each variable (exact variables bit for bit,
 reduced ones within their tolerance; a lossless rewrite either succeeds or
 fails outright, so the check samples rather than re-reads every record), and
@@ -120,8 +120,10 @@ was.
 
 The step records and the report are written once, at the end of the pass, so
 while it runs the records still hold the old sizes. A file that changed while
-the pass ran, or whose original is already kept from an earlier pass, is not
-replaced. If the pass is killed, no original is lost (a file is only replaced by
+the pass ran is not replaced. Nor, when originals are kept, is a file whose
+original is already kept from an earlier pass, for example after the step was
+run again: move that original elsewhere, or delete it, and run the command
+again. If the pass is killed, no original is lost (a file is only replaced by
 a verified copy) and ``<run>/compress-progress.jsonl`` stays, naming the files
 about to be replaced. Make sure that no process of the interrupted pass is still
 running, then run the command again with the same blueprint, the one the
@@ -131,8 +133,9 @@ interrupted command printed as ``Wrote ...``:
 
    cstar run compress <run> --blueprint <run>/compress/B_compress_....yaml
 
-It removes any leftover ``.partial`` files, compresses what is left, and
-completes the records and the report. Until then ``cstar run check`` reports a
-size mismatch for the files already compressed. Files that a pass of an earlier
+It finishes the replacement of a file that the pass was stopped in, removes the
+other ``.partial`` files, compresses what is left, and completes the records and
+the report. Until then ``cstar run check`` reports a size mismatch for the files
+already compressed. Files that a pass of an earlier
 version of C-Star compressed and did not record are not found this way, and
 ``cstar run check`` reports them.

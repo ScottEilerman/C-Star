@@ -28,9 +28,11 @@ from cstar.applications.compress.blueprint import (
 )
 from cstar.applications.compress.detect import FileType, FileTypeDetector
 from cstar.applications.compress.run import (
+    PROGRESS_NAME,
     FileOutcome,
     compress_run,
     default_settings,
+    finish_renames,
     login_node_warning,
     run_data_files,
     settings_for,
@@ -469,6 +471,8 @@ def compress(
 
     typer.echo(f"Reading the headers of the data files of {manifest.run_id!r}...")
     detector = FileTypeDetector()
+    if not dry_run:
+        finish_renames(root, manifest)
     types = detector.detect(run_data_files(root, manifest, detector))
     if not types:
         typer.echo("No data files with 2-D or 3-D variables were found.")
@@ -588,10 +592,9 @@ def compress(
         serialize(workplan_path, workplan)
         typer.echo(f"Wrote {workplan_path}")
 
-    if dry_run or not chosen:
-        typer.echo(
-            "Nothing compressed." if not chosen else "Dry run: nothing compressed."
-        )
+    # an interrupted pass is completed even when no file is left to compress
+    if dry_run or not (chosen or (root / PROGRESS_NAME).exists()):
+        typer.echo("Dry run: nothing compressed." if dry_run else "Nothing compressed.")
         return
 
     if workplan_path is not None:

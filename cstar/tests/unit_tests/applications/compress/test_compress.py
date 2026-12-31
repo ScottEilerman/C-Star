@@ -1034,15 +1034,20 @@ class TestInterruptedRuns:
         assert "read-only" in message
 
     def test_stray_partials_are_removed_at_start(self, run_root: Path) -> None:
-        """A killed run leaves `<file>.partial`; a rerun clears it."""
-        stray = (
-            run_root / STEP_DIR / f"output/output_rst.20140302000000.nc{PARTIAL_SUFFIX}"
+        """A killed run leaves `<file>.<process>.partial`, or `<file>.partial` when an
+        earlier version made it; a rerun clears both, and nothing else.
+        """
+        file = run_root / STEP_DIR / "output/output_rst.20140302000000.nc"
+        old, new, other = (
+            file.with_name(f"{name}{PARTIAL_SUFFIX}")
+            for name in (file.name, f"{file.name}.123", "not_a_file_of_the_run.nc")
         )
-        stray.write_bytes(b"half a file")
+        for path in (old, new, other):
+            path.write_bytes(b"half a file")
 
         compress_run(_cdr_blueprint(run_root))  # the restart is not compressed
 
-        assert not stray.exists()
+        assert [path.exists() for path in (old, new, other)] == [False, False, True]
 
 
 def _outcome(
@@ -1324,6 +1329,12 @@ def _during_the_pass(
     monkeypatch.setattr(run_mod, "verify_compressed", verify)
 
 
+def _half_a_copy(src: Path, dst: Path, encoding: Encoding) -> mock.Mock:
+    """Write what a worker has written of its copy half way."""
+    dst.write_bytes(b"half a copy")
+    return mock.Mock()
+
+
 def _killed_between_the_renames(
     bp: CompressBlueprint, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1441,7 +1452,7 @@ class TestProgressFile:
         assert _products(run_root)[CDR[0]] == recorded
         assert _check(run_root) == 1
         (message,) = _named(warning, CDR[0])
-        assert "cstar run check" in message
+        assert message.endswith("nothing was recorded for it")
 
     def test_a_line_naming_an_uncompressed_file_is_not_recorded(
         self, run_root: Path
@@ -1587,7 +1598,7 @@ class TestProgressFile:
     ) -> None:
         bp = _bp(run_root, glob=CDR[0], originals="keep")
         _killed_between_the_renames(bp, monkeypatch)
-        partial = run_root / STEP_DIR / f"{CDR[0]}{PARTIAL_SUFFIX}"
+        (partial,) = (run_root / STEP_DIR).rglob(f"*{PARTIAL_SUFFIX}")
         partial.unlink()
         if copy:
             partial.write_bytes(copy)
@@ -1598,9 +1609,139 @@ class TestProgressFile:
 
         assert not (run_root / STEP_DIR / CDR[0]).exists()
         (message,) = _named(warning, CDR[0])
-        assert "cstar run check" in message
+        assert str(run_root / ORIGINALS_DIR_NAME / STEP / CDR[0]) in message
         assert not (run_root / PROGRESS_NAME).exists()
         assert _check(run_root) == 1
+
+    def test_a_copy_without_its_original_is_not_put_in_place(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The user took both away: the file was not lost in the renames."""
+        bp = _bp(run_root, glob=CDR[0], originals="keep")
+        _killed_between_the_renames(bp, monkeypatch)
+        (run_root / ORIGINALS_DIR_NAME / STEP / CDR[0]).unlink()
+
+        assert compress_run(bp) == []
+
+        assert not (run_root / STEP_DIR / CDR[0]).exists()
+
+    def test_the_copy_another_process_is_writing_is_not_used(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A worker that outlives its killed pass, and the pass that follows it,
+        compress the same file at once.
+        """
+        pid = os.getpid()
+
+        def another_process(src: Path) -> None:
+            with monkeypatch.context() as patch:
+                patch.setattr(run_mod.os, "getpid", lambda: pid + 1)
+                patch.setattr(
+                    run_mod, "verify_compressed", mock.Mock(side_effect=_Killed)
+                )
+                patch.setattr(run_mod, "compress_netcdf", _half_a_copy)
+                with pytest.raises(_Killed):
+                    _compress_one(job)
+
+        src = run_root / STEP_DIR / CDR[0]
+        job = FileJob(
+            step=STEP,
+            step_root=run_root / STEP_DIR,
+            relative_path=CDR[0],
+            file_type="cdr",
+            encoding=Encoding(),
+            originals_dir=None,
+        )
+        _during_the_pass(monkeypatch, another_process)
+
+        (outcome,) = compress_run(_bp(run_root, glob=CDR[0]))
+
+        assert outcome.status == "compressed"
+        with netCDF4.Dataset(src) as ds:
+            assert ds.data_model == "NETCDF4"
+        assert _check(run_root) == 0
+
+    def test_a_file_that_another_process_replaced_is_recorded_by_the_next_pass(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A worker of a killed pass finishes its file while the next pass runs."""
+        job = FileJob(
+            step=STEP,
+            step_root=run_root / STEP_DIR,
+            relative_path=CDR[1],
+            file_type="cdr",
+            encoding=Encoding(),
+            originals_dir=None,
+            progress=run_root / PROGRESS_NAME,
+        )
+
+        def another_process(src: Path) -> None:
+            if src.name in CDR[0]:
+                _compress_one(job)
+
+        with monkeypatch.context() as patch:
+            _during_the_pass(patch, another_process)
+            compress_run(_bp(run_root, glob=CDR[0]))
+        assert (run_root / PROGRESS_NAME).exists()
+        assert _check(run_root) == 1
+
+        assert compress_run(_bp(run_root, glob=CDR[0])) == []
+
+        assert not (run_root / PROGRESS_NAME).exists()
+        assert _check(run_root) == 0
+
+    def test_a_kept_original_is_noticed_before_the_work(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kept = run_root / ORIGINALS_DIR_NAME / STEP / CDR[0]
+        kept.parent.mkdir(parents=True)
+        kept.write_text("the first original")
+        compress = mock.Mock()
+        monkeypatch.setattr(run_mod, "compress_netcdf", compress)
+
+        (outcome,) = compress_run(_bp(run_root, glob=CDR[0], originals="keep"))
+
+        compress.assert_not_called()
+        assert f"{kept}; move it elsewhere" in outcome.problems[0]
+
+    def test_the_command_completes_a_pass_that_left_nothing_to_compress(
+        self, run_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The file whose replacement was cut short is the only one of its type."""
+        for path in RUN_FILES:
+            if path != CDR[0]:
+                (run_root / STEP_DIR / path).unlink()
+        _killed_between_the_renames(
+            _bp(run_root, glob=CDR[0], originals="keep"), monkeypatch
+        )
+
+        dry = invoke(str(run_root), "--yes", "--now", "--dry-run")
+        assert dry.exit_code == 0, dry.output
+        assert not (run_root / STEP_DIR / CDR[0]).exists()
+        result = invoke(str(run_root), "--yes", "--now")
+
+        assert result.exit_code == 0, result.output
+        assert "Recorded 1 file(s)" in result.output
+        assert (run_root / STEP_DIR / CDR[0]).is_file()
+        assert not (run_root / PROGRESS_NAME).exists()
+
+    def test_the_command_completes_a_pass_with_no_type_selected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A run of restarts only, which `--yes` does not select."""
+        rst = "output/output_rst.20140302000000.nc"
+        root = _build_run(
+            tmp_path / "restarts",
+            {rst: RUN_FILES[rst]},
+            kinds={rst: ArtifactKind.restart.value},
+        )
+        _killed_after(_bp(root), 1, monkeypatch)
+
+        result = invoke(str(root), "--yes", "--now")
+
+        assert result.exit_code == 0, result.output
+        assert "Recorded 1 file(s)" in result.output
+        assert not (root / PROGRESS_NAME).exists()
 
     def test_a_digest_recorded_while_the_pass_ran_is_cleared(
         self, run_root: Path, monkeypatch: pytest.MonkeyPatch
