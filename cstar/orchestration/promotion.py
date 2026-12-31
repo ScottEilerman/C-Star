@@ -9,15 +9,19 @@ contents. `execute_plan` makes the copy beside its destination and renames it
 into place, so a failed copy leaves nothing at the destination.
 """
 
+import hashlib
 import os
 import shutil
 import stat
+import sys
 import typing as t
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import chain
 from pathlib import Path
 
+from cstar.base.digest import SHA256_SCHEME, sha256_digest
 from cstar.base.exceptions import CstarError
 from cstar.base.log import get_logger
 from cstar.execution.file_system import DirectoryManager, symlink_relative
@@ -32,7 +36,7 @@ from cstar.orchestration.manifest import (
 from cstar.roms.file_system import RomsFileSystemManager
 
 if t.TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
     from cstar.orchestration.manifest import RunManifest
 
@@ -62,6 +66,10 @@ report blocks of megabytes (GPFS's `st_blksize`), and a copy in blocks this
 large runs several times faster there than the kernel's `sendfile` or
 `copy_file_range`.
 """
+
+
+CHECKSUMS_NAME: t.Final[str] = "promote-sha256.txt"
+"""The list of a copy's file hashes, at its root, in the form `sha256sum -c` reads."""
 
 
 def product_group(step: str) -> str:
@@ -163,6 +171,42 @@ class CopyPlan:
         """The number of regular files in the plan."""
         entries = chain.from_iterable(self.groups.values())
         return sum(1 for entry in entries if entry.kind == "file")
+
+
+@dataclass
+class Checksums:
+    """The comparison of every file of a copy with its source; `execute_plan` fills it."""
+
+    workers: int = 1
+    """The files copied, and then read back, at once."""
+    digests: dict[Path, str] = field(default_factory=dict)
+    """The `sha256:<hex>` of each file as it was read from the source, by relative path."""
+    links: int = 0
+    """The symlinks compared."""
+    problems: list[str] = field(default_factory=list)
+    """One line for each difference, and for each file that changed in the source."""
+
+
+def without_checksum_list(plan: CopyPlan) -> CopyPlan:
+    """Leave the list an earlier promotion wrote out of a plan.
+
+    A copy that is compared gets a list of its own, or none: an old one would
+    describe another copy.
+
+    Parameters
+    ----------
+    plan : CopyPlan
+        The plan.
+
+    Returns
+    -------
+    CopyPlan
+    """
+    groups = {
+        group: tuple(e for e in entries if e.relative != Path(CHECKSUMS_NAME))
+        for group, entries in plan.groups.items()
+    }
+    return replace(plan, groups=groups)
 
 
 def _entry(root: Path, relative: Path) -> Entry | None:
@@ -553,7 +597,9 @@ def _is_under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + os.sep)
 
 
-def _copy_into(plan: CopyPlan, staging: Path) -> int:
+def _copy_into(
+    plan: CopyPlan, staging: Path, checksums: Checksums | None = None
+) -> int:
     """Copy a plan's entries under a directory.
 
     Parameters
@@ -562,6 +608,9 @@ def _copy_into(plan: CopyPlan, staging: Path) -> int:
         The plan to copy.
     staging : Path
         The directory to copy into; it exists.
+    checksums : Checksums | None
+        When given, the files are hashed as they are copied, `checksums.workers`
+        at once, after every directory and link is made.
 
     Returns
     -------
@@ -572,6 +621,7 @@ def _copy_into(plan: CopyPlan, staging: Path) -> int:
         (staging / directory).mkdir(parents=True, exist_ok=True)
 
     copied = 0
+    hashed: list[Path] = []
     for entry in plan.entries:
         source, target = plan.source / entry.relative, staging / entry.relative
         if entry.kind == "dir":
@@ -582,12 +632,27 @@ def _copy_into(plan: CopyPlan, staging: Path) -> int:
         if entry.kind == "link":
             target.symlink_to(_link_text(plan, entry))
         else:
-            _copy_file(source, target)
+            if checksums is None:
+                _copy_file(source, target)
+            else:
+                hashed.append(entry.relative)
             copied += entry.size_bytes
+
+    if checksums is not None:
+
+        def copy(relative: Path) -> str:
+            digest = hashlib.sha256()
+            _copy_file(plan.source / relative, staging / relative, digest)
+            return f"{SHA256_SCHEME}:{digest.hexdigest()}"
+
+        digests = _in_threads(checksums.workers, copy, hashed)
+        checksums.digests.update(zip(hashed, digests, strict=True))
     return copied
 
 
-def _copy_file(source: Path, target: Path) -> None:
+def _copy_file(
+    source: Path, target: Path, digest: "hashlib._Hash | None" = None
+) -> None:
     """Copy a file's content in large blocks, then its metadata, as `shutil.copy2` does.
 
     `shutil.copy2` goes through `sendfile` on Linux, which GPFS serves at a
@@ -599,14 +664,157 @@ def _copy_file(source: Path, target: Path) -> None:
         The file to copy; a symlink is followed.
     target : Path
         The path of the copy; it is overwritten.
+    digest : hashlib._Hash | None
+        When given, it is updated with every block read, and the copy is flushed
+        to the file system (and, on Linux, dropped from the page cache) so that
+        reading it back asks the file system for it.
     """
     with source.open("rb") as src, target.open("wb") as dst:
-        shutil.copyfileobj(src, dst, length=_COPY_BLOCK_BYTES)
+        if digest is None:
+            shutil.copyfileobj(src, dst, length=_COPY_BLOCK_BYTES)
+        else:
+            while block := src.read(_COPY_BLOCK_BYTES):
+                digest.update(block)
+                dst.write(block)
+            dst.flush()
+            os.fsync(dst.fileno())
+            if sys.platform == "linux":
+                os.posix_fadvise(dst.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
     shutil.copystat(source, target)
 
 
+_T = t.TypeVar("_T")
+
+
+def _in_threads(
+    workers: int, function: "Callable[[Path], _T]", paths: "Iterable[Path]"
+) -> "list[_T]":
+    """Call a function on each path, `workers` at once, keeping the order.
+
+    The first exception is raised once the calls already running have ended;
+    those not started are cancelled.
+    """
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(function, paths))
+
+
+def _size_and_mtime(path: Path) -> tuple[int, int]:
+    """Give what tells whether a file changed; a symlink is followed."""
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
+
+
+def _compare(
+    plan: CopyPlan,
+    staging: Path,
+    checksums: Checksums,
+    before: "Mapping[Path, tuple[int, int]]",
+) -> None:
+    """Read the copy back, then look at the source again, collecting the problems.
+
+    Parameters
+    ----------
+    plan : CopyPlan
+        The plan that was copied.
+    staging : Path
+        The copy.
+    checksums : Checksums
+        The hashes of what was read from the source; its problems and links are
+        updated.
+    before : Mapping[Path, tuple[int, int]]
+        The size and mtime of each source file before the copy.
+    """
+    links = [entry for entry in plan.entries if entry.kind == "link"]
+    checksums.links = len(links)
+    for entry in links:
+        try:
+            if os.readlink(staging / entry.relative) != _link_text(plan, entry):
+                checksums.problems.append(
+                    f"{entry.relative}: the link differs from the source's"
+                )
+        except OSError as ex:
+            checksums.problems.append(f"{entry.relative}: cannot be compared: {ex}")
+
+    def read_back(relative: Path) -> str | None:
+        try:
+            found = sha256_digest(staging / relative)
+        except OSError as ex:
+            return f"{relative}: cannot be read back: {ex}"
+        if found != checksums.digests[relative]:
+            return f"{relative}: the copy differs from the source"
+        return None
+
+    found = _in_threads(checksums.workers, read_back, checksums.digests)
+    checksums.problems += [problem for problem in found if problem]
+
+    # last, so that a change at any time during the copy or the read-back shows
+    for relative, looked in before.items():
+        try:
+            now = _size_and_mtime(plan.source / relative)
+        except FileNotFoundError:
+            checksums.problems.append(f"{relative}: gone from the source")
+        except OSError as ex:
+            checksums.problems.append(
+                f"{relative}: cannot be looked at again in the source: {ex}"
+            )
+        else:
+            if now != looked:
+                checksums.problems.append(
+                    f"{relative}: changed in the source while it was copied"
+                )
+
+
+def _checksum_line(relative: Path, digest: str) -> bytes:
+    """Format one line of the list as `sha256sum` writes it."""
+    name = os.fsencode(relative.as_posix())
+    escaped = name.replace(b"\\", b"\\\\").replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+    mark = b"\\" if escaped != name else b""
+    hexdigest = digest.removeprefix(f"{SHA256_SCHEME}:").encode()
+    return mark + hexdigest + b"  " + escaped + b"\n"
+
+
+def write_checksums(
+    destination: Path, checksums: Checksums, *, rewritten: "Iterable[Path]" = ()
+) -> Path:
+    """Write the list of a compared copy's hashes at its root.
+
+    Parameters
+    ----------
+    destination : Path
+        The copy.
+    checksums : Checksums
+        The comparison, which found no problem.
+    rewritten : Iterable[Path]
+        The files, relative to the copy, that may have been written into since
+        the comparison: they are hashed again, so the list describes the copy.
+
+    Returns
+    -------
+    Path
+        The list.
+    """
+    digests = dict(checksums.digests)
+    for relative in digests.keys() & set(rewritten):
+        digests[relative] = sha256_digest(destination / relative)
+
+    path = destination / CHECKSUMS_NAME
+    partial = destination / f".{CHECKSUMS_NAME}.partial"
+    partial.write_bytes(
+        b"".join(
+            _checksum_line(relative, digests[relative])
+            for relative in sorted(digests, key=os.fsencode)
+        )
+    )
+    os.replace(partial, path)
+    return path
+
+
 def execute_plan(
-    plan: CopyPlan, destination: Path, *, replace_link: bool = False
+    plan: CopyPlan,
+    destination: Path,
+    *,
+    replace_link: bool = False,
+    checksums: Checksums | None = None,
 ) -> int:
     """Copy a plan to its destination, never overwriting.
 
@@ -623,6 +831,10 @@ def execute_plan(
     replace_link : bool
         Whether `destination` is a symlink the copy replaces; it is unlinked
         only after the copy succeeded.
+    checksums : Checksums | None
+        When given, every file is hashed as it is read for the copy, the copy is
+        read back, and the source is looked at again. What differs is collected
+        in it, not raised, and the copy is still renamed into place.
 
     Returns
     -------
@@ -660,9 +872,17 @@ def execute_plan(
             f"has {free} free: short by {plan.total_bytes - free} bytes."
         )
         raise CstarError(msg)
+    before = {
+        entry.relative: _size_and_mtime(plan.source / entry.relative)
+        for entry in plan.entries
+        if checksums is not None and entry.kind == "file"
+    }
     staging.mkdir()
     try:
-        copied = _copy_into(plan, staging)
+        copied = _copy_into(plan, staging, checksums)
+        if checksums is not None:
+            # before the rename: the source may be named by the link it replaces
+            _compare(plan, staging, checksums, before)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise

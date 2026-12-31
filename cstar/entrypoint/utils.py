@@ -278,6 +278,16 @@ ARG_VERIFY_HELP: t.Final[str] = (
     "are skipped."
 )
 
+ARG_CHECKSUMS: t.Final[str] = "--checksums"
+ARG_CHECKSUMS_HELP: t.Final[str] = (
+    "Compare every file of the copy with its source in full (sha256) and, when "
+    "all are equal, list the hashes in the copy's promote-sha256.txt. Not with "
+    "--mode link."
+)
+ARG_PROMOTE_WORKERS_HELP: t.Final[str] = (
+    "Files copied and hashed at once, one thread each; only with --checksums."
+)
+
 ARG_RECORD_DIGESTS: t.Final[str] = "--record-digests"
 ARG_RECORD_DIGESTS_HELP: t.Final[str] = (
     "Compute and record a digest for every product that has none (nc-sample-v2 "

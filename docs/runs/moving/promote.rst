@@ -40,13 +40,56 @@ them:
 
 ``promote`` never overwrites an existing run, and never writes into the
 source. After the copy, the destination is checked as ``cstar run check``
-does; pass ``--verify`` to compare the content of every file too (see
-:doc:`manifest`). Absolute paths in the copied files that name the source are
-listed for information, as ``cstar run check`` lists paths that name the run
+does (see :ref:`runs-promote-compare` to compare contents too). Absolute
+paths in the copied files that name the source are listed for information, as ``cstar run check`` lists paths that name the run
 itself. An absolute path to another place in your data home is listed too,
 and counted as inherited from the source rather than as a problem of the copy:
 it does not stop the promotion.
 
+
+.. _runs-promote-compare:
+
+Comparing the copy with the source
+----------------------------------
+
+Two options compare contents, and they answer different questions:
+
+``--verify``
+   Is each product still what its step recorded? Each product in the copy is
+   compared with its recorded digest, which is taken from the source first
+   when the step recorded none (see :doc:`manifest`). For a netCDF file the
+   digest reads only a sample of each large variable, and files that are not
+   recorded products are not compared.
+``--checksums``
+   Did every byte arrive? Each file that is copied is hashed (sha256) as it is
+   read from the source, and the copy is read back and hashed. Symlinks are
+   compared by their target, and the source files are looked at again for a
+   change of size or modification time. This reads everything twice, so
+   ``--workers N`` copies and reads ``N`` files at once.
+
+When ``--checksums`` finds no difference, the copy holds
+``promote-sha256.txt``, which you can check again later:
+
+.. code-block:: console
+
+   cd <project runs area>/<run-id>
+   sha256sum -c promote-sha256.txt
+
+Otherwise the command names each file, writes no list, leaves the copy for you
+to look at and exits with code 1; ``move`` keeps the source. Remove the copy
+before you promote again. A copy without the list was not compared, or did not
+pass.
+
+Before you delete a source by hand, promote the whole directory and compare it:
+
+.. code-block:: console
+
+   cstar run promote <run-id> --to <dir> --include all --checksums --workers 4
+
+Delete the source only if the command exits with code 0, and nothing wrote into
+the run while or after it ran. Without ``--include all`` only the files of the
+plan are compared, and the rest of the run is not copied at all.
+``--mode move --checksums`` does the comparison and removes the source itself.
 
 Copy, link, materialize or move
 -------------------------------
