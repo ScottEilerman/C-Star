@@ -171,7 +171,8 @@ read back at once.
 stops: nothing is written.
 
 Exit code 0: promoted. 1: promoted with problems found in the copy, nothing
-copied because the source is missing products, the copy failed (nothing is left
+copied because the source is missing products or a directory to copy cannot be
+listed, the copy failed (nothing is left
 at the destination), or the work after the copy failed (the message says where
 the copy is). 2: bad arguments, no project's runs area and no {ARG_TO}, or a
 destination that is refused.
@@ -630,8 +631,8 @@ def _stop_on_differences(
     kept = f"; the source was kept at {source}" if mode is Mode.move else ""
     message = (
         f"Promoted with problems: {len(problems)} difference(s) between the source "
-        f"at {source} and the copy at {destination}{kept}; no {CHECKSUMS_NAME} was "
-        "written, and the copy is left there to look at."
+        f"at {source} and the copy at {destination}{kept}; the copy holds no "
+        f"{CHECKSUMS_NAME}, and is left there to look at."
     )
     if mode is Mode.materialize:
         message += (

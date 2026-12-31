@@ -581,7 +581,8 @@ def plan_promotion(
     Raises
     ------
     CstarError
-        If the manifest names a step directory or a product outside the run.
+        If the manifest names a step directory or a product outside the run, or
+        a directory to be listed cannot be.
     """
     root = root.absolute()
     seen: set[Path] = set()
