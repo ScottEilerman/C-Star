@@ -1280,10 +1280,11 @@ def _on_sys_path(paths: Mapping[str, PathLocation]) -> Iterator[None]:
         sys.path[:] = saved
 
 
-def _call_problems(
-    om: _OceanMetrics, suite_file: Path, check_paths: Mapping[str, PathLocation]
-) -> list[str]:
-    """Say which `check:` pages of a suite file the installed ocean-metrics cannot call.
+def _call_problems(om: _OceanMetrics, suite_file: Path) -> list[str]:
+    """Say which `check:` pages of a suite file ask ocean-metrics for what it lacks.
+
+    Only the functions of ocean-metrics itself are looked at. A project's own check
+    module may be written by an earlier step, or need the job's environment to import.
 
     Parameters
     ----------
@@ -1291,30 +1292,31 @@ def _call_problems(
         The installed ocean-metrics.
     suite_file : Path
         The suite file.
-    check_paths : Mapping[str, PathLocation]
-        The directories of the project's check modules, which are imported.
 
     Returns
     -------
     list[str]
-        A page's function that does not import, takes no argument of a name the page
-        gives, or needs one it does not give; or why the file is no suite. Empty when
-        a path is missing (found at run time, as every other path is), and with an
-        ocean-metrics that has no `check_calls`.
+        A page's function that is not there, takes no argument of a name the page
+        gives, or needs one it does not give. Empty with an ocean-metrics that has no
+        `check_calls`, and for a file that is missing or no suite, which the run
+        reports.
     """
-    folders = [path.location.expanduser() for path in check_paths.values()]
-    if (
-        not hasattr(om.pages, "check_calls")
-        or not suite_file.is_file()
-        or not all(folder.is_dir() for folder in folders)
-    ):
+    if not hasattr(om.pages, "check_calls"):
         return []
     try:
-        with _on_sys_path(check_paths):
-            found = om.pages.check_calls(suite_file)
+        # these pages alone: the rest of the suite may be complete only once it is filled
+        pages = [
+            {"title": page["title"], "check": page["check"]}
+            for page in _load_suite_file(suite_file)["pages"]
+            if str((page.get("check") or {}).get("call")).startswith(f"{PACKAGE}.")
+        ]
+        if not pages:
+            return []
+        suite = om.config.SuiteConfig(name=suite_file.stem, pages=pages)
     except Exception as ex:
-        return [f"the suite file {suite_file} cannot be read: {ex}"]
-    return [f"the suite file {suite_file}: {problem}" for problem in found]
+        log.debug(f"The calls of {suite_file} were not looked at: {ex}")
+        return []
+    return [f"the suite file {suite_file}: {p}" for p in om.pages.check_calls(suite)]
 
 
 def suite_products(result: t.Any, step_root: Path) -> list[Product]:
@@ -1906,7 +1908,7 @@ class OceanMetricsApplication(
             to read the blueprint's limits file, or giving no verdict for `gate` to
             act on (none, or one that does not say why a check gave none); or a suite
             file that exists, given `outputs`, without one `refresh:` source to fill,
-            or with a `check:` page the installed ocean-metrics cannot call.
+            or with a `check:` page that asks ocean-metrics for what it lacks.
         """
         try:
             om = _import_ocean_metrics()
@@ -1923,10 +1925,8 @@ class OceanMetricsApplication(
             )
         ):
             problems.append(problem)
-        elif blueprint.suite_file is not None:
-            problems += _call_problems(
-                om, blueprint.suite_file.location, blueprint.check_paths
-            )
+        if blueprint.suite_file is not None:
+            problems += _call_problems(om, blueprint.suite_file.location)
         if blueprint.limits is not None and not om.reads_limits:
             problems.append(
                 "limits names a limits file, which the installed ocean-metrics "

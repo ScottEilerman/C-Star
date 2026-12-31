@@ -1,1 +1,1 @@
-``cstar workplan check``, ``cstar workplan submit`` and ``cstar blueprint check`` refuse an ``ocean_metrics`` step whose ``suite_file`` has a ``check:`` page the installed ocean-metrics cannot call: no such function, an argument it does not take, or one it needs and is not given.
+``cstar workplan check``, ``cstar workplan submit`` and ``cstar blueprint check`` refuse an ``ocean_metrics`` step whose ``suite_file`` has a ``check:`` page that calls a function the installed ocean-metrics does not have, gives it an argument it does not take, or leaves out one it needs.

@@ -1278,6 +1278,22 @@ class TestSuiteFileFromOutputs:
         assert len(problems) == 1
         assert problems[0].startswith(f"the suite file {suite_file} cannot be read")
 
+    def _calls_looked_at(
+        self, monkeypatch: pytest.MonkeyPatch, bp: OceanMetricsBlueprint
+    ) -> tuple[list[str], list[str]]:
+        """Return the problems of a blueprint, with an ocean-metrics that finds one in
+        every call it is shown, and the calls it was shown.
+        """
+        shown: list[str] = []
+
+        def check_calls(suite: Any) -> list[str]:
+            shown.extend(page["check"]["call"] for page in suite.pages)
+            return [f"page {page['title']!r}: a problem" for page in suite.pages]
+
+        pages = sys.modules["ocean_metrics.suites.pages"]
+        monkeypatch.setattr(pages, "check_calls", check_calls, raising=False)
+        return list(OceanMetricsApplication().blueprint_problems(bp)), shown
+
     @pytest.mark.parametrize("outputs", [True, False])
     def test_check_refuses_a_call_that_ocean_metrics_cannot_make(
         self,
@@ -1287,77 +1303,44 @@ class TestSuiteFileFromOutputs:
         outputs: bool,
     ) -> None:
         """Verify `workplan check` names the suite file and each problem that
-        ocean-metrics finds in its calls, looked for with the project's check
-        modules on `sys.path`, which is as before afterwards.
+        ocean-metrics finds in the calls of its own functions. It is not shown a
+        project's check module, nor what the run has yet to fill in.
         """
-        checks = tmp_path / "checks"
-        checks.mkdir()
         without: dict[str, Any] = {} if outputs else {"outputs": {}, "grid": None}
-        bp, suite_file = self._bp(
-            tmp_path, check_paths={"mine": _loc(checks)}, **without
-        )
-        seen = []
-
-        def check_calls(path: Path) -> list[str]:
-            seen.append((path, sys.path[0]))
-            return ["page 'A': no argument 'x'", "page 'B': no module"]
-
-        pages = sys.modules["ocean_metrics.suites.pages"]
-        monkeypatch.setattr(pages, "check_calls", check_calls, raising=False)
-        before = list(sys.path)
-
-        problems = OceanMetricsApplication().blueprint_problems(bp)
-
-        assert problems == [
-            f"the suite file {suite_file}: page 'A': no argument 'x'",
-            f"the suite file {suite_file}: page 'B': no module",
+        bp, suite_file = self._bp(tmp_path, **without)
+        raw = yaml.safe_load(suite_file.read_text())
+        raw["cache_dir"] = raw["defaults"] = ["not", "valid", "yet"]
+        raw["pages"] = [
+            {"title": "Map", "field": {"source": "model"}},
+            {"title": "Ours", "check": {"call": "ocean_metrics.budget:closure"}},
+            {"title": "Mine", "check": {"call": "my_checks:f"}},
+            {"title": "Later", "check": None},
         ]
-        assert seen == [(suite_file, str(checks.resolve()))]
-        assert sys.path == before
+        suite_file.write_text(yaml.safe_dump(raw))
 
-    def test_check_reports_a_file_that_is_no_suite(
-        self, tmp_path: Path, om: FakeOceanMetrics, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Verify `workplan check` reports what ocean-metrics says of a suite file
-        it cannot use, rather than raising.
-        """
-        bp, suite_file = self._bp(tmp_path)
+        problems, shown = self._calls_looked_at(monkeypatch, bp)
 
-        def check_calls(path: Path) -> list[str]:
-            raise ValueError("pages: field required")
+        assert problems == [f"the suite file {suite_file}: page 'Ours': a problem"]
+        assert shown == ["ocean_metrics.budget:closure"]
 
-        pages = sys.modules["ocean_metrics.suites.pages"]
-        monkeypatch.setattr(pages, "check_calls", check_calls, raising=False)
-
-        assert OceanMetricsApplication().blueprint_problems(bp) == [
-            f"the suite file {suite_file} cannot be read: pages: field required"
-        ]
-
-    @pytest.mark.parametrize("missing", ["suite file", "check path"])
-    def test_check_does_not_look_at_calls_without_the_files(
+    @pytest.mark.parametrize("pages", [None, "missing", [{"title": 1}], ["Map"]])
+    def test_check_leaves_a_file_that_is_no_suite_to_the_run(
         self,
         tmp_path: Path,
         om: FakeOceanMetrics,
         monkeypatch: pytest.MonkeyPatch,
-        missing: str,
+        pages: Any,
     ) -> None:
-        """Verify a suite file or a directory of check modules that is not there
-        yet is left for the run, as other paths are.
+        """Verify nothing is raised or refused for the calls of a suite file that is
+        not there yet, or whose pages cannot be read.
         """
-        bp, suite_file = self._bp(
-            tmp_path,
-            check_paths={"mine": _loc(tmp_path / "later")}
-            if missing == "check path"
-            else {},
-        )
-        if missing == "suite file":
+        bp, suite_file = self._bp(tmp_path)
+        raw = yaml.safe_load(suite_file.read_text())
+        suite_file.write_text(yaml.safe_dump({**raw, "pages": pages}))
+        if pages == "missing":
             suite_file.unlink()
-        pages = sys.modules["ocean_metrics.suites.pages"]
-        monkeypatch.setattr(
-            pages, "check_calls", lambda path: ["looked"], raising=False
-        )
 
-        assert OceanMetricsApplication().blueprint_problems(bp) == []
+        assert self._calls_looked_at(monkeypatch, bp) == ([], [])
 
     @pytest.mark.parametrize("form", ["missing", "no outputs", "one source"])
     def test_check_passes_what_it_cannot_or_need_not_judge(
