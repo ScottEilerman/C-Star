@@ -12,6 +12,7 @@ import re
 import shutil
 import threading
 import typing as t
+from concurrent.futures import Future, wait
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1440,9 +1441,11 @@ def test_a_directory_that_cannot_be_listed_stops_the_copy(
     # searchable but not readable: what it holds can be opened, not listed
     mode = directory.stat().st_mode
     directory.chmod(0o300)
+    # only a move walks `notes`; a plain copy globs the other two and walks neither
+    args = ["--mode", "move"] if where == "notes" else []
 
     try:
-        result = invoke("promote", str(built.root), "--mode", "move")
+        result = invoke("promote", str(built.root), *args)
     finally:
         directory.chmod(mode)
 
@@ -1453,7 +1456,7 @@ def test_a_directory_that_cannot_be_listed_stops_the_copy(
 
 
 @pytest.mark.parametrize("mode", ["copy", "move", "link"])
-@pytest.mark.parametrize("spelled", ["directly", "by a link"])
+@pytest.mark.parametrize("spelled", ["directly", "by a link", "by a link into it"])
 def test_a_destination_inside_the_run_is_refused(
     elsewhere: t.Callable[..., BuiltRun],
     tmp_path: Path,
@@ -1467,6 +1470,9 @@ def test_a_destination_inside_the_run_is_refused(
     if spelled == "by a link":
         (tmp_path / "into").symlink_to(built.root)
         to = tmp_path / "into" / "sub"
+    elif spelled == "by a link into it":
+        (tmp_path / "into").symlink_to(built.step_dir(STEP))
+        to = tmp_path / "into"
     before = sorted(built.root.rglob("*"))
 
     result = invoke("promote", str(built.root), "--mode", mode, "--to", str(to))
@@ -1695,6 +1701,51 @@ def test_a_failure_gives_up_the_files_running_and_starts_no_more(
 
     assert saw_stop == [True]
     assert sorted(began) == [0, 1]
+
+
+def test_a_failed_call_stops_the_rest_before_the_caller_hears_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify no file starts after one failed, however late the failure is read."""
+    began: list[int] = []
+
+    def when_all_have_ended(futures: list[Future]) -> list[Future]:
+        wait(futures)
+        return futures
+
+    def work(item: int, stop: threading.Event) -> None:
+        began.append(item)
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(promotion, "as_completed", when_all_have_ended)
+
+    with pytest.raises(OSError, match="no space"):
+        promotion._in_threads(1, work, range(20))
+
+    assert began == [0]
+
+
+def test_an_interrupt_stops_the_calls_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify an interrupt while waiting sets the flag the running calls look at."""
+    running = threading.Event()
+    saw_stop: list[bool] = []
+
+    def interrupted(futures: list[Future]) -> t.NoReturn:
+        running.wait(10)
+        raise KeyboardInterrupt
+
+    def work(item: int, stop: threading.Event) -> None:
+        running.set()
+        saw_stop.append(stop.wait(5))
+
+    monkeypatch.setattr(promotion, "as_completed", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        promotion._in_threads(1, work, [0])
+
+    assert saw_stop == [True]
 
 
 def test_a_copy_stops_between_blocks(
