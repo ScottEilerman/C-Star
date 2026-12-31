@@ -1,6 +1,7 @@
 import os
 import typing as t
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 import typer
@@ -31,6 +32,8 @@ from cstar.cli.run.shared import (
 from cstar.cli.workplan.gather import collect_links, relink, report_conflicts
 from cstar.cli.workplan.shared import HELP_RUN_HANDLE, KEY_RUN, list_runs
 from cstar.entrypoint.utils import (
+    ARG_CHECKSUMS,
+    ARG_CHECKSUMS_HELP,
     ARG_DRY_RUN,
     ARG_DRY_RUN_HELP,
     ARG_INCLUDE,
@@ -38,14 +41,18 @@ from cstar.entrypoint.utils import (
     ARG_MODE,
     ARG_MODE_HELP,
     ARG_OWN,
+    ARG_PROMOTE_WORKERS_HELP,
     ARG_TO,
     ARG_TO_HELP,
     ARG_VERIFY,
     ARG_VERIFY_HELP,
+    ARG_WORKERS,
 )
 from cstar.execution.file_system import DirectoryManager
 from cstar.orchestration.index import RunLocation, read_run_location, run_uri
 from cstar.orchestration.manifest import (
+    RUN_MANIFEST_NAME,
+    STEP_RECORD_NAME,
     RunManifest,
     compute_product_digests,
     find_transformed_workplan,
@@ -55,15 +62,20 @@ from cstar.orchestration.manifest import (
 )
 from cstar.orchestration.orchestration import LiveWorkplan
 from cstar.orchestration.promotion import (
+    CHECKSUMS_NAME,
+    Checksums,
     CopyPlan,
     DestinationState,
     Include,
     Mode,
     destination_state,
     execute_plan,
+    keep_checksum_list,
     link_run,
     plan_promotion,
     remove_run,
+    source_changes,
+    write_checksums,
 )
 from cstar.orchestration.run_check import (
     Finding,
@@ -130,10 +142,10 @@ pointed at is left in place.
 
 Nothing is ever overwritten: a destination that holds another run, or that
 holds this run already, is refused, and so are one that is not a run and one
-inside the run itself. Only `materialize` replaces a link. Everything is
-refused before the first byte is copied, and a product the step records list
-that is missing from the source stops the command with exit code 1: `cstar run
-check <run-id>` it first.
+inside the run itself. Only
+`materialize` replaces a link. Everything is refused before the first byte is
+copied, and a product the step records list that is missing from the source
+stops the command with exit code 1: `cstar run check <run-id>` it first.
 
 The copy is checked as `cstar run check` does, and its findings are listed.
 {ARG_VERIFY} also compares each product of the copy with its recorded digest,
@@ -145,14 +157,25 @@ absolute path is the source's as much as the copy's, and is counted as
 inherited from the source, not as a problem of the copy. A copy with problems exits with code 1, and `move` then
 keeps the source and its tracking record.
 
+{ARG_CHECKSUMS} compares the bytes: each file of the plan is hashed (sha256) as
+it is read for the copy, the copy is read back and hashed, each symlink's target
+is compared, and the source is listed again for paths that are new, gone or
+changed in size or modification time, which `move` does once more before it
+removes the source. When nothing differs, the copy gets `{CHECKSUMS_NAME}`, which
+`sha256sum -c` reads; an earlier one is kept as `promote-sha256.<n>.txt`.
+Otherwise every path concerned is named, no list is written, the copy is left in
+place, and the exit code is 1. {ARG_WORKERS} sets how many files are copied and
+read back at once.
+
 {ARG_DRY_RUN} runs every refusal and prints what would be copied and where, then
 stops: nothing is written.
 
 Exit code 0: promoted. 1: promoted with problems found in the copy, nothing
 copied because the source is missing products or a directory to copy cannot be
-listed, the copy failed (nothing is left at the destination), or the work after
-the copy failed (the message says where the copy is). 2: bad arguments, no
-project's runs area and no {ARG_TO}, or a destination that is refused.
+listed, the copy failed (nothing is left
+at the destination), or the work after the copy failed (the message says where
+the copy is). 2: bad arguments, no project's runs area and no {ARG_TO}, or a
+destination that is refused.
 """
 
 _NO_PROJECT_HELP: t.Final[str] = (
@@ -581,6 +604,48 @@ def _echo_plan(plan: CopyPlan) -> None:
     typer.echo(f"Total: {plan.file_count} file(s), {_human_size(plan.total_bytes)}")
 
 
+def _stop_on_differences(
+    problems: list[str], source: Path, destination: Path, mode: Mode
+) -> None:
+    """Name what `--checksums` found, and exit with code 1 when it found anything.
+
+    Parameters
+    ----------
+    problems : list[str]
+        What the comparison found.
+    source : Path
+        The source run.
+    destination : Path
+        The copy.
+    mode : Mode
+        How the run is promoted.
+
+    Raises
+    ------
+    typer.Exit
+        With code 1 when there is a problem.
+    """
+    if not problems:
+        return
+    for problem in problems:
+        # a name that is not UTF-8 cannot be printed as it is
+        typer.echo(f"  {problem.encode(errors='backslashreplace').decode()}")
+    kept = f"; the source was kept at {source}" if mode is Mode.move else ""
+    message = (
+        f"Promoted with problems: {len(problems)} difference(s) between the source "
+        f"at {source} and the copy at {destination}{kept}; the copy holds no "
+        f"{CHECKSUMS_NAME}, and is left there to look at."
+    )
+    if mode is Mode.materialize:
+        message += (
+            f" The link at {destination} was replaced by this copy; to have it "
+            f"back, remove the copy and run `cstar run {COMMAND_PROMOTE} {source} "
+            f"{ARG_MODE} {Mode.link.value} {ARG_TO} {destination.parent}`."
+        )
+    typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
 def _regather(destination: Path, workplan: LiveWorkplan | None) -> None:
     """Rebuild the copy's `gathered_output` directory.
 
@@ -719,7 +784,12 @@ def _check_copy(destination: Path, *, verify: bool) -> CopyCheck:
     return CopyCheck(report, own, manifest, workplan, workplan_path)
 
 
-def _finish_move(source: PromoteSource, copy: CopyCheck, destination: Path) -> None:
+def _finish_move(
+    source: PromoteSource,
+    copy: CopyCheck,
+    destination: Path,
+    comparison: Checksums | None,
+) -> None:
     """Track the moved run, then remove the source: the record is never left behind the removal.
 
     Parameters
@@ -730,14 +800,22 @@ def _finish_move(source: PromoteSource, copy: CopyCheck, destination: Path) -> N
         The checked copy.
     destination : Path
         The copy's directory.
+    comparison : Checksums | None
+        The comparison of `--checksums`: the source is listed once more, and a
+        change stops the move before the record or the source is touched.
 
     Raises
     ------
     typer.Exit
-        With code 1 when the record cannot be written (the source is then still
+        With code 1 when the source changed, the record cannot be written (the source is then still
         in place) or the source cannot be removed (the copy is then tracked).
     """
     with exit_on_failure("Promoted, but the move did not finish"):
+        if comparison is not None and (
+            changes := source_changes(source.root, comparison)
+        ):
+            (destination / CHECKSUMS_NAME).unlink(missing_ok=True)
+            _stop_on_differences(changes, source.root, destination, Mode.move)
         _track_move(source, copy.manifest, destination, copy.workplan_path)
 
     try:
@@ -772,10 +850,23 @@ def promote(
         bool, typer.Option(ARG_DRY_RUN, help=ARG_DRY_RUN_HELP)
     ] = False,
     verify: t.Annotated[bool, typer.Option(ARG_VERIFY, help=ARG_VERIFY_HELP)] = False,
+    checksums: t.Annotated[
+        bool, typer.Option(ARG_CHECKSUMS, help=ARG_CHECKSUMS_HELP)
+    ] = False,
+    workers: t.Annotated[
+        int, typer.Option(ARG_WORKERS, help=ARG_PROMOTE_WORKERS_HELP, min=1)
+    ] = 1,
 ) -> None:
     """Copy, link or move a run into the project's runs area."""
     source = get_from_ctxmap(context, KEY_SOURCE, PromoteSource)
     root = source.root
+
+    if checksums and mode is Mode.link:
+        msg = f"{ARG_CHECKSUMS} compares a copy, and {ARG_MODE} link makes none."
+        raise typer.BadParameter(msg)
+    if workers > 1 and not checksums:
+        msg = f"{ARG_WORKERS} is only used with {ARG_CHECKSUMS}."
+        raise typer.BadParameter(msg)
 
     project = DirectoryManager.project_runs_home()
     if (
@@ -821,6 +912,11 @@ def promote(
     extras = {Include.all} if mode is Mode.move else set(include)
     with exit_on_failure():
         plan = plan_promotion(root, manifest, include=extras)
+        comparison = None
+        if checksums:
+            replan = partial(plan_promotion, root, manifest, include=extras)
+            comparison = Checksums(replan, workers)
+            plan = keep_checksum_list(plan)
         if plan.missing_products:
             typer.echo(
                 f"Products the step records list that are missing from the source "
@@ -839,24 +935,53 @@ def promote(
         _echo_plan(plan)
         if dry_run:
             typer.echo(f"Would {mode.value} {handle} to {destination}")
+            if comparison is not None:
+                typer.echo(
+                    f"Would compare {plan.file_count} file(s) of the copy with the "
+                    "source by sha256."
+                )
             return
 
         # before the copy: the digests are those of the source
         digests = compute_product_digests(root, manifest) if verify else {}
+        # resolved now: the link a materialize replaces may be how the run was named
+        origin = root.resolve()
         try:
-            execute_plan(plan, destination, replace_link=mode is Mode.materialize)
+            execute_plan(
+                plan,
+                destination,
+                replace_link=mode is Mode.materialize,
+                checksums=comparison,
+            )
         except CstarError as ex:
             raise typer.BadParameter(str(ex)) from ex
 
     # the copy is complete: a failure from here on says where it is
     with exit_on_failure(f"Copied to {destination}, but the promotion did not finish"):
+        kept = f"; the source was kept at {root}" if mode is Mode.move else ""
+        if comparison is not None:
+            _stop_on_differences(comparison.problems, origin, destination, mode)
+
         if verify:
             recorded = record_product_digests(destination, digests)
             typer.echo(f"Recorded {recorded} digest(s) in the copy.")
 
+        if comparison is not None:
+            # before the check, which then sees the copy as it is left; the
+            # manifest and step records may have been written since the read-back
+            records = (
+                Path(os.path.normpath(step.working_dir)) / STEP_RECORD_NAME
+                for step in manifest.steps
+            )
+            rewritten = [Path(RUN_MANIFEST_NAME), *records]
+            path = write_checksums(destination, comparison, rewritten=rewritten)
+            typer.echo(
+                f"Compared {len(comparison.digests)} file(s) and "
+                f"{comparison.links} link(s) with the source, all equal; wrote {path}"
+            )
+
         copy = _check_copy(destination, verify=verify)
         if copy.own_problems:
-            kept = f"; the source was kept at {root}" if mode is Mode.move else ""
             typer.echo(
                 f"Promoted with problems: {len(copy.own_problems)} problem(s) in the "
                 f"copy at {destination}{kept}.",
@@ -868,7 +993,7 @@ def promote(
             _regather(destination, copy.workplan)
 
     if mode is Mode.move:
-        _finish_move(source, copy, destination)
+        _finish_move(source, copy, destination, comparison)
         if source.record is None:
             typer.echo(f"Moved {handle} to {destination}.")
     elif mode is Mode.materialize:

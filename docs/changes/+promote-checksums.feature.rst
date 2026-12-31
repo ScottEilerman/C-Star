@@ -1,0 +1,1 @@
+``cstar run promote --checksums`` compares every file of the copy with its source in full (sha256), lists the hashes in the copy's ``promote-sha256.txt`` when all are equal, and keeps the source of a ``--mode move`` when they are not; ``--workers`` copies and compares several files at once.

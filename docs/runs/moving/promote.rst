@@ -40,14 +40,68 @@ them:
 
 ``promote`` never overwrites an existing run, and never writes into the
 source: a destination inside the run is refused, and so is a run that holds a
-directory it cannot list among those it copies. After the copy, the destination
-is checked as ``cstar run check`` does; pass ``--verify`` to compare the content
-of every file too (see :doc:`manifest`). Absolute paths in the copied files that name the source are
-listed for information, as ``cstar run check`` lists paths that name the run
+directory it cannot list among those it copies. After the copy, the destination is checked as ``cstar run check``
+does (see :ref:`runs-promote-compare` to compare contents too). Absolute
+paths in the copied files that name the source are listed for information, as ``cstar run check`` lists paths that name the run
 itself. An absolute path to another place in your data home is listed too,
 and counted as inherited from the source rather than as a problem of the copy:
 it does not stop the promotion.
 
+
+.. _runs-promote-compare:
+
+Comparing the copy with the source
+----------------------------------
+
+Two options compare contents, and they answer different questions:
+
+``--verify``
+   Is each product still what its step recorded? Each product in the copy is
+   compared with its recorded digest, which is taken from the source first
+   when the step recorded none (see :doc:`manifest`). For a netCDF file the
+   digest reads only a sample of each large variable, and files that are not
+   recorded products are not compared.
+``--checksums``
+   Did every byte arrive? Each file that is copied is hashed (sha256) as it is
+   read from the source, and the copy is read back and hashed. Symlinks are
+   compared by their target, and the source is listed again for paths that are
+   new, gone or changed in size or modification time. The source is read once and the copy
+   once more; ``--workers N`` copies and reads back ``N`` files at once.
+
+When ``--checksums`` finds no difference, the copy holds
+``promote-sha256.txt``, which you can check again later:
+
+.. code-block:: console
+
+   cd <project runs area>/<run-id>
+   sha256sum -c promote-sha256.txt
+
+Otherwise the command names each file, writes no list, leaves the copy for you
+to look at and exits with code 1; ``move`` keeps the source. Remove the copy
+before you promote again. A copy without the list was not compared, or did not
+pass.
+
+Nothing may write into the run while it is promoted. With ``--checksums``,
+``move`` lists the source once more before it removes it. A file written after
+that look is removed with the source and is not in the copy, and removing a large
+run takes a while. Without ``--checksums`` there is no such look.
+
+A list an earlier promotion wrote at the root of the source is kept in the copy
+as ``promote-sha256.1.txt`` (or the next free number), when the plan holds it, as
+with ``--include all``. The new list describes the copy as ``promote`` leaves it:
+a later ``cstar run check --record-digests`` writes into the manifest and step
+records, and ``sha256sum -c`` then names them.
+
+Before you delete a source by hand, promote the whole directory and compare it:
+
+.. code-block:: console
+
+   cstar run promote <run-id> --to <dir> --include all --checksums --workers 4
+
+Delete the source only if the command exits with code 0, and nothing wrote into
+the run while or after it ran. Without ``--include all`` only the files of the
+plan are compared, and the rest of the run is not copied at all.
+``--mode move --checksums`` does the comparison and removes the source itself.
 
 Copy, link, materialize or move
 -------------------------------
@@ -67,10 +121,13 @@ Copy, link, materialize or move
    being purged.
 ``materialize``
    Replaces a run that was promoted with ``--mode link`` with a hard copy.
-   The run the link pointed at is left in place, and can be deleted if desired.
+   The run the link pointed at is left in place; before you delete it, see
+   :ref:`runs-promote-compare`.
 ``move``
    A copy of the whole directory, whatever ``--include`` says, after which
-   the source directory is removed, once move has been fully verified.
+   the source directory is removed, once the copy passed the checks of
+   ``cstar run check``. Contents are compared in full only with
+   ``--checksums``.
    The run will then be tracked as if it were an external run that was
    :doc:`attached <attach>`: it is inspected and referenced, never
    relaunched, and it is read-only when the destination is in the project
