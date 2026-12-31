@@ -14,15 +14,16 @@ import os
 import shutil
 import stat
 import sys
+import threading
 import typing as t
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from fnmatch import fnmatchcase
-from itertools import chain
+from itertools import chain, count
 from pathlib import Path
 
-from cstar.base.digest import SHA256_SCHEME, sha256_digest
+from cstar.base.digest import SHA256_SCHEME
 from cstar.base.exceptions import CstarError
 from cstar.base.log import get_logger
 from cstar.execution.file_system import DirectoryManager, symlink_relative
@@ -137,6 +138,13 @@ class Entry:
     """The file's size; 0 for a directory or a symlink."""
     kind: t.Literal["file", "link", "dir"]
     """A regular file, a symlink (never followed), or a directory."""
+    copy_as: Path | None = None
+    """The path in the copy, when it is not `relative`."""
+
+    @property
+    def target(self) -> Path:
+        """The path in the copy, relative to its root."""
+        return self.copy_as or self.relative
 
 
 @dataclass(frozen=True)
@@ -174,25 +182,32 @@ class CopyPlan:
         return sum(1 for entry in entries if entry.kind == "file")
 
 
+_State = tuple[str, int, int, str | None]
+"""A source path's kind, a file's size and mtime, and a symlink's target."""
+
+
 @dataclass
 class Checksums:
     """The comparison of every file of a copy with its source; `execute_plan` fills it."""
 
+    replan: "Callable[[], CopyPlan]"
+    """Plan the copy again, as the plan being compared was planned."""
     workers: int = 1
     """The files copied, and then read back, at once."""
+    seen: dict[Path, _State | None] = field(default_factory=dict)
+    """Each planned source path as it was before the copy; `None` when it was gone."""
     digests: dict[Path, str] = field(default_factory=dict)
-    """The `sha256:<hex>` of each file as it was read from the source, by relative path."""
+    """The `sha256:<hex>` of each file as it was read from the source, by its path in the copy."""
     links: int = 0
     """The symlinks compared."""
     problems: list[str] = field(default_factory=list)
-    """One line for each difference, and for each file that changed in the source."""
+    """One line for each difference, and for each path that changed in the source."""
 
 
-def without_checksum_list(plan: CopyPlan) -> CopyPlan:
-    """Leave the list an earlier promotion wrote out of a plan.
+def keep_checksum_list(plan: CopyPlan) -> CopyPlan:
+    """Keep the list an earlier promotion wrote, under a name the new list leaves free.
 
-    A copy that is compared gets a list of its own, or none: an old one would
-    describe another copy.
+    It may be the only evidence of a file damaged since it was written.
 
     Parameters
     ----------
@@ -202,12 +217,72 @@ def without_checksum_list(plan: CopyPlan) -> CopyPlan:
     Returns
     -------
     CopyPlan
+        The plan, with that list copied as `promote-sha256.<n>.txt`.
     """
+    taken = {entry.relative for entry in plan.entries}
+    stem, suffix = os.path.splitext(CHECKSUMS_NAME)
+    names = (Path(f"{stem}.{n}{suffix}") for n in count(1))
+    free = next(name for name in names if name not in taken)
     groups = {
-        group: tuple(e for e in entries if e.relative != Path(CHECKSUMS_NAME))
+        group: tuple(
+            replace(e, copy_as=free)
+            if e.relative == Path(CHECKSUMS_NAME) and e.kind != "dir"
+            else e
+            for e in entries
+        )
         for group, entries in plan.groups.items()
     }
     return replace(plan, groups=groups)
+
+
+def _state(root: Path, entry: Entry) -> _State | None:
+    """Give what tells whether a planned source path changed, or `None` when it is gone.
+
+    A file is followed, so a symlinked product has its target's size and mtime.
+    """
+    path = root / entry.relative
+    try:
+        info = path.lstat()
+        target = os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
+        if entry.kind != "file":
+            return entry.kind, 0, 0, target
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return entry.kind, info.st_size, info.st_mtime_ns, target
+
+
+def source_changes(root: Path, checksums: Checksums) -> list[str]:
+    """List the source again and name what differs from before the copy.
+
+    Parameters
+    ----------
+    root : Path
+        The source run.
+    checksums : Checksums
+        The comparison, with the source as it was.
+
+    Returns
+    -------
+    list[str]
+        One line for each path that is new, gone or changed; one line when the
+        source cannot be listed or looked at.
+    """
+    try:
+        now = {e.relative: _state(root, e) for e in checksums.replan().entries}
+    except (CstarError, OSError) as ex:
+        return [f"the source cannot be looked at again: {ex}"]
+
+    problems = []
+    for relative in sorted({*checksums.seen, *now}):
+        before, after = checksums.seen.get(relative), now.get(relative)
+        if relative not in checksums.seen:
+            problems.append(f"{relative}: new in the source")
+        elif before is None or after is None:
+            problems.append(f"{relative}: gone from the source")
+        elif before != after:
+            problems.append(f"{relative}: changed in the source")
+    return problems
 
 
 def _entry(root: Path, relative: Path) -> Entry | None:
@@ -653,37 +728,68 @@ def _copy_into(
         (staging / directory).mkdir(parents=True, exist_ok=True)
 
     copied = 0
-    hashed: list[Path] = []
+    hashed: list[Entry] = []
     for entry in plan.entries:
-        source, target = plan.source / entry.relative, staging / entry.relative
+        source, target = plan.source / entry.relative, staging / entry.target
         if entry.kind == "dir":
             target.mkdir(parents=True, exist_ok=True)
             continue
 
         target.parent.mkdir(parents=True, exist_ok=True)
         if entry.kind == "link":
-            target.symlink_to(_link_text(plan, entry))
+            try:
+                target.symlink_to(_link_text(plan, entry))
+            except FileNotFoundError:
+                if checksums is None or os.path.lexists(source):
+                    raise
+                checksums.problems.append(f"{entry.relative}: gone from the source")
         else:
             if checksums is None:
                 _copy_file(source, target)
             else:
-                hashed.append(entry.relative)
+                hashed.append(entry)
             copied += entry.size_bytes
 
     if checksums is not None:
 
-        def copy(relative: Path) -> str:
+        def copy(entry: Entry, stop: threading.Event) -> str | None:
+            source = plan.source / entry.relative
             digest = hashlib.sha256()
-            _copy_file(plan.source / relative, staging / relative, digest)
+            try:
+                _copy_file(source, staging / entry.target, digest, stop)
+            except FileNotFoundError:
+                if source.exists():
+                    raise
+                return None
             return f"{SHA256_SCHEME}:{digest.hexdigest()}"
 
         digests = _in_threads(checksums.workers, copy, hashed)
-        checksums.digests.update(zip(hashed, digests, strict=True))
+        for entry, digest in zip(hashed, digests, strict=True):
+            if digest is None:
+                checksums.problems.append(f"{entry.relative}: gone from the source")
+            else:
+                checksums.digests[entry.target] = digest
     return copied
 
 
+class _Stopped(Exception):
+    """A thread gave up its file because another failed, or the user interrupted."""
+
+
+def _blocks(file: t.BinaryIO, stop: threading.Event | None) -> "Iterator[bytes]":
+    """Read a file in blocks, giving up between two of them once `stop` is set."""
+    while stop is None or not stop.is_set():
+        if not (block := file.read(_COPY_BLOCK_BYTES)):
+            return
+        yield block
+    raise _Stopped
+
+
 def _copy_file(
-    source: Path, target: Path, digest: "hashlib._Hash | None" = None
+    source: Path,
+    target: Path,
+    digest: "hashlib._Hash | None" = None,
+    stop: threading.Event | None = None,
 ) -> None:
     """Copy a file's content in large blocks, then its metadata, as `shutil.copy2` does.
 
@@ -700,12 +806,14 @@ def _copy_file(
         When given, it is updated with every block read, and the copy is flushed
         to the file system (and, on Linux, dropped from the page cache) so that
         reading it back asks the file system for it.
+    stop : threading.Event | None
+        With `digest`, checked between blocks; once set the copy is given up.
     """
     with source.open("rb") as src, target.open("wb") as dst:
         if digest is None:
             shutil.copyfileobj(src, dst, length=_COPY_BLOCK_BYTES)
         else:
-            while block := src.read(_COPY_BLOCK_BYTES):
+            for block in _blocks(src, stop):
                 digest.update(block)
                 dst.write(block)
             dst.flush()
@@ -715,33 +823,46 @@ def _copy_file(
     shutil.copystat(source, target)
 
 
+_I = t.TypeVar("_I")
 _T = t.TypeVar("_T")
 
 
 def _in_threads(
-    workers: int, function: "Callable[[Path], _T]", paths: "Iterable[Path]"
+    workers: int,
+    function: "Callable[[_I, threading.Event], _T]",
+    items: "Iterable[_I]",
 ) -> "list[_T]":
-    """Call a function on each path, `workers` at once, keeping the order.
+    """Call a function on each item, `workers` at once, keeping the order.
 
-    The first exception is raised once the calls already running have ended;
-    those not started are cancelled.
+    On the first exception, or an interrupt, the event the calls are given is
+    set: those running give up at their next block, those not started do
+    nothing, and the exception is raised once all have ended.
     """
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(function, paths))
+    stop = threading.Event()
+
+    def guarded(item: _I) -> _T:
+        if stop.is_set():
+            raise _Stopped
+        try:
+            return function(item, stop)
+        except BaseException:
+            stop.set()
+            raise
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(guarded, item) for item in items]
+        for future in as_completed(futures):
+            error = future.exception()
+            if error is not None and not isinstance(error, _Stopped):
+                raise error
+        return [future.result() for future in futures]
+    finally:
+        stop.set()
+        pool.shutdown(cancel_futures=True)
 
 
-def _size_and_mtime(path: Path) -> tuple[int, int]:
-    """Give what tells whether a file changed; a symlink is followed."""
-    info = path.stat()
-    return info.st_size, info.st_mtime_ns
-
-
-def _compare(
-    plan: CopyPlan,
-    staging: Path,
-    checksums: Checksums,
-    before: "Mapping[Path, tuple[int, int]]",
-) -> None:
+def _compare(plan: CopyPlan, staging: Path, checksums: Checksums) -> None:
     """Read the copy back, then look at the source again, collecting the problems.
 
     Parameters
@@ -751,28 +872,29 @@ def _compare(
     staging : Path
         The copy.
     checksums : Checksums
-        The hashes of what was read from the source; its problems and links are
-        updated.
-    before : Mapping[Path, tuple[int, int]]
-        The size and mtime of each source file before the copy.
+        The source as it was, and the hashes of what was read from it; its
+        problems and links are updated.
     """
     links = [entry for entry in plan.entries if entry.kind == "link"]
     checksums.links = len(links)
     for entry in links:
         try:
-            if os.readlink(staging / entry.relative) != _link_text(plan, entry):
+            if os.readlink(staging / entry.target) != _link_text(plan, entry):
                 checksums.problems.append(
-                    f"{entry.relative}: the link differs from the source's"
+                    f"{entry.target}: the link differs from the source's"
                 )
         except OSError as ex:
-            checksums.problems.append(f"{entry.relative}: cannot be compared: {ex}")
+            checksums.problems.append(f"{entry.target}: cannot be compared: {ex}")
 
-    def read_back(relative: Path) -> str | None:
+    def read_back(relative: Path, stop: threading.Event) -> str | None:
+        digest = hashlib.sha256()
         try:
-            found = sha256_digest(staging / relative)
+            with (staging / relative).open("rb") as file:
+                for block in _blocks(file, stop):
+                    digest.update(block)
         except OSError as ex:
             return f"{relative}: cannot be read back: {ex}"
-        if found != checksums.digests[relative]:
+        if f"{SHA256_SCHEME}:{digest.hexdigest()}" != checksums.digests[relative]:
             return f"{relative}: the copy differs from the source"
         return None
 
@@ -780,20 +902,8 @@ def _compare(
     checksums.problems += [problem for problem in found if problem]
 
     # last, so that a change at any time during the copy or the read-back shows
-    for relative, looked in before.items():
-        try:
-            now = _size_and_mtime(plan.source / relative)
-        except FileNotFoundError:
-            checksums.problems.append(f"{relative}: gone from the source")
-        except OSError as ex:
-            checksums.problems.append(
-                f"{relative}: cannot be looked at again in the source: {ex}"
-            )
-        else:
-            if now != looked:
-                checksums.problems.append(
-                    f"{relative}: changed in the source while it was copied"
-                )
+    checksums.problems += source_changes(plan.source, checksums)
+    checksums.problems = list(dict.fromkeys(checksums.problems))
 
 
 def _checksum_line(relative: Path, digest: str) -> bytes:
@@ -817,8 +927,8 @@ def write_checksums(
     checksums : Checksums
         The comparison, which found no problem.
     rewritten : Iterable[Path]
-        The files, relative to the copy, that may have been written into since
-        the comparison: they are hashed again, so the list describes the copy.
+        The files, relative to the copy, that may have been written since the
+        comparison: those that exist are hashed, so the list describes the copy.
 
     Returns
     -------
@@ -826,18 +936,24 @@ def write_checksums(
         The list.
     """
     digests = dict(checksums.digests)
-    for relative in digests.keys() & set(rewritten):
-        digests[relative] = sha256_digest(destination / relative)
+    for relative in rewritten:
+        if (path := destination / relative).is_file():
+            with path.open("rb") as file:
+                digest = hashlib.file_digest(file, SHA256_SCHEME)
+            digests[relative] = f"{SHA256_SCHEME}:{digest.hexdigest()}"
 
     path = destination / CHECKSUMS_NAME
     partial = destination / f".{CHECKSUMS_NAME}.partial"
-    partial.write_bytes(
-        b"".join(
-            _checksum_line(relative, digests[relative])
-            for relative in sorted(digests, key=os.fsencode)
+    try:
+        partial.write_bytes(
+            b"".join(
+                _checksum_line(relative, digests[relative])
+                for relative in sorted(digests, key=os.fsencode)
+            )
         )
-    )
-    os.replace(partial, path)
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
     return path
 
 
@@ -865,7 +981,7 @@ def execute_plan(
         only after the copy succeeded.
     checksums : Checksums | None
         When given, every file is hashed as it is read for the copy, the copy is
-        read back, and the source is looked at again. What differs is collected
+        read back, and the source is listed again. What differs is collected
         in it, not raised, and the copy is still renamed into place.
 
     Returns
@@ -904,17 +1020,14 @@ def execute_plan(
             f"has {free} free: short by {plan.total_bytes - free} bytes."
         )
         raise CstarError(msg)
-    before = {
-        entry.relative: _size_and_mtime(plan.source / entry.relative)
-        for entry in plan.entries
-        if checksums is not None and entry.kind == "file"
-    }
+    if checksums is not None:
+        checksums.seen = {e.relative: _state(plan.source, e) for e in plan.entries}
     staging.mkdir()
     try:
         copied = _copy_into(plan, staging, checksums)
         if checksums is not None:
             # before the rename: the source may be named by the link it replaces
-            _compare(plan, staging, checksums, before)
+            _compare(plan, staging, checksums)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise

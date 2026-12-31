@@ -1,6 +1,7 @@
 import os
 import typing as t
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 import typer
@@ -69,10 +70,11 @@ from cstar.orchestration.promotion import (
     Mode,
     destination_state,
     execute_plan,
+    keep_checksum_list,
     link_run,
     plan_promotion,
     remove_run,
-    without_checksum_list,
+    source_changes,
     write_checksums,
 )
 from cstar.orchestration.run_check import (
@@ -157,11 +159,13 @@ keeps the source and its tracking record.
 
 {ARG_CHECKSUMS} compares the bytes: each file of the plan is hashed (sha256) as
 it is read for the copy, the copy is read back and hashed, each symlink's target
-is compared, and the source files are looked at again for a change of size or
-modification time. When nothing differs, the copy gets `{CHECKSUMS_NAME}`, which
-`sha256sum -c` reads. Otherwise every file concerned is named, no list is
-written, the copy is left in place, and the exit code is 1. {ARG_WORKERS} sets
-how many files are copied and read back at once.
+is compared, and the source is listed again for paths that are new, gone or
+changed in size or modification time, which `move` does once more before it
+removes the source. When nothing differs, the copy gets `{CHECKSUMS_NAME}`, which
+`sha256sum -c` reads; an earlier one is kept as `promote-sha256.<n>.txt`.
+Otherwise every path concerned is named, no list is written, the copy is left in
+place, and the exit code is 1. {ARG_WORKERS} sets how many files are copied and
+read back at once.
 
 {ARG_DRY_RUN} runs every refusal and prints what would be copied and where, then
 stops: nothing is written.
@@ -598,66 +602,45 @@ def _echo_plan(plan: CopyPlan) -> None:
 
 
 def _stop_on_differences(
-    checksums: Checksums, destination: Path, kept: str = ""
+    problems: list[str], source: Path, destination: Path, mode: Mode
 ) -> None:
     """Name what `--checksums` found, and exit with code 1 when it found anything.
 
     Parameters
     ----------
-    checksums : Checksums
-        The comparison of the copy.
+    problems : list[str]
+        What the comparison found.
+    source : Path
+        The source run.
     destination : Path
         The copy.
-    kept : str
-        What to add about the source.
+    mode : Mode
+        How the run is promoted.
 
     Raises
     ------
     typer.Exit
         With code 1 when there is a problem.
     """
-    if not checksums.problems:
+    if not problems:
         return
-    for problem in checksums.problems:
-        typer.echo(f"  {problem}")
-    typer.echo(
-        f"Promoted with problems: {len(checksums.problems)} difference(s) between "
-        f"the source and the copy at {destination}{kept}; no {CHECKSUMS_NAME} was "
-        "written, and the copy is left there to look at.",
-        err=True,
+    for problem in problems:
+        # a name that is not UTF-8 cannot be printed as it is
+        typer.echo(f"  {problem.encode(errors='backslashreplace').decode()}")
+    kept = f"; the source was kept at {source}" if mode is Mode.move else ""
+    message = (
+        f"Promoted with problems: {len(problems)} difference(s) between the source "
+        f"at {source} and the copy at {destination}{kept}; no {CHECKSUMS_NAME} was "
+        "written, and the copy is left there to look at."
     )
+    if mode is Mode.materialize:
+        message += (
+            f" The link at {destination} was replaced by this copy; to have it "
+            f"back, remove the copy and run `cstar run {COMMAND_PROMOTE} {source} "
+            f"{ARG_MODE} {Mode.link.value} {ARG_TO} {destination.parent}`."
+        )
+    typer.echo(message, err=True)
     raise typer.Exit(1)
-
-
-def _write_list(
-    checksums: Checksums, destination: Path, manifest: RunManifest, recorded: int
-) -> None:
-    """Write the copy's list of hashes, and say what was compared.
-
-    Parameters
-    ----------
-    checksums : Checksums
-        The comparison of the copy, which found no problem.
-    destination : Path
-        The copy.
-    manifest : RunManifest
-        The run's manifest.
-    recorded : int
-        The digests `--verify` recorded in the copy since it was compared; when
-        any, the manifest and step records it wrote are hashed again.
-    """
-    rewritten: list[Path] = []
-    if recorded:
-        rewritten = [Path(RUN_MANIFEST_NAME)]
-        rewritten += [
-            Path(os.path.normpath(step.working_dir)) / STEP_RECORD_NAME
-            for step in manifest.steps
-        ]
-    path = write_checksums(destination, checksums, rewritten=rewritten)
-    typer.echo(
-        f"Compared {len(checksums.digests)} file(s) and {checksums.links} link(s) "
-        f"with the source, all equal; wrote {path}"
-    )
 
 
 def _regather(destination: Path, workplan: LiveWorkplan | None) -> None:
@@ -798,7 +781,12 @@ def _check_copy(destination: Path, *, verify: bool) -> CopyCheck:
     return CopyCheck(report, own, manifest, workplan, workplan_path)
 
 
-def _finish_move(source: PromoteSource, copy: CopyCheck, destination: Path) -> None:
+def _finish_move(
+    source: PromoteSource,
+    copy: CopyCheck,
+    destination: Path,
+    comparison: Checksums | None,
+) -> None:
     """Track the moved run, then remove the source: the record is never left behind the removal.
 
     Parameters
@@ -809,14 +797,22 @@ def _finish_move(source: PromoteSource, copy: CopyCheck, destination: Path) -> N
         The checked copy.
     destination : Path
         The copy's directory.
+    comparison : Checksums | None
+        The comparison of `--checksums`: the source is listed once more, and a
+        change stops the move before the record or the source is touched.
 
     Raises
     ------
     typer.Exit
-        With code 1 when the record cannot be written (the source is then still
+        With code 1 when the source changed, the record cannot be written (the source is then still
         in place) or the source cannot be removed (the copy is then tracked).
     """
     with exit_on_failure("Promoted, but the move did not finish"):
+        if comparison is not None and (
+            changes := source_changes(source.root, comparison)
+        ):
+            (destination / CHECKSUMS_NAME).unlink(missing_ok=True)
+            _stop_on_differences(changes, source.root, destination, Mode.move)
         _track_move(source, copy.manifest, destination, copy.workplan_path)
 
     try:
@@ -913,9 +909,11 @@ def promote(
     extras = {Include.all} if mode is Mode.move else set(include)
     with exit_on_failure():
         plan = plan_promotion(root, manifest, include=extras)
-        comparison = Checksums(workers) if checksums else None
-        if comparison is not None:
-            plan = without_checksum_list(plan)
+        comparison = None
+        if checksums:
+            replan = partial(plan_promotion, root, manifest, include=extras)
+            comparison = Checksums(replan, workers)
+            plan = keep_checksum_list(plan)
         if plan.missing_products:
             typer.echo(
                 f"Products the step records list that are missing from the source "
@@ -943,6 +941,8 @@ def promote(
 
         # before the copy: the digests are those of the source
         digests = compute_product_digests(root, manifest) if verify else {}
+        # resolved now: the link a materialize replaces may be how the run was named
+        origin = root.resolve()
         try:
             execute_plan(
                 plan,
@@ -957,16 +957,25 @@ def promote(
     with exit_on_failure(f"Copied to {destination}, but the promotion did not finish"):
         kept = f"; the source was kept at {root}" if mode is Mode.move else ""
         if comparison is not None:
-            _stop_on_differences(comparison, destination, kept)
+            _stop_on_differences(comparison.problems, origin, destination, mode)
 
-        recorded = 0
         if verify:
             recorded = record_product_digests(destination, digests)
             typer.echo(f"Recorded {recorded} digest(s) in the copy.")
 
         if comparison is not None:
-            # before the check, which then sees the copy as it is left
-            _write_list(comparison, destination, manifest, recorded)
+            # before the check, which then sees the copy as it is left; the
+            # manifest and step records may have been written since the read-back
+            records = (
+                Path(os.path.normpath(step.working_dir)) / STEP_RECORD_NAME
+                for step in manifest.steps
+            )
+            rewritten = [Path(RUN_MANIFEST_NAME), *records]
+            path = write_checksums(destination, comparison, rewritten=rewritten)
+            typer.echo(
+                f"Compared {len(comparison.digests)} file(s) and "
+                f"{comparison.links} link(s) with the source, all equal; wrote {path}"
+            )
 
         copy = _check_copy(destination, verify=verify)
         if copy.own_problems:
@@ -981,7 +990,7 @@ def promote(
             _regather(destination, copy.workplan)
 
     if mode is Mode.move:
-        _finish_move(source, copy, destination)
+        _finish_move(source, copy, destination, comparison)
         if source.record is None:
             typer.echo(f"Moved {handle} to {destination}.")
     elif mode is Mode.materialize:

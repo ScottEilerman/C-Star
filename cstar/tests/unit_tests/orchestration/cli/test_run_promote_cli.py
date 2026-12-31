@@ -10,9 +10,11 @@ import logging
 import os
 import re
 import shutil
+import threading
 import typing as t
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -22,6 +24,7 @@ from typer.testing import CliRunner
 from cstar.base.env import ENV_CSTAR_PROJECT_HOME
 from cstar.base.exceptions import CstarError, CstarExpectationFailed
 from cstar.cli.run import app as app_run
+from cstar.cli.run import promote as promote_cli
 from cstar.execution.file_system import StateDirectoryManager
 from cstar.orchestration import promotion
 from cstar.orchestration.index import run_uri
@@ -31,6 +34,7 @@ from cstar.orchestration.manifest import (
     AttemptStatus,
     Product,
     StepRecord,
+    fold_step_records,
     read_run_manifest,
     read_step_record,
     transformed_workplans,
@@ -987,8 +991,8 @@ def after_each_copy(
     """Call `then(source, target)` after each file is copied, before any is read back."""
     real = promotion._copy_file
 
-    def copy_then(source: Path, target: Path, digest: t.Any = None) -> None:
-        real(source, target, digest)
+    def copy_then(source: Path, target: Path, *args: t.Any) -> None:
+        real(source, target, *args)
         then(source, target)
 
     monkeypatch.setattr(promotion, "_copy_file", copy_then)
@@ -1239,7 +1243,18 @@ def test_move_removes_the_source_only_when_all_is_equal(
         assert f"tasks/spin-up/{STRAY}" in check_list(copy)
 
 
-@pytest.mark.parametrize("how", ["unreadable", "missing"])
+@pytest.mark.parametrize(
+    "how",
+    [
+        pytest.param(
+            "unreadable",
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root reads files whatever their permissions"
+            ),
+        ),
+        "missing",
+    ],
+)
 def test_a_file_that_cannot_be_read_back_is_a_problem(
     elsewhere: t.Callable[..., BuiltRun],
     project_runs: Path,
@@ -1336,30 +1351,34 @@ def test_the_list_matches_the_copy_after_verify(
 
 
 @pytest.mark.parametrize("damaged", [True, False])
-def test_an_earlier_list_is_not_carried_over(
+def test_an_earlier_list_is_kept_under_a_free_name(
     elsewhere: t.Callable[..., BuiltRun],
     project_runs: Path,
     monkeypatch: pytest.MonkeyPatch,
     damaged: bool,
 ) -> None:
-    """Verify the source's own list is neither copied nor listed."""
+    """Verify the source's own lists are copied, compared and listed."""
     built = elsewhere()
-    (built.root / LIST).write_text("stale\n")
+    (built.root / LIST).write_text("latest\n")
+    (built.root / "promote-sha256.1.txt").write_text("first\n")
 
     def damage(source: Path, target: Path) -> None:
-        if damaged and target.name == Path(PRODUCT).name:
+        if damaged and source.name == LIST:
             flip_middle(target)
 
     after_each_copy(monkeypatch, damage)
 
-    result = invoke("promote", str(built.root), "--include", "all", "--checksums")
+    result = invoke("promote", str(built.root), "--mode", "move", "--checksums")
 
     copy = project_runs / built.run_id
     assert result.exit_code == int(damaged), result.output + result.stderr
+    assert (copy / "promote-sha256.1.txt").read_text() == "first\n"
     if damaged:
+        assert "promote-sha256.2.txt: the copy differs" in result.output
         assert not (copy / LIST).exists()
     else:
-        assert LIST not in check_list(copy)
+        assert (copy / "promote-sha256.2.txt").read_text() == "latest\n"
+        assert {"promote-sha256.1.txt", "promote-sha256.2.txt"} <= set(check_list(copy))
 
 
 def test_dry_run_says_the_files_would_be_compared(
@@ -1455,3 +1474,302 @@ def test_a_destination_inside_the_run_is_refused(
     assert result.exit_code == EXIT_BAD_ARGS, result.output
     assert "is inside the run" in text(result, flatten_cli_output)
     assert sorted(built.root.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ("new", "output/late.dat: new in the source"),
+        ("new directory", "late: new in the source"),
+        ("gone", "notes/empty: gone from the source"),
+        ("modified", "output/only.dat: changed in the source"),
+        ("retargeted", "notes/link: changed in the source"),
+    ],
+)
+@pytest.mark.parametrize("when", ["while copying", "before the removal"])
+def test_move_keeps_a_source_that_changes(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flatten_cli_output: t.Callable[[str], str],
+    change: str,
+    said: str,
+    when: str,
+) -> None:
+    """Verify either look names what changed, and keeps the source and its record."""
+    built = elsewhere()
+    step = add_files(built)
+    assert invoke("attach", str(built.root)).exit_code == 0
+
+    def alter() -> None:
+        if change == "new":
+            (step / "output" / "late.dat").write_text("late")
+        elif change == "new directory":
+            (step / "late").mkdir()
+        elif change == "gone":
+            (step / "notes" / "empty").unlink()
+        elif change == "modified":
+            (step / PRODUCT).write_text("a longer result")
+        else:
+            (step / "notes" / "link").unlink()
+            (step / "notes" / "link").symlink_to("empty")
+
+    if when == "while copying":
+        after_each_copy(
+            monkeypatch,
+            lambda source, target: alter() if target.name == "stray.bin" else None,
+        )
+    else:
+        real = promote_cli._check_copy
+
+        def check_then_alter(destination: Path, *, verify: bool) -> t.Any:
+            alter()
+            return real(destination, verify=verify)
+
+        monkeypatch.setattr(promote_cli, "_check_copy", check_then_alter)
+
+    result = invoke("promote", built.run_id, "--mode", "move", "--checksums")
+
+    assert result.exit_code == 1, result.output + result.stderr
+    message = text(result, flatten_cli_output)
+    assert f"tasks/spin-up/{said}" in message
+    assert "the source was kept" in message
+    assert built.root.is_dir()
+    record = tracked(built.run_id)
+    assert record is not None
+    assert record.output_path == built.root
+    assert not (project_runs / built.run_id / LIST).exists()
+
+
+@pytest.mark.usefixtures("project_runs")
+@pytest.mark.parametrize("include", [[], ["--include", "all"]])
+def test_only_what_the_plan_would_hold_counts_as_new(
+    elsewhere: t.Callable[..., BuiltRun],
+    monkeypatch: pytest.MonkeyPatch,
+    include: list[str],
+) -> None:
+    """Verify a new file a plan leaves out is no difference for that plan."""
+    built = elsewhere()
+
+    def add(source: Path, target: Path) -> None:
+        (built.step_dir(STEP) / "unplanned").write_text("x")
+
+    after_each_copy(monkeypatch, add)
+
+    result = invoke("promote", str(built.root), "--checksums", *include)
+
+    assert result.exit_code == int(bool(include)), result.output + result.stderr
+
+
+@pytest.mark.parametrize("name", ["notes/stray.bin", "notes/link"])
+def test_a_source_path_gone_before_its_turn_is_named_and_the_copy_kept(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flatten_cli_output: t.Callable[[str], str],
+    name: str,
+) -> None:
+    """Verify a file or link removed before it is copied does not remove the copy."""
+    built = elsewhere()
+    step = add_files(built)
+    real = promotion._state
+
+    def look_then_remove(root: Path, entry: promotion.Entry) -> t.Any:
+        found = real(root, entry)
+        if entry.relative.as_posix().endswith(name):
+            (step / name).unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(promotion, "_state", look_then_remove)
+
+    result = invoke("promote", str(built.root), "--include", "all", "--checksums")
+
+    copy = project_runs / built.run_id
+    assert result.exit_code == 1, result.output + result.stderr
+    message = text(result, flatten_cli_output)
+    assert f"tasks/spin-up/{name}: gone from the source" in message
+    assert (copy / "tasks" / "spin-up" / PRODUCT).is_file()
+    assert not (copy / LIST).exists()
+
+
+def test_materialize_says_where_the_source_is_and_how_to_link_it_again(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flatten_cli_output: t.Callable[[str], str],
+) -> None:
+    """Verify the message names the run, not the link the copy replaced."""
+    built = elsewhere()
+    assert invoke("promote", str(built.root), "--mode", "link").exit_code == 0
+    link = project_runs / built.run_id
+    after_each_copy(
+        monkeypatch,
+        lambda source, target: (
+            flip_middle(target) if target.name == "only.dat" else None
+        ),
+    )
+
+    result = invoke("promote", str(link), "--mode", "materialize", "--checksums")
+
+    assert result.exit_code == 1
+    message = text(result, flatten_cli_output).replace(" ", "")
+    root = str(built.root.resolve())
+    assert f"sourceat{root}andthecopy" in message
+    assert f"cstarrunpromote{root}--modelink--to{project_runs}" in message
+
+
+@pytest.mark.usefixtures("project_runs")
+def test_workers_copy_files_at_once(
+    elsewhere: t.Callable[..., BuiltRun], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify three workers are inside three copies at the same time."""
+    built = elsewhere()
+    add_files(built)
+    together = threading.Barrier(3, timeout=10)
+    started = iter(range(100))
+
+    def meet(source: Path, target: Path) -> None:
+        if next(started) < 3:
+            together.wait()
+
+    after_each_copy(monkeypatch, meet)
+
+    result = invoke("promote", str(built.root), "--checksums", "--workers", "3")
+
+    assert result.exit_code == 0, result.output + result.stderr
+
+
+@pytest.mark.usefixtures("project_runs")
+def test_no_more_than_a_block_is_held(
+    elsewhere: t.Callable[..., BuiltRun], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify both the copy and the read-back hash one block at a time."""
+    built = elsewhere()
+    add_files(built)
+    sizes: list[int] = []
+
+    class Spy:
+        def __init__(self) -> None:
+            self.real = hashlib.sha256()
+
+        def update(self, block: bytes) -> None:
+            sizes.append(len(block))
+            self.real.update(block)
+
+        def hexdigest(self) -> str:
+            return self.real.hexdigest()
+
+    monkeypatch.setattr(promotion, "_COPY_BLOCK_BYTES", 4)
+    monkeypatch.setattr(
+        promotion,
+        "hashlib",
+        SimpleNamespace(sha256=Spy, file_digest=hashlib.file_digest),
+    )
+
+    result = invoke("promote", str(built.root), "--include", "all", "--checksums")
+
+    assert result.exit_code == 0, result.output + result.stderr
+    assert max(sizes) == 4
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_a_failure_gives_up_the_files_running_and_starts_no_more(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    """Verify a running call sees the stop flag and none begins after a failure."""
+    began: list[int] = []
+    running = threading.Event()
+    saw_stop: list[bool] = []
+
+    def work(item: int, stop: threading.Event) -> None:
+        began.append(item)
+        if item == 0:
+            running.set()
+            saw_stop.append(stop.wait(10))
+        else:
+            running.wait(10)
+            raise error
+
+    with pytest.raises(error):
+        promotion._in_threads(2, work, range(20))
+
+    assert saw_stop == [True]
+    assert sorted(began) == [0, 1]
+
+
+def test_a_copy_stops_between_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a set stop flag ends a copy before the next block."""
+    monkeypatch.setattr(promotion, "_COPY_BLOCK_BYTES", 4)
+    (tmp_path / "source").write_bytes(b"0123456789")
+    stop = threading.Event()
+    stop.set()
+
+    with pytest.raises(promotion._Stopped):
+        promotion._copy_file(
+            tmp_path / "source", tmp_path / "target", hashlib.sha256(), stop
+        )
+
+    assert (tmp_path / "target").read_bytes() == b""
+
+
+def test_a_step_record_verify_creates_is_listed(
+    elsewhere: t.Callable[..., BuiltRun], project_runs: Path
+) -> None:
+    """Verify a record that only the source's manifest held is in the list."""
+    built = elsewhere()
+    manifest = read_run_manifest(built.root)
+    assert manifest is not None
+    fold_step_records(manifest, built.root)
+    write_run_manifest(built.root, manifest)
+    (built.step_dir(STEP) / STEP_RECORD_NAME).unlink()
+
+    args = ("--include", "all", "--verify", "--checksums")
+    result = invoke("promote", str(built.root), *args)
+
+    assert result.exit_code == 0, result.output + result.stderr
+    copy = project_runs / built.run_id
+    assert check_list(copy) == regular_files(copy)
+    assert f"tasks/spin-up/{STEP_RECORD_NAME}" in check_list(copy)
+
+
+def test_a_list_that_cannot_be_written_leaves_no_partial_file(
+    elsewhere: t.Callable[..., BuiltRun],
+    project_runs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a full file system while writing the list keeps the source."""
+    built = elsewhere()
+
+    def full(source: Path, target: Path) -> t.NoReturn:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(promotion.os, "replace", full)
+
+    result = invoke("promote", str(built.root), "--mode", "move", "--checksums")
+
+    assert result.exit_code == 1
+    assert built.root.is_dir()
+    assert not list((project_runs / built.run_id).glob("*promote-sha256*"))
+
+
+@pytest.mark.usefixtures("project_runs")
+def test_a_name_that_is_not_utf8_is_still_reported(
+    elsewhere: t.Callable[..., BuiltRun], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a difference in such a file is printed, escaped."""
+    built = elsewhere()
+    real = promotion._compare
+
+    def add(plan: t.Any, staging: Path, checksums: promotion.Checksums) -> None:
+        real(plan, staging, checksums)
+        checksums.problems.append("a\udcff: the copy differs from the source")
+
+    monkeypatch.setattr(promotion, "_compare", add)
+
+    result = invoke("promote", str(built.root), "--checksums")
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "a\\udcff: the copy differs" in result.output

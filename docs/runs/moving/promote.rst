@@ -64,8 +64,8 @@ Two options compare contents, and they answer different questions:
 ``--checksums``
    Did every byte arrive? Each file that is copied is hashed (sha256) as it is
    read from the source, and the copy is read back and hashed. Symlinks are
-   compared by their target, and the source files are looked at again for a
-   change of size or modification time. The source is read once and the copy
+   compared by their target, and the source is listed again for paths that are
+   new, gone or changed in size or modification time. The source is read once and the copy
    once more; ``--workers N`` copies and reads back ``N`` files at once.
 
 When ``--checksums`` finds no difference, the copy holds
@@ -80,6 +80,16 @@ Otherwise the command names each file, writes no list, leaves the copy for you
 to look at and exits with code 1; ``move`` keeps the source. Remove the copy
 before you promote again. A copy without the list was not compared, or did not
 pass.
+
+Nothing may write into the run while it is promoted. ``move`` lists the source
+once more just before it removes it, but the time between that look and the
+removal is small, not zero.
+
+A list an earlier promotion wrote at the root of the source is kept in the copy
+as ``promote-sha256.1.txt`` (or the next free number), when the plan holds it, as
+with ``--include all``. The new list describes the copy as ``promote`` leaves it:
+a later ``cstar run check --record-digests`` writes into the manifest and step
+records, and ``sha256sum -c`` then names them.
 
 Before you delete a source by hand, promote the whole directory and compare it:
 
